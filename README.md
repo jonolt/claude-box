@@ -19,6 +19,7 @@ container root, no new privileges, a user namespace mapped to an unprivileged ac
 | `claude-box-start` | **Unprivileged** launcher. Starts the hardened container for one project, brings up the filtering proxy, and enforces the locks. Run as your normal user. |
 | `claude-box-review` | The git **hand-off / review** tool that moves work across the trust boundary (see *Threat model → A0* below) without ever letting the host git trust sandbox-controlled config or hooks. |
 | `claude-box-team` | **Unprivileged** team builder. `claude-box-team build SPEC.md` turns one agent-team spec (a ```` ```team ```` block plus prose) into Claude Code agent files and the lead's preamble under `/srv/claude-work-teams/<team>-v<version>/`, with a `MANIFEST` of hashes; `list` verifies the built teams. Run as your normal user, never as root. |
+| `plugins/` | **Image plugins**: one file per toolchain (`hello.plugin` is the test plugin). Installed by root into `/etc/claude-box/plugins/`, from the reviewed copy only. |
 | `TRIED-AND-REMOVED.md` | Approaches that were tested and dropped, and why – check here before trying something again. |
 
 ## Isolation controls
@@ -102,6 +103,20 @@ device and serial port, the image ID and the start time. Only values the start s
 validated or read from root-owned config go in – no device descriptor strings, nothing the
 sandbox controls. The file lives in `claude`'s `/run/user` directory and is removed when the
 session ends.
+
+## Image plugins (per project, optional)
+
+A project can get toolchains prebuilt into its own image. `/etc/claude-box/project-plugins` (root)
+maps a project to plugins, one line each – `myproject: hello` – in build order. Each plugin is
+one file `/etc/claude-box/plugins/<name>.plugin`: a header of `# @key: value` lines (`name`,
+`version`, `depends`, `apt`, `env`, `path`, `git-safe`) that setup **parses but never runs**, and
+a bash body with `build` (runs in the image build, writes only below `/opt/<name>`) and `verify`
+(runs like a session: user `box`, read-only system, no network). `sudo claude-box-setup
+[--plugins-only]` reads the mapping and the files once before it changes anything, builds one
+image per project – the plugin layers before the Claude Code install, their env and PATH after
+it – verifies every plugin in it, and only then records the image ID in
+`/etc/claude-box/project-images`, with a build record in `/etc/claude-box/project-manifests/`.
+Plugin builds use the host network (like `apt-get` in the base build); review every plugin file.
 
 ## Known gaps
 
