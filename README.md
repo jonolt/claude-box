@@ -96,11 +96,16 @@ The box gets serial data and DTR/RTS only – not the raw USB device – so it c
 flash the chip behind a bridge, but not reprogram the bridge. The BadUSB caveat above applies to
 the target chip if it has its own USB port. Your host user keeps access to the ports
 (dialout/uucp group), e.g. to flash from the host.
-Give each device's USB serial number (`udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT`; it may
-contain `:`, ESP32 native USB uses its MAC): common bridge VID:PIDs (CP210x, CH340, FTDI) are shared
-by countless devices, and without it any of them plugged in is handed to the box. Two entries that
-could match the same port are refused. Start prints manufacturer/product/serial of every port it
-passes through.
+Give each device's USB serial number (it may contain `:`, ESP32 native USB uses its MAC): common
+bridge VID:PIDs (CP210x, CH340, FTDI) are shared by countless devices, and without it any of them
+plugged in is handed to the box. Two entries that could match the same port are refused. Start
+prints manufacturer/product/serial of every port it passes through.
+
+`claude-box-start --list-serial` (read-only, no root, nothing started) lists every
+`ttyUSB*`/`ttyACM*` with its VID:PID, serial number (sysfs and udev's `ID_SERIAL_SHORT`), node owner
+and the enabled entry it matches, warns about boards that cannot be pinned (no serial number,
+characters udev rewrites, multi-port adapters), and prints a ready `sudo claude-box-setup
+--usb-serial …` line: the enabled entries plus the connected ports none of them matches.
 
 **Re-enumeration:** the box gets each tty once, at start. When a board re-enumerates (unplugged,
 native-USB reset, flashed from the host) the box keeps only the old node. The kernel hands out
