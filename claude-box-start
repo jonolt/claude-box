@@ -57,8 +57,9 @@
 #  flashing from the host, two programs on one port garble each other.
 #  --list-serial (alone, read-only, needs no setup): lists every ttyUSB*/ttyACM* with its VID:PID,
 #  sysfs and udev serial number, node owner and the entry it matches, warns about boards that cannot
-#  be pinned, and suggests a 'sudo claude-box-setup --usb-serial …' line to REVIEW: it adds only
-#  connected ports that can be pinned to their serial number, never a bare VID:PID.
+#  be pinned, prints a base 'sudo claude-box-setup …' command that keeps only the enabled entries,
+#  and lists candidates (tty, USB port path, maker/product, '--usb-serial VID:PID:SERIAL') to append
+#  ONLY for your own boards: only connected ports that can be pinned, never a bare VID:PID.
 #
 #  --team TEAM (only on request): runs the session with ONE agent team, built beforehand as you with
 #  'claude-box-team build SPEC.md' into /srv/claude-work-teams/TEAM (TEAM = <team>-v<version>, e.g.
@@ -214,14 +215,14 @@ load_serial_ids() {
   done
 }
 # --list-serial: read-only report of every USB serial port, what start would match, why a board
-# cannot be pinned, and a suggested 'sudo claude-box-setup --usb-serial …' line to REVIEW. Every
-# device string is sanitised (usb_str/safe_str) – a board can report anything, including escape
+# cannot be pinned, a base 'sudo claude-box-setup' command that keeps the enabled list, and the
+# candidate --usb-serial tokens to append by choice (opt-in). Every device string is sanitised (usb_str/safe_str) – a board can report anything, including escape
 # sequences.
 # list_serial SYSROOT [live]: SYSROOT is /sys or a mock tree for tests; only with 'live' does it ask
 # udevadm and look at /dev (never in a mock).
 list_serial() {
   local sys=$1 live=${2:-} t name dev vid pid sn id s cand conflict n nvp udev same owner us why vp
-  local cfg udev_ok=0 colon=0 unknown o uo
+  local cfg udev_ok=0 colon=0 unknown o uo port room
   local -a names=() tdevs=() devorder=() line=() added=() notes=() missing=()
   local -A dev_ttys=() dev_vp=() dev_sn=() dev_hassn=() dev_snok=() dev_entry=() vp_devs=() vpsn_devs=() hits=()
   [[ $live == live ]] && command -v udevadm >/dev/null && udev_ok=1
@@ -315,19 +316,22 @@ list_serial() {
     if [[ ${dev_snok[$dev]} == 1 && ${dev_sn[$dev]} == *:* ]]; then colon=1; fi
   done
   (( ! colon )) || echo "  (a serial number with ':' needs claude-box-start from 0926608 or newer)"
-  # The paste line is a SUGGESTION to review, never applied by itself: the valid enabled entries
-  # plus each connected device no entry matches – but only if (a) it can be pinned (serial number
-  # in the charset and, when udev can be asked, udev reports the same one; an empty udev value is
-  # "unknown", the pinned form is kept with a note) and (b) its pinned form cannot also match
-  # another connected device: no other device (enabled or not) has the same VID:PID and sysfs
-  # serial (start could not tell them apart), and – when udev can be asked – no other device with
-  # the same VID:PID has a udev ID_SERIAL_SHORT equal to this serial number or an unknown (empty)
-  # one. The rule matches udev's value, not sysfs: a device with sysfs "AB CD" may get udev
-  # "AB_CD", and the rule for another device's "AB_CD" would then hand both to $U on the host.
-  # Two boards of one type with different serial numbers are both added. A bare VID:PID is never
-  # added: it would hand over EVERY device with that ID. Every other port goes to the notes.
-  # The "check each" listing below stays: nothing here can tell an unrelated adapter of the same
-  # type (Zigbee stick, UPS) from your board.
+  # Opt-in output, never applied by itself: a BASE command with only the valid enabled entries,
+  # and one CANDIDATE row (with its own --usb-serial token) per connected device no entry matches –
+  # the user appends only the tokens of their own boards. A device is a candidate only if (a) it
+  # can be pinned (serial number in the charset and, when udev can be asked, udev reports the same
+  # one; an empty udev value is "unknown", the pinned form is kept with a note) and (b) its pinned
+  # form cannot also match another connected device: no other device (enabled or not) has the same
+  # VID:PID and sysfs serial (start could not tell them apart), and – when udev can be asked – no
+  # other device with the same VID:PID has a udev ID_SERIAL_SHORT equal to this serial number, or
+  # an unknown (empty) one while it has a sysfs serial. The rule matches udev's value, not sysfs: a
+  # device with sysfs "AB CD" may get udev "AB_CD", and the rule for another device's "AB_CD" would
+  # then hand both to $U on the host. Two boards of one type with different serial numbers are both
+  # candidates. A bare VID:PID is never a candidate: it would hand over EVERY device with that ID.
+  # Every other port goes to the notes. Nothing here can tell an unrelated adapter of the same type
+  # (Zigbee stick, UPS, printer) from your board – hence opt-in, the USB port path per row and the
+  # "unplug one and re-run" hint. 'line' (enabled + candidates so far) is only used for the
+  # can-match-the-same-port check and is never printed as one command.
   line=("${serial_ids[@]}")
   for dev in "${devorder[@]}"; do
     [[ -z ${dev_entry[$dev]} ]] || continue
@@ -365,7 +369,12 @@ list_serial() {
       for o in "${devorder[@]}"; do
         [[ $o != "$dev" && ${dev_vp[$o]} == "${dev_vp[$dev]}" ]] || continue
         uo=$(udev_short "${dev_ttys[$o]%% *}") || uo=
-        if [[ -z $uo || $uo == "${dev_sn[$dev]}" ]]; then conflict=${dev_ttys[$o]}; break; fi
+        # An empty value counts only if that device HAS a sysfs serial (udev has not caught up):
+        # a device without one gets no ID_SERIAL_SHORT, and the pinned rule cannot match it.
+        # ASSUMPTION: usb_id sets no ID_SERIAL_SHORT without a serial descriptor ([MEMORY], host test)
+        if [[ ( -z $uo && ${dev_hassn[$o]} == 1 ) || ( -n $uo && $uo == "${dev_sn[$dev]}" ) ]]; then
+          conflict=${dev_ttys[$o]}; break
+        fi
       done
       if [[ -n $conflict ]]; then
         notes+=("${dev_ttys[$dev]}: not added – $conflict (also $vp) has a udev ID_SERIAL_SHORT that is equal to this serial number or unknown; the udev rule could hand both over")
@@ -381,7 +390,7 @@ list_serial() {
     if [[ -n $conflict ]]; then
       notes+=("${dev_ttys[$dev]}: not added – $(safe_str "$cand") and $conflict could match the same port"); continue
     fi
-    (( ! unknown )) || notes+=("${dev_ttys[$dev]}: udev value not available – re-run after the device settles (added pinned to the sysfs serial number)")
+    (( ! unknown )) || notes+=("${dev_ttys[$dev]}: udev value not available – re-run after the device settles (listed as a candidate pinned to the sysfs serial number)")
     line+=("$cand"); added+=("$dev")
   done
   for id in "${serial_ids[@]}"; do
@@ -390,7 +399,7 @@ list_serial() {
   echo
   for s in "${notes[@]}"; do echo "  $s"; done
   if [[ $cfg != ok && $cfg != none ]]; then
-    echo "No --usb-serial line: the enabled list is $cfg – a line built here would drop its entries."
+    echo "No base command and no candidates: the enabled list is $cfg – a command built here would drop its entries."
     echo "Fix it first: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …], or --usb-serial off"
     return 0
   fi
@@ -398,22 +407,27 @@ list_serial() {
     if (( ${#names[@]} )); then echo "Nothing to add: no connected port is unmatched, pinnable and unique."; fi
     return 0
   fi
-  for s in "${line[@]}"; do   # only charset-valid tokens ever reach the paste line
+  for s in "${line[@]}"; do   # only charset-valid tokens are ever printed as --usb-serial values
     [[ $s =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._:-]{1,64})?$ ]] \
-      || { echo "No --usb-serial line: unexpected entry (internal error)"; return 0; }
+      || { echo "No base command and no candidates: unexpected entry (internal error)"; return 0; }
   done
-  if (( ${#line[@]} > SERIAL_MAX )); then
-    echo "No --usb-serial line: it would need ${#line[@]} entries (${line[*]}), setup allows at most $SERIAL_MAX –"
-    echo "unplug the boards you do not need here, or leave out enabled entries you no longer use."
-    return 0
-  fi
-  echo "Would be added (check each – is this one of your boards? Remove it from the line otherwise):"
+  # The base command holds ONLY the valid enabled entries (root-owned config) – never a candidate.
+  # Candidates are opt-in: one row each, the user appends the tokens of their own boards by hand.
+  printf 'Base command (keeps the enabled list): sudo claude-box-setup'
+  (( ! ${#serial_ids[@]} )) || printf ' --usb-serial %s' "${serial_ids[@]}"
+  echo
+  (( ! ${#missing[@]} )) || echo "  (it keeps these although they are not connected now: ${missing[*]})"
+  echo "Candidates – append only the ones that are YOUR boards:"
   for dev in "${added[@]}"; do
-    echo "  ${dev_ttys[$dev]} = ${dev_vp[$dev]}:${dev_sn[$dev]}  ($(usb_str "$dev/manufacturer") / $(usb_str "$dev/product"))"
+    port=${dev##*/}   # the USB device's sysfs name = its physical port path (bus-port[.port…])
+    [[ $port =~ ^[0-9]+(-[0-9]+)(\.[0-9]+)*$ ]] || port='?'
+    echo "    ${dev_ttys[$dev]}  USB port $port  ($(usb_str "$dev/manufacturer") / $(usb_str "$dev/product"))  --usb-serial ${dev_vp[$dev]}:${dev_sn[$dev]}"
   done
-  echo "Suggested line – review it before use; the list REPLACES the enabled one as a whole:"
-  printf '  sudo claude-box-setup'; printf ' --usb-serial %s' "${line[@]}"; echo
-  (( ! ${#missing[@]} )) || echo "  kept although not connected: ${missing[*]}"
+  room=$(( SERIAL_MAX - ${#serial_ids[@]} ))
+  echo "The --usb-serial list you give REPLACES the enabled one as a whole (hence the base command);"
+  echo "at most $SERIAL_MAX entries in total: ${#serial_ids[@]} enabled, so append at most $room."
+  (( room > 0 )) || echo "  No room left: to add a board, leave out an enabled entry you no longer use."
+  echo "Not sure which is which? Unplug one board and run --list-serial again; the port path shows the physical USB port."
 }
 
 # Options and optional project name
@@ -795,7 +809,7 @@ fi
 serial_dev=()    # stays empty without --serial
 if (( serial )); then
   root_policy f "$CONF/usb-serial" \
-    || setup_missing "--serial: $CONF/usb-serial is missing or not writable by root only – enable with: sudo claude-box-setup --usb-serial VID:PID"
+    || setup_missing "--serial: $CONF/usb-serial is missing or not writable by root only – enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial)"
   # One VID:PID[:SERIAL] per line, at most 4, checked like setup does (load_serial_ids, top)
   load_serial_ids "$CONF/usb-serial" || abort "${serial_err[@]}"
   # ONLY ONE --serial session at a time (global, like the USB lock): two sessions on one

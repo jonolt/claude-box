@@ -109,14 +109,26 @@ manufacturer/product/serial of every port it passes through.
 `claude-box-start --list-serial` (read-only, no root, nothing started) lists every
 `ttyUSB*`/`ttyACM*` with its VID:PID, serial number (sysfs and udev's `ID_SERIAL_SHORT`), node owner
 and the enabled entry it matches, and warns about boards that cannot be pinned (no serial number,
-characters udev rewrites, multi-port adapters). It also suggests a `sudo claude-box-setup
---usb-serial …` line – a suggestion to **review**, not a ready command: the enabled entries plus
-each connected port that no entry matches and can be pinned to its serial number, provided the
-pinned entry cannot match another connected device: no other device has the same VID:PID and
-serial number, and (udev asked) none with the same VID:PID has a udev `ID_SERIAL_SHORT` equal to
-that serial number or unknown. Two boards of one type with different serial numbers are both
-added. A bare VID:PID is never added; every port it adds is listed – remove the ones that are not
-your boards (an unrelated adapter of the same type cannot be told apart). With an invalid or untrusted enabled list it prints no line.
+characters udev rewrites, multi-port adapters). Adding a board is **opt-in**: it prints a
+*base command* that holds only the valid enabled entries (`Base command (keeps the enabled list):
+sudo claude-box-setup --usb-serial …`, or just `sudo claude-box-setup` with none), and below it one
+*candidate* row per connected port that no entry matches – tty, USB port path (e.g. `1-3` or
+`1-3.2`), manufacturer/product and its own `--usb-serial VID:PID:SERIAL` token. Append only the
+tokens of **your** boards to the base command; the list you give replaces the enabled one as a
+whole (hence the base command), at most four entries in total. A port is a candidate only if it
+can be pinned to its serial number and the pinned entry cannot match another connected device: no
+other device has the same VID:PID and serial number, and (udev asked) none with the same VID:PID
+has a udev `ID_SERIAL_SHORT` equal to that serial number, or an unknown one while it has a serial
+number. Two boards of one type with different serial numbers are both candidates. A bare VID:PID
+is never a candidate. Nothing tells an unrelated adapter of the same type (Zigbee stick, UPS cable,
+3D printer) from your board: if unsure, unplug one board and run `--list-serial` again – the port
+path shows the physical USB port. With an invalid or untrusted enabled list it prints neither a
+base command nor candidates.
+
+If a `--serial` session is running, `sudo claude-box-setup --usb-serial …` warns that the change
+reaches it only after a restart. It looks for the session's lock only in the default runtime
+directory `/run/user/<uid>`: a session started with a different `XDG_RUNTIME_DIR` is not seen, and
+then there is no warning.
 
 **Re-enumeration:** the box gets each tty once, at start. Observed 2026-12-14 with an nRF
 native-USB board after a reset (and after unplug/replug): the box kept a dead node (`c---------

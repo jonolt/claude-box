@@ -1179,8 +1179,12 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   # a symlink swapped in after the -f/-L pre-check would still be followed – but only with that
   # user's own rights (root opening a tty would assert DTR and can reset a board). Read-only open,
   # shared non-blocking try, timeout 5 s (a FIFO would block the open). Only an explicit "held"
-  # from flock counts; anything unclear (other runtime dir, no file, runuser/setpriv missing or
-  # failing) says nothing.
+  # on the LAST output line counts (a PAM module of runuser may print before it); anything unclear
+  # (other runtime dir, no file, setpriv/runuser missing or failing) says nothing.
+  # setpriv first (no PAM session stack), runuser only as fallback. 9>&-: the probe, running as
+  # $SUDO_USER, must not inherit setup's own lock fd 9 (/run/claude-box-setup.lock, see top).
+  # Only the default runtime dir /run/user/<uid> is looked at: a session started with another
+  # XDG_RUNTIME_DIR is not seen (README, serial section).
   # Known, accepted: the shared lock is held for a moment, so a 'start --serial' starting at that
   # very instant can abort with "another --serial session is already using the port(s)" – start
   # it again.
@@ -1189,13 +1193,13 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
     # shellcheck disable=SC2016  # $1 is expanded by the inner bash
     lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
     lock_state=
-    if command -v runuser >/dev/null; then
-      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null) || true
-    elif command -v setpriv >/dev/null; then
+    if command -v setpriv >/dev/null; then
       lock_state=$(setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
-                     -- "${lock_probe[@]}" 2>/dev/null) || true
+                     -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+    elif command -v runuser >/dev/null; then
+      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
     fi
-    if [[ $lock_state == held ]]; then
+    if [[ ${lock_state##*$'\n'} == held ]]; then
       echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
       echo "  a removed board may lose access in that session"
     fi
