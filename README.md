@@ -108,9 +108,13 @@ characters udev rewrites, multi-port adapters), and prints a ready `sudo claude-
 --usb-serial …` line: the enabled entries plus the connected ports none of them matches.
 
 **Re-enumeration:** the box gets each tty once, at start. When a board re-enumerates (unplugged,
-native-USB reset, flashed from the host) the box keeps only the old node. The kernel hands out
-`ttyACMn`/`ttyUSBn` lowest-free-first and cannot be told to reserve a number, so the port works
-again only if the board gets the same number back; otherwise restart the session.
+native-USB reset, flashed from the host) the port is **lost until you restart the session** – even
+if the board gets the same `ttyACMn`/`ttyUSBn` back. On removal the kernel (devtmpfs) sets the old
+node to root:root, mode 000 before deleting it; the box keeps that dead node (it shows as
+`c--------- nobody nogroup`). This also means the box can never open a different device that later
+gets the same number (tested 2026-12-14: nRF reset → dead node; ESP32 on the old number →
+Permission denied). A USB-UART bridge (CP210x/CH340/FTDI) stays connected when the chip behind it
+resets or is flashed; a native-USB port (the chip's own ttyACM) is lost on every reset.
 
 ## Session file
 

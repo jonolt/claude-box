@@ -1133,9 +1133,9 @@ session_md() {
     for i in "${!serial_nodes[@]}"; do
       printf '%s\n' "- Serial port (--serial): ${serial_found[i]} at ${serial_nodes[i]}."
     done
-    printf '%s\n' "  If a port re-enumerates (unplugged, native-USB reset, flashed from the host), this" \
-                   "  session keeps only the old node: it works again only if the board gets the same" \
-                   "  /dev/ttyXXXn back (lowest free number) – otherwise the port is lost."
+    printf '%s\n' "  If a port re-enumerates (unplugged, native-USB reset, flashed from the host), it is" \
+                   "  lost until the session is restarted, even if the board gets the same /dev/ttyXXXn" \
+                   "  back: the kernel makes the old node unusable (it shows as c--------- nobody nogroup)."
   else
     printf '%s\n' "- Serial port: none."
   fi
