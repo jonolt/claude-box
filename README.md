@@ -93,28 +93,42 @@ skipped with a notice):
     sudo claude-box-setup --usb-serial 2886:8045:3712289D886D0781 --usb-serial 303a:1001:58:E6:C5:19:A1:F8
 
 The box gets serial data and DTR/RTS only – not the raw USB device – so it can read logs and
-flash the chip behind a bridge, but not reprogram the bridge. The BadUSB caveat above applies to
-the target chip if it has its own USB port. Your host user keeps access to the ports
-(dialout/uucp group), e.g. to flash from the host.
+flash the chip behind a USB-UART bridge, but not reprogram the bridge. A native-USB port (the
+chip's own `ttyACM`) is different: a reset re-enumerated an nRF board and the port was lost (see
+below); expected also for flashing or bootloader entry from inside the box – restart the session,
+or flash from the host. ESP32 USB-Serial-JTAG is not tested. The BadUSB caveat above applies to the target chip if it has its own USB port. Your host
+user keeps access to the ports (dialout/uucp group), e.g. to flash from the host. Do not enable
+the same board for `--usb-dfu` and `--usb-serial`.
 Give each device's USB serial number (it may contain `:`, ESP32 native USB uses its MAC): common
 bridge VID:PIDs (CP210x, CH340, FTDI) are shared by countless devices, and without it any of them
-plugged in is handed to the box. Two entries that could match the same port are refused. Start
-prints manufacturer/product/serial of every port it passes through.
+plugged in is handed to the box. Two entries that could match the same port are refused, so two
+identical boards without a serial number (or with identical serial numbers) cannot both be
+enabled – that is unsupported; use boards or adapters with unique serial numbers. Start prints
+manufacturer/product/serial of every port it passes through.
 
 `claude-box-start --list-serial` (read-only, no root, nothing started) lists every
 `ttyUSB*`/`ttyACM*` with its VID:PID, serial number (sysfs and udev's `ID_SERIAL_SHORT`), node owner
-and the enabled entry it matches, warns about boards that cannot be pinned (no serial number,
-characters udev rewrites, multi-port adapters), and prints a ready `sudo claude-box-setup
---usb-serial …` line: the enabled entries plus the connected ports none of them matches.
+and the enabled entry it matches, and warns about boards that cannot be pinned (no serial number,
+characters udev rewrites, multi-port adapters). It also suggests a `sudo claude-box-setup
+--usb-serial …` line – a suggestion to **review**, not a ready command: the enabled entries plus
+each connected port that no entry matches and can be pinned to its serial number, provided the
+pinned entry cannot match another connected device: no other device has the same VID:PID and
+serial number, and (udev asked) none with the same VID:PID has a udev `ID_SERIAL_SHORT` equal to
+that serial number or unknown. Two boards of one type with different serial numbers are both
+added. A bare VID:PID is never added; every port it adds is listed – remove the ones that are not
+your boards (an unrelated adapter of the same type cannot be told apart). With an invalid or untrusted enabled list it prints no line.
 
-**Re-enumeration:** the box gets each tty once, at start. When a board re-enumerates (unplugged,
-native-USB reset, flashed from the host) the port is **lost until you restart the session** – even
-if the board gets the same `ttyACMn`/`ttyUSBn` back. On removal the kernel (devtmpfs) sets the old
-node to root:root, mode 000 before deleting it; the box keeps that dead node (it shows as
-`c--------- nobody nogroup`). This also means the box can never open a different device that later
-gets the same number (tested 2026-12-14: nRF reset → dead node; ESP32 on the old number →
-Permission denied). A USB-UART bridge (CP210x/CH340/FTDI) stays connected when the chip behind it
-resets or is flashed; a native-USB port (the chip's own ttyACM) is lost on every reset.
+**Re-enumeration:** the box gets each tty once, at start. Observed 2026-12-14 with an nRF
+native-USB board after a reset (and after unplug/replug): the box kept a dead node (`c---------
+nobody nogroup`, Permission denied) – also when the board, or another device, later got the same
+`ttyACMn` number. So when a board re-enumerates the port is **lost until you restart the
+session**. Expected, not tested: the same for flashing or bootloader entry of a native-USB port
+from inside the box. ESP32 USB-Serial-JTAG (303a:1001) is not tested. The mechanism is probably devtmpfs resetting the removed node (not verified against
+kernel source). Expected, not yet tested: a USB-UART bridge (CP210x/CH340/FTDI) usually stays
+connected when the chip behind it resets or is flashed.
+
+Test the serial-port list and match logic without hardware or root: `bash tests/serial-mock.sh`
+(mock sysfs, stubbed udev; real udev, `/dev` nodes and re-enumeration need the host test).
 
 ## Session file
 

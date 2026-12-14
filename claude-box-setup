@@ -1073,6 +1073,8 @@ fi
 SERIAL_RULE=/etc/udev/rules.d/72-claude-box-serial.rules
 # tty_usbdev / entry_matches: byte-identical function bodies to the ones in claude-box-start
 # (the sysfs matching 'start --serial' uses) – change both together. Comments: see there.
+# serial_report below holds a third copy of start's usb_str/safe_str character filter – change
+# all copies together. tests/serial-mock.sh checks the copies and the format rules.
 tty_usbdev() {
   local sys=$1 dev
   dev=$(readlink -f "$2/device" 2>/dev/null) || return 1
@@ -1089,12 +1091,20 @@ entry_matches() {
   sn=$(cat "$dev/serial" 2>/dev/null) || return 1
   [[ $sn == "${id:10}" ]]
 }
+# serial_rule_line ENTRY – the udev rule line for one checked VID:PID[:SERIAL] (serial_check):
+# owner "$U" for the tty whose own USB device has that VID:PID and, if pinned, ID_SERIAL_SHORT.
+serial_rule_line() {
+  local e=$1 serial_match
+  serial_match="ENV{ID_VENDOR_ID}==\"${e:0:4}\", ENV{ID_MODEL_ID}==\"${e:5:4}\""
+  [[ -z ${e:10} ]] || serial_match+=", ENV{ID_SERIAL_SHORT}==\"${e:10}\""
+  printf '%s\n' "SUBSYSTEM==\"tty\", KERNEL==\"ttyUSB[0-9]*|ttyACM[0-9]*\", IMPORT{builtin}=\"usb_id\", $serial_match, OWNER=\"$U\""
+}
 # serial_report – after 'udevadm settle': did the rule do what 'start' expects? For each enabled
 # entry, the port 'start' would match in sysfs and its owner; then any USB serial port owned by "$U"
 # that no entry matches. Notices only, never aborts – the board may simply be unplugged. Device
 # strings (udev's serial number) are filtered like start's usb_str before printing.
 serial_report() {
-  local e t name dev owner us hit
+  local e t name dev owner us uf um hit
   for e in "${USB_SERIAL[@]}"; do
     hit=0
     for t in /sys/class/tty/ttyUSB* /sys/class/tty/ttyACM*; do
@@ -1109,8 +1119,12 @@ serial_report() {
         echo "  $e: connected as $name, owner $U ✓"
       else
         us=$(udevadm info -q property -n "/dev/$name" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p') || us=
-        us=$(printf '%s' "$us" | LC_ALL=C tr -cd '[:alnum:] ._:/()+-'); us=${us:0:64}
-        echo "! $e: connected as $name but owner is $owner – rule did not apply (udev ID_SERIAL_SHORT=${us:--})"
+        # Exactly start's safe_str (copy – change all together): filter, compare BEFORE cutting to
+        # 64 (a clean long value gets no marker), '-' if nothing is left, "(sanitised)" if changed
+        uf=$(printf '%s' "$us" | LC_ALL=C tr -cd '[:alnum:] ._:/()+-')
+        um=${uf:0:64}; [[ -n $uf ]] || um=-
+        [[ $uf == "$us" ]] || um+=" (sanitised)"
+        echo "! $e: connected as $name but owner is $owner – rule did not apply (udev ID_SERIAL_SHORT=$um)"
         echo "  check with: claude-box-start --list-serial"
       fi
     done
@@ -1138,6 +1152,12 @@ if [[ -e $CONF/usb-serial ]]; then
   # A broken stored list only matters if it is to be kept (no --usb-serial given) – serial_check
   # aborts then; with a new list or 'off' it is replaced anyway.
   if (( ! ${#serial_args[@]} )); then
+    # A list without entries (e.g. only comments left after a hand edit) is not silently turned
+    # into "no enablement" – say what to do instead.
+    (( ${#old_serial[@]} )) \
+      || abort "6c ✗ ABORT: $CONF/usb-serial contains no entry" \
+               "set it with: sudo claude-box-setup --usb-serial VID:PID[:SERIAL] [--usb-serial …]" \
+               "or remove it with: sudo claude-box-setup --usb-serial off"
     serial_check "6c: $CONF/usb-serial" "${old_serial[@]}"
     old_serial=("${serial_list[@]}")
   fi
@@ -1151,6 +1171,35 @@ else
 fi
 if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   command -v udevadm >/dev/null || abort "6c ✗ ABORT: 'udevadm' is missing (systemd-udev)"
+  # A running --serial session holds start's serial lock: $lockdir/claude-box.serial.lock, where
+  # start's lockdir is your runtime dir ($XDG_RUNTIME_DIR, normally /run/user/<uid>). Its ttys
+  # were passed at its start – a changed list reaches it only after a restart, and a board removed
+  # here falls back to root on the host, so that session may lose access. Notice only, no abort.
+  # The probe runs as $SUDO_USER, never as root: the path is in a directory that user controls, so
+  # a symlink swapped in after the -f/-L pre-check would still be followed – but only with that
+  # user's own rights (root opening a tty would assert DTR and can reset a board). Read-only open,
+  # shared non-blocking try, timeout 5 s (a FIFO would block the open). Only an explicit "held"
+  # from flock counts; anything unclear (other runtime dir, no file, runuser/setpriv missing or
+  # failing) says nothing.
+  # Known, accepted: the shared lock is held for a moment, so a 'start --serial' starting at that
+  # very instant can abort with "another --serial session is already using the port(s)" – start
+  # it again.
+  serial_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.serial.lock
+  if [[ -f $serial_lock && ! -L $serial_lock ]]; then
+    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+    lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
+    lock_state=
+    if command -v runuser >/dev/null; then
+      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null) || true
+    elif command -v setpriv >/dev/null; then
+      lock_state=$(setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
+                     -- "${lock_probe[@]}" 2>/dev/null) || true
+    fi
+    if [[ $lock_state == held ]]; then
+      echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
+      echo "  a removed board may lose access in that session"
+    fi
+  fi
   if (( ${#USB_SERIAL[@]} )); then
     rm -f -- "$tmp"
     tmp=""
@@ -1161,9 +1210,7 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
       "# usb_id sets ID_* from the tty's OWN USB device (never a hub or other ancestor)." \
       > "$tmp"
     for e in "${USB_SERIAL[@]}"; do
-      serial_match="ENV{ID_VENDOR_ID}==\"${e:0:4}\", ENV{ID_MODEL_ID}==\"${e:5:4}\""
-      [[ -z ${e:10} ]] || serial_match+=", ENV{ID_SERIAL_SHORT}==\"${e:10}\""
-      printf '%s\n' "SUBSYSTEM==\"tty\", KERNEL==\"ttyUSB[0-9]*|ttyACM[0-9]*\", IMPORT{builtin}=\"usb_id\", $serial_match, OWNER=\"$U\"" >> "$tmp"
+      serial_rule_line "$e" >> "$tmp"
     done
     install -m 644 -o root -g root "$tmp" "$SERIAL_RULE"
     printf '%s\n' \
