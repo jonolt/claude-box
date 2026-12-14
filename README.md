@@ -83,16 +83,29 @@ out of scope for these unprivileged scripts.
 
 ## Serial-port passthrough (optional, off by default)
 
-`sudo claude-box-setup --usb-serial VID:PID[:SERIAL]` enables one USB serial port (`/dev/ttyUSB*` or
-`/dev/ttyACM*`, typically a dev board's USB-UART bridge); `claude-box-start --serial` then
-passes exactly that tty into the box (combinable with `--usb`). The box gets serial data and
-DTR/RTS only – not the raw USB device – so it can read logs and flash the chip behind the
-bridge, but not reprogram the bridge. The BadUSB caveat above applies to the target chip if
-it has its own USB port. Your host user keeps access to the port (dialout/uucp group).
-Give the adapter's USB serial number (`udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT`):
-common bridge VID:PIDs (CP210x, CH340, FTDI) are shared by countless devices, and without it
-any of them plugged in is handed to the box. Start prints manufacturer/product/serial of the
-port it passes through.
+`sudo claude-box-setup --usb-serial VID:PID[:SERIAL]` enables a USB serial port (`/dev/ttyUSB*` or
+`/dev/ttyACM*`, a dev board's USB-UART bridge or its native USB port); `claude-box-start --serial`
+then passes exactly that tty into the box (combinable with `--usb`). Repeat the option to enable
+up to four boards, e.g. two that talk to each other – the given list replaces the old one as a
+whole, and `--serial` passes one tty per enabled board that is plugged in (missing ones are
+skipped with a notice):
+
+    sudo claude-box-setup --usb-serial 2886:8045:3712289D886D0781 --usb-serial 303a:1001:58:E6:C5:19:A1:F8
+
+The box gets serial data and DTR/RTS only – not the raw USB device – so it can read logs and
+flash the chip behind a bridge, but not reprogram the bridge. The BadUSB caveat above applies to
+the target chip if it has its own USB port. Your host user keeps access to the ports
+(dialout/uucp group), e.g. to flash from the host.
+Give each device's USB serial number (`udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT`; it may
+contain `:`, ESP32 native USB uses its MAC): common bridge VID:PIDs (CP210x, CH340, FTDI) are shared
+by countless devices, and without it any of them plugged in is handed to the box. Two entries that
+could match the same port are refused. Start prints manufacturer/product/serial of every port it
+passes through.
+
+**Re-enumeration:** the box gets each tty once, at start. When a board re-enumerates (unplugged,
+native-USB reset, flashed from the host) the box keeps only the old node. The kernel hands out
+`ttyACMn`/`ttyUSBn` lowest-free-first and cannot be told to reserve a number, so the port works
+again only if the board gets the same number back; otherwise restart the session.
 
 ## Session file
 
