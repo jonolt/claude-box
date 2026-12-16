@@ -219,6 +219,8 @@ check "c/T2: opt-in wording, replaces-the-list and total-of-4 notice, identify h
    && has '$TMP/t2' 'at most 4 entries in total: 2 enabled, so append at most 2.' \
    && has '$TMP/t2' 'Not sure which is which? Unplug one board and run --list-serial again; the port path shows the physical USB port.' \
    && hasnt '$TMP/t2' 'Suggested line'"
+check "c/T2: identify hint warns about boards in use ('not a board a running …')" "$TMP/t2" \
+  has "$TMP/t2" "  – not a board a running --serial session or a host program is using (it loses its port)."
 
 # T4b: base command + candidate tokens chosen for the two boards: setup accepts them, start matches
 # them without an abort. (1) NRF enabled, ESP a candidate (ABC123 left out); (2) nothing enabled,
@@ -257,8 +259,23 @@ check "c: USB port path 1-3.2 shown, a non-port name shown as '?'" "$TMP/tg" eva
 # T3: unpinnable, ambiguous, multi-port and hostile devices -> never added, never a bare VID:PID
 t3() { S; trusted; conf c3 "$NRF" "$ESP"; list_serial "$MB"; }
 run "$TMP/t3" t3
-check "c/T3: no base command, no candidates (nothing addable)" "$TMP/t3" eval \
-  "! has_base '$TMP/t3' && [[ -z \$(cand_tokens '$TMP/t3') ]] && hasnt '$TMP/t3' '$CANDHDR' && has '$TMP/t3' 'Nothing to add'"
+check "c/T3: nothing addable -> no candidates, 'Nothing to add'" "$TMP/t3" eval \
+  "[[ -z \$(cand_tokens '$TMP/t3') ]] && hasnt '$TMP/t3' '$CANDHDR' && has '$TMP/t3' 'Nothing to add'"
+# T3a: config NRF+ESP, nothing addable -> the base command (exactly the enabled entries, after
+# 'Nothing to add') and the REPLACES note are still printed: the notes invite enabling by hand
+mapfile -t btok < <(base_tokens "$TMP/t3")
+check "c/T3a: nothing addable -> Base command with exactly the enabled entries, after 'Nothing to add'" "$TMP/t3" eval \
+  "base_ok '$TMP/t3' && [[ \$(grep -c '^Base command' '$TMP/t3') == 1 && '${btok[*]}' == '$NRF $ESP' ]] \
+   && [[ \$(grep -n 'Nothing to add' '$TMP/t3' | cut -d: -f1) -lt \$(grep -n '^Base command' '$TMP/t3' | cut -d: -f1) ]]"
+check "c/T3a: nothing addable -> REPLACES note and total, no identify hint" "$TMP/t3" eval \
+  "has '$TMP/t3' 'REPLACES the enabled one as a whole (hence the base command)' \
+   && has '$TMP/t3' 'at most 4 entries in total: 2 enabled, so append at most 2.' && hasnt '$TMP/t3' 'Not sure which is which'"
+# T3b: no port at all, no config -> bare base command and the note
+t3b() { S; trusted; noconf c3b; mkdir -p "$TMP/mockEmpty/class/tty"; list_serial "$TMP/mockEmpty"; }
+run "$TMP/t3b" t3b
+check "c/T3b: no port, no config -> bare base command and REPLACES note, no 'Nothing to add'" "$TMP/t3b" eval \
+  "grep -qx '$BASEPFX' '$TMP/t3b' && has '$TMP/t3b' 'REPLACES the enabled one' && hasnt '$TMP/t3b' 'Nothing to add' \
+   && has '$TMP/t3b' 'No USB serial port'"
 for p in "ttyUSB0: not added – cannot be pinned (serial number outside" \
          "ttyUSB1: not added – cannot be pinned (no serial number); enable only by hand if you accept that EVERY device with 1a86:7523 is handed over" \
          "ttyUSB2: not added – cannot be pinned" "ttyUSB5: not added – cannot be pinned (no serial number)" \
@@ -370,7 +387,7 @@ check "c/T9: bare entry on two devices aborts as ambiguous" "$TMP/t9" eval \
 # candidate token ever appears on the base-command line, and the base line holds nothing else
 allpinned=1 baseclean=1 nbase=0
 : >"$TMP/allc.log"
-for f in t2 t3 t4l1 t4l2 tg t5 t5b t5c t5d t5e t6 t7a t7b t8 t10 t10b; do
+for f in t2 t3 t3b t4l1 t4l2 tg t5 t5b t5c t5d t5e t6 t7a t7b t8 t10 t10b; do
   while read -r t; do [[ $t != BAD && ${#t} -gt 10 ]] || { allpinned=0; echo "$f: bare/bad candidate $t" >>"$TMP/allc.log"; }; done \
     < <(cand_tokens "$TMP/$f")
   base_ok "$TMP/$f" || { baseclean=0; echo "$f: base line malformed" >>"$TMP/allc.log"; }
@@ -386,6 +403,12 @@ check "c: no candidate token on any base-command line ($nbase base lines checked
 check "c: start's missing-config hint asks for VID:PID:SERIAL and points to --list-serial" - eval \
   "grep -qF 'enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial)' '$START' \
    && ! grep -qF -- '--usb-serial VID:PID\"' '$START'"
+
+check "c: setup no longer promises a 'ready --usb-serial line'" - eval "! grep -qF 'ready --usb-serial line' '$SETUP'"
+check "c: setup's enable hints ask for VID:PID:SERIAL and point to --list-serial (6c footer, empty-list abort)" - eval \
+  "grep -qF 'echo \"6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))\"' '$SETUP' \
+   && grep -qF '\"set it with: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …] (find the values with: claude-box-start --list-serial)\"' '$SETUP' \
+   && ! grep -qE '(enable|set it) with: sudo claude-box-setup --usb-serial VID:PID\\[' '$SETUP'"
 
 echo "== (e) no control characters from config or device names"
 e1() { S; conf e1 "2886:8045:a${ESC}[31mb"; load_serial_ids "$CONF/usb-serial" || abort "${serial_err[@]}"; }
@@ -426,6 +449,23 @@ g2() { T; CONF=$TMP/conf-g2; mkdir -p "$CONF"; printf '%s\n' "$NRF" >"$CONF/usb-
        serial_args=(); source "$TMP/setup-keep.sh"; echo "USB_SERIAL=${USB_SERIAL[*]}"; }
 run "$TMP/g2" g2
 check "g: stored list kept" "$TMP/g2" eval "[[ \$rc == 0 ]] && has '$TMP/g2' 'USB_SERIAL=$NRF'"
+# a new list replacing the stored one: 'removed:' names the dropped entries (only when there are
+# any), 'kept:'/'added:' the rest; stored VID:PID compared in lower case
+g5() { T; CONF=$TMP/conf-g5; rm -rf "$CONF"; mkdir -p "$CONF"; read -ra old <<<"$OLD"; printf '%s\n' "${old[@]}" >"$CONF/usb-serial"
+       read -ra serial_args <<<"$NEW"; serial_new=("${serial_args[@]}")
+       source "$TMP/setup-keep.sh"; echo "USB_SERIAL=${USB_SERIAL[*]}"; }
+OLD="$NRF $ESP" NEW=$NRF run "$TMP/g5a" g5
+check "g: list shrinks -> 'removed:' lists the dropped entry, 'kept:' the rest, nothing added" "$TMP/g5a" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/g5a' '  removed: $ESP' && has '$TMP/g5a' '  kept: $NRF' && hasnt '$TMP/g5a' 'added:' \
+   && has '$TMP/g5a' 'USB_SERIAL=$NRF'"
+OLD=$NRF NEW="$NRF $ESP" run "$TMP/g5b" g5
+check "g: only adding -> 'added:', nothing about removal" "$TMP/g5b" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/g5b' '  added: $ESP' && has '$TMP/g5b' '  kept: $NRF' && hasnt '$TMP/g5b' 'removed'"
+OLD=10C4:EA60:X NEW=10c4:ea60:X run "$TMP/g5c" g5
+check "g: stored VID:PID in upper case = same entry -> kept, not removed" "$TMP/g5c" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/g5c' '  kept: 10c4:ea60:X' && hasnt '$TMP/g5c' 'removed'"
+OLD=$NRF NEW=off run "$TMP/g5d" g5
+check "g: 'off' -> no replace notice" "$TMP/g5d" eval "[[ \$rc == 0 ]] && hasnt '$TMP/g5d' 'replaces the stored one'"
 # running --serial session (lock held) -> notice; no session, no lock file, a symlink or a FIFO ->
 # silent. setpriv and runuser are stubbed (the test is not root): they log their arguments, whether
 # fd 9 (setup's own lock) reached them, and run the probe as the test user. PATH holds only the

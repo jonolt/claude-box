@@ -122,8 +122,14 @@ has a udev `ID_SERIAL_SHORT` equal to that serial number, or an unknown one whil
 number. Two boards of one type with different serial numbers are both candidates. A bare VID:PID
 is never a candidate. Nothing tells an unrelated adapter of the same type (Zigbee stick, UPS cable,
 3D printer) from your board: if unsure, unplug one board and run `--list-serial` again – the port
-path shows the physical USB port. With an invalid or untrusted enabled list it prints neither a
-base command nor candidates.
+path shows the physical USB port; not a board that a running `--serial` session or a host program
+is using (it loses its port). The base command and the replaces-the-list note are printed whenever
+the enabled list is valid or absent, also when there is nothing to add (`Nothing to add: …`) – for
+enabling a device from the notes by hand. With an invalid or untrusted enabled list it prints
+neither a base command nor candidates.
+
+When a new `--usb-serial` list replaces a stored one, setup prints before writing which stored
+entries are `removed:`, which are `kept:` and which are `added:` (notice only; the change is made).
 
 If a `--serial` session is running, `sudo claude-box-setup --usb-serial …` warns that the change
 reaches it only after a restart. It looks for the session's lock only in the default runtime

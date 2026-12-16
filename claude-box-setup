@@ -513,7 +513,8 @@ done
 #                       'claude-box-start --serial' (step 6c) – usually the USB-UART bridge or the
 #                       native USB port of a dev board (lsusb "ID xxxx:yyyy"). SERIAL = the device's
 #                       USB serial number ('claude-box-start --list-serial' shows it, warns if it
-#                       cannot be pinned and prints a ready --usb-serial line): strongly recommended, CP210x/CH340/FTDI VID:PIDs are in countless devices. It may
+#                       cannot be pinned, prints a base command with the enabled list and, opt-in,
+#                       candidates to append): strongly recommended, CP210x/CH340/FTDI VID:PIDs are in countless devices. It may
 #                       contain ':' (ESP32 native USB uses its MAC, e.g. 303a:1001:58:E6:C5:19:A1:F8).
 #                       Repeat the option for several boards (at most 4): the given list REPLACES
 #                       the enabled one as a whole – always name all boards you want.
@@ -1156,7 +1157,7 @@ if [[ -e $CONF/usb-serial ]]; then
     # into "no enablement" – say what to do instead.
     (( ${#old_serial[@]} )) \
       || abort "6c ✗ ABORT: $CONF/usb-serial contains no entry" \
-               "set it with: sudo claude-box-setup --usb-serial VID:PID[:SERIAL] [--usb-serial …]" \
+               "set it with: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …] (find the values with: claude-box-start --list-serial)" \
                "or remove it with: sudo claude-box-setup --usb-serial off"
     serial_check "6c: $CONF/usb-serial" "${old_serial[@]}"
     old_serial=("${serial_list[@]}")
@@ -1168,6 +1169,23 @@ elif [[ ${serial_args[*]} == off ]]; then
   USB_SERIAL=()
 else
   USB_SERIAL=("${serial_new[@]}")
+fi
+# A new list REPLACES the stored one as a whole: say which stored entries go, before writing
+# (notice only). Stored entries are compared with VID:PID in lower case (as serial_check writes
+# them); control characters are stripped before printing (a hand-edited file is not checked here).
+if (( ${#serial_args[@]} && ${#old_serial[@]} )) && [[ ${serial_args[*]} != off ]]; then
+  serial_gone=() serial_kept=() serial_added=()
+  for e in "${old_serial[@]}"; do
+    e=$(printf '%s%s' "$(tr A-F a-f <<<"${e:0:9}")" "${e:9}" | LC_ALL=C tr -d '[:cntrl:]')
+    if [[ " ${USB_SERIAL[*]} " == *" $e "* ]]; then serial_kept+=("$e"); else serial_gone+=("$e"); fi
+  done
+  for e in "${USB_SERIAL[@]}"; do
+    [[ " ${serial_kept[*]} " == *" $e "* ]] || serial_added+=("$e")
+  done
+  echo "6c: the new --usb-serial list replaces the stored one ($CONF/usb-serial):"
+  (( ! ${#serial_gone[@]} ))  || echo "  removed: ${serial_gone[*]}"
+  (( ! ${#serial_kept[@]} ))  || echo "  kept: ${serial_kept[*]}"
+  (( ! ${#serial_added[@]} )) || echo "  added: ${serial_added[*]}"
 fi
 if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   command -v udevadm >/dev/null || abort "6c ✗ ABORT: 'udevadm' is missing (systemd-udev)"
@@ -1243,7 +1261,7 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   fi
   serial_report
 else
-  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID[:SERIAL])"
+  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"
 fi
 
 # Build images (part of setup, but already runs as "claude", not as root)

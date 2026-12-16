@@ -403,31 +403,36 @@ list_serial() {
     echo "Fix it first: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …], or --usb-serial off"
     return 0
   fi
-  if (( ${#added[@]} == 0 )); then
-    if (( ${#names[@]} )); then echo "Nothing to add: no connected port is unmatched, pinnable and unique."; fi
-    return 0
-  fi
   for s in "${line[@]}"; do   # only charset-valid tokens are ever printed as --usb-serial values
     [[ $s =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._:-]{1,64})?$ ]] \
       || { echo "No base command and no candidates: unexpected entry (internal error)"; return 0; }
   done
+  if (( ${#added[@]} == 0 && ${#names[@]} )); then
+    echo "Nothing to add: no connected port is unmatched, pinnable and unique."
+  fi
   # The base command holds ONLY the valid enabled entries (root-owned config) – never a candidate.
+  # It is printed whenever the config is ok or absent, also with nothing to add: the notes above
+  # invite enabling a device by hand, and that list must start from the enabled one.
   # Candidates are opt-in: one row each, the user appends the tokens of their own boards by hand.
   printf 'Base command (keeps the enabled list): sudo claude-box-setup'
   (( ! ${#serial_ids[@]} )) || printf ' --usb-serial %s' "${serial_ids[@]}"
   echo
   (( ! ${#missing[@]} )) || echo "  (it keeps these although they are not connected now: ${missing[*]})"
-  echo "Candidates – append only the ones that are YOUR boards:"
-  for dev in "${added[@]}"; do
-    port=${dev##*/}   # the USB device's sysfs name = its physical port path (bus-port[.port…])
-    [[ $port =~ ^[0-9]+(-[0-9]+)(\.[0-9]+)*$ ]] || port='?'
-    echo "    ${dev_ttys[$dev]}  USB port $port  ($(usb_str "$dev/manufacturer") / $(usb_str "$dev/product"))  --usb-serial ${dev_vp[$dev]}:${dev_sn[$dev]}"
-  done
+  if (( ${#added[@]} )); then
+    echo "Candidates – append only the ones that are YOUR boards:"
+    for dev in "${added[@]}"; do
+      port=${dev##*/}   # the USB device's sysfs name = its physical port path (bus-port[.port…])
+      [[ $port =~ ^[0-9]+(-[0-9]+)(\.[0-9]+)*$ ]] || port='?'
+      echo "    ${dev_ttys[$dev]}  USB port $port  ($(usb_str "$dev/manufacturer") / $(usb_str "$dev/product"))  --usb-serial ${dev_vp[$dev]}:${dev_sn[$dev]}"
+    done
+  fi
   room=$(( SERIAL_MAX - ${#serial_ids[@]} ))
   echo "The --usb-serial list you give REPLACES the enabled one as a whole (hence the base command);"
   echo "at most $SERIAL_MAX entries in total: ${#serial_ids[@]} enabled, so append at most $room."
   (( room > 0 )) || echo "  No room left: to add a board, leave out an enabled entry you no longer use."
+  (( ${#added[@]} )) || return 0
   echo "Not sure which is which? Unplug one board and run --list-serial again; the port path shows the physical USB port."
+  echo "  – not a board a running --serial session or a host program is using (it loses its port)."
 }
 
 # Options and optional project name
