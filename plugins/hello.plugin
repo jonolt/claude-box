@@ -1,0 +1,27 @@
+#!/bin/bash
+# @name: hello
+# @version: 1
+# @apt: jq
+# @env: HELLO_GREETING=hello-from-the-hello-plugin
+# @path: /opt/hello/bin
+# ---- body ----
+# Test plugin for the plugin mechanism (claude-box-setup step 7): no download, small.
+# build  – runs in the image build as root, HOME=/tmp/h; writes only below /opt/hello.
+#          It does not see its own @env (the image ENV comes after the last plugin).
+# verify – runs like a session: user box, read-only system, no network, fresh home.
+set -euo pipefail
+P=/opt/hello
+build() {
+  mkdir -p "$P/bin"
+  printf '#!/bin/sh\necho "${HELLO_GREETING:-no greeting}"\n' > "$P/bin/hello"
+  chmod 755 "$P/bin/hello"
+}
+verify() {
+  [ "$(hello)" = hello-from-the-hello-plugin ]       # @path and @env are in the image
+  [ "$(jq -n '1 + 1')" = 2 ]                          # the @apt package is installed
+  if touch "$P/x" 2>/dev/null; then echo "/opt/hello is writable" >&2; exit 1; fi
+  touch "$HOME/.hello-ok"                             # the home is writable
+  [ "$(id -u)" = 1000 ]                               # runs as box
+  if curl -fsS --max-time 5 https://example.com >/dev/null 2>&1; then echo "network reachable" >&2; exit 1; fi
+}
+case "${1-}" in build|verify) "$1" ;; *) exit 2 ;; esac

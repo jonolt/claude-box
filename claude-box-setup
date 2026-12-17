@@ -41,6 +41,11 @@
 #    git status --porcelain            # must be empty (only reviewed, committed states)
 #    sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/
 #    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
+#  Image plugins (step 7) the same way, from the reviewed copy's plugins/ – only those you use
+#  (step 7 is NOT tested on a host yet – build, verify, tags, cleanup; sessions do not use plugin
+#  images yet, T7b):
+#    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
+#    cmp <(git show HEAD:plugins/<name>.plugin) /etc/claude-box/plugins/<name>.plugin
 #  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
 #    sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /srv/claude-reviewed
 #    git clone <your own copy, e.g. ~/Syncthing/…/claude-sandbox> /srv/claude-reviewed/claude-sandbox
@@ -61,9 +66,11 @@
 #    sudo claude-box-setup             # once: steps 1–6 + build images (repeatable)
 #    sudo claude-box-setup --update    # the same, but build images without cache (current packages)
 #    sudo claude-box-setup --show-updates   # read-only: upstream values for the pins (see PINS below)
+#    sudo claude-box-setup --plugins-only   # only the plugin images (step 7, IMAGE PLUGINS below)
 #    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
 #    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
-#    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable ONE USB serial port (step 6c)
+#    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable USB serial port(s) (step 6c);
+#                                     repeat the option for several boards (at most 4)
 #    sudo claude-box-setup --usb-serial off      # remove the serial enablement again
 #    claude-box-start                  # start proxy + Claude: steps 7–8 (without root, without password)
 #    claude-box-team build SPEC.md     # as YOU (not root): build an agent team into /srv/claude-work-teams (step 4e)
@@ -99,6 +106,15 @@ INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name, renamed once in step 4c
 REVIEWED_ROOT=/srv/claude-reviewed     # your reviewed repos – only you, no claude (step 4d)
 TEAM_ROOT=/srv/claude-work-teams      # built agent teams (claude-box-team), claude read-only (step 4e)
+PLUGIN_DIR=$CONF/plugins              # image plugins, one file each (step 7, IMAGE PLUGINS below)
+PROJECT_PLUGINS=$CONF/project-plugins # which project gets which plugins (root edits it)
+PROJECT_IMAGES=$CONF/project-images   # project → verified plugin image ID (setup writes it; start reads it from T7b on – not yet)
+PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image
+PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (plugin_image_ref)
+VERIFY_TIMEOUT=1800                   # seconds one plugin's verify run may take
+MEMORY=4g PIDS=512                    # the verify run's limits – keep equal to claude-box-start's
+declare -A PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_SHA=()
+PROJECTS=()
 PODMAN_MIN=4.3.0                      # --userns=keep-id:uid=… exists from this version on
 
 # PINS – the build inputs (B4). The images are built from exactly these: a rebuild gets the same
@@ -273,6 +289,237 @@ base_ok() {  # base_ok IMAGE REF
   (( ${#base[@]} > 0 && ${#built[@]} > ${#base[@]} )) && [[ ${built[*]:0:${#base[@]}} == "${base[*]}" ]]
 }
 
+# Read from a built image: its ID; a command run in it without network
+inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
+in_image() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --entrypoint "$ep" "$img" "$@"; }
+# … as the container's root (reads files a plugin made root-only); only for plugin images (step 7)
+in_image_root() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --user 0 --entrypoint "$ep" "$img" "$@"; }
+
+# IMAGE PLUGINS (T7) – toolchains prebuilt into a project's own image.
+#   $CONF/plugins/<name>.plugin   one file per toolchain (installed like the scripts, from the
+#                                 reviewed copy's plugins/ – never from the project folder)
+#   $CONF/project-plugins         "project: plugin plugin …" – the line order is the build order
+#   $CONF/project-images          written by setup after verify: "project: <image ID>"; 'start'
+#                                 runs that project in exactly this image
+#   $CONF/project-manifests/<p>   build record per plugin image
+# A plugin file is PARSED here, never sourced (setup is root); its body runs only inside the
+# build container ('bash /opt/<name>/.plugin build') and in the verify run ('… verify').
+# STATUS: fixed after the review of 2026-12-17, but NOT tested on a host yet (build, verify,
+# tags, cleanup) – only the podman-free parts are covered by tests/plugin-mock.sh.
+# Same check as 'start' (byte-identical copy): a root-owned file/folder nobody else can write,
+# no symlink.
+root_policy() {
+  local kind=$1 p=$2
+  [[ ! -L $p && -r $p && $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
+    && { [[ $kind == f && -f $p ]] || [[ $kind == d && -d $p ]]; }
+}
+
+PLUGIN_NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
+# Environment keys a plugin may not set: they belong to the box (proxy, home, user, Claude Code,
+# box-entry) or change how programs are loaded or configured:
+#   BASH_ENV, ENV       a file every non-interactive bash / every POSIX sh sources at start
+#   NODE_OPTIONS        options (e.g. --require) for every node process
+#   GIT_CONFIG*         GIT_CONFIG, GIT_CONFIG_COUNT/_KEY_n/_VALUE_n, _GLOBAL, _SYSTEM, _NOSYSTEM,
+#                       _PARAMETERS: inject git config (core.hooksPath, core.fsmonitor, …) past
+#                       the image's read-only /etc/gitconfig
+env_key_denied() {
+  case $1 in
+    PATH|HOME|USER|SHELL|LD_*|*_PROXY|*_proxy|NO_PROXY|ANTHROPIC_*|CLAUDE_*|DISABLE_*|BOX_*) return 0 ;;
+    BASH_ENV|ENV|NODE_OPTIONS|GIT_CONFIG|GIT_CONFIG_*) return 0 ;;
+  esac
+  return 1
+}
+# A plugin image's name: one repository per plugin-input hash, one TAG PER PROJECT – two projects
+# with the same plugins never share (or move) each other's tag. Project names are <= 64 chars of
+# [A-Za-z0-9_][A-Za-z0-9._-]* (plugins_snapshot), within podman's tag rules (<= 128 chars, same
+# characters). ASSUMPTION: podman tag syntax from memory (A6). The build tag is in another
+# repository ('-new-'): a hash is hex, so it never collides with a final name.
+# plugin_image_ref / plugin_build_ref PHASH PROJECT
+plugin_image_ref() { printf '%s-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
+plugin_build_ref() { printf '%s-new-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
+# stale_plugin_ids KEEP_ID… – reads 'podman images --no-trunc --format "{{.ID}} {{.Repository}}"'
+# lines and prints (once each) the IDs of plugin images (and untagged images) that are NOT in
+# KEEP (the IDs in $PROJECT_IMAGES and the base image): what may be removed with 'podman rmi'.
+# ASSUMPTION: --no-trunc may print the ID as 'sha256:<hex>' (A6) – both forms are accepted.
+stale_plugin_ids() {
+  local id repo k
+  local -A keep=() seen=()
+  for k in "$@"; do [[ -n $k ]] && keep[$k]=1; done
+  while read -r id repo _; do
+    id=${id#sha256:}
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || continue
+    [[ $repo == "$PLUGIN_IMAGE_PREFIX"-* || $repo == '<none>' ]] || continue
+    [[ -z ${keep[$id]-} && -z ${seen[$id]-} ]] || continue
+    seen[$id]=1; echo "$id"
+  done
+  return 0
+}
+# claude_code_dir_ok – reads 'find /etc/claude-code' (as root in the image) and succeeds only if it
+# is exactly what the Containerfile creates after its rm: no file a plugin layer left behind.
+claude_code_dir_ok() {
+  [[ $(LC_ALL=C sort) == "$(printf '%s\n' /etc/claude-code /etc/claude-code/.claude /etc/claude-code/.claude/agents \
+        /etc/claude-code/CLAUDE.md /etc/claude-code/managed-settings.d /etc/claude-code/managed-settings.json | LC_ALL=C sort)" ]]
+}
+# /opt/<name>[/component…] – no '.' or '..' component
+plugin_path_ok() {  # plugin_path_ok NAME VALUE
+  [[ $2 =~ ^/opt/$1(/[A-Za-z0-9._-]+)*$ && /$2/ != */./* && /$2/ != */../* ]]
+}
+
+# parse_plugin FILE NAME – checks the header and fills P_VERSION P_DEPENDS P_APT P_ENV P_PATH P_GIT.
+# Header = line 2 up to the exact line '# ---- body ----'; each line exactly '# @key: value'.
+parse_plugin() {
+  local f=$1 name=$2 i key val w k v line
+  local -a L words
+  local -A once=() envk=()
+  local -; set -f   # no globbing of header values (a '*' must stay a '*'); restored on return
+  local LC_ALL=C    # character ranges mean ASCII, whatever the caller's locale
+  local re_line='^# @([a-z-]+): ([^[:space:]]|[^[:space:]].*[^[:space:]])$'
+  P_VERSION="" P_DEPENDS=() P_APT=() P_ENV=() P_PATH=() P_GIT=()
+  _plugin_bad() { abort "✗ ABORT: plugin '$name': line $((i + 1)): $1" "the line: ${line@Q}" "file: $PLUGIN_DIR/$name.plugin"; }
+  mapfile -t L < "$f"
+  i=0 line=${L[0]-}
+  [[ $line == '#!/bin/bash' ]] || _plugin_bad "line 1 must be exactly #!/bin/bash"
+  for (( i = 1; i < ${#L[@]}; i++ )); do
+    line=${L[i]}
+    [[ $line == '# ---- body ----' ]] && break
+    [[ $line =~ $re_line ]] \
+      || _plugin_bad "not '# @key: value' (no blank lines, comments, tabs, CR or trailing spaces in the header)"
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    case $key in
+      name|version|depends)
+        [[ -z ${once[$key]-} ]] || _plugin_bad "@$key given twice"
+        once[$key]=1 ;;
+    esac
+    case $key in
+      name)    [[ $val == "$name" ]] || _plugin_bad "@name '$val' is not the file name '$name'" ;;
+      version) [[ $val =~ ^[A-Za-z0-9._+-]{1,32}$ ]] || _plugin_bad "invalid @version"; P_VERSION=$val ;;
+      depends)
+        [[ $val =~ ^[^[:space:]]+(\ [^[:space:]]+)*$ ]] || _plugin_bad "words must be separated by single spaces"
+        read -ra words <<< "$val"
+        for w in "${words[@]}"; do
+          [[ $w =~ $PLUGIN_NAME_RE && $w != "$name" ]] || _plugin_bad "invalid @depends entry '$w'"
+          P_DEPENDS+=("$w")
+        done ;;
+      apt)
+        [[ $val =~ ^[^[:space:]]+(\ [^[:space:]]+)*$ ]] || _plugin_bad "words must be separated by single spaces"
+        read -ra words <<< "$val"
+        # Debian package names; not ending in '-' or '.' (apt-get reads 'pkg-' as "remove pkg")
+        for w in "${words[@]}"; do [[ $w =~ ^[a-z0-9]([a-z0-9.+-]*[a-z0-9+])?$ ]] || _plugin_bad "invalid @apt package '$w'"; P_APT+=("$w"); done ;;
+      env)
+        [[ $val =~ ^([A-Z_][A-Z0-9_]*)=([A-Za-z0-9_./:,+=-]*)$ ]] || _plugin_bad "@env must be KEY=VALUE (value: A-Z a-z 0-9 _ . / : , + = -)"
+        k=${BASH_REMATCH[1]}
+        ! env_key_denied "$k" || _plugin_bad "@env may not set $k"
+        [[ -z ${envk[$k]-} ]] || _plugin_bad "@env $k given twice"
+        envk[$k]=1; P_ENV+=("$val") ;;
+      path)
+        plugin_path_ok "$name" "$val" || _plugin_bad "@path must be /opt/$name[/…] without . or .."
+        P_PATH+=("$val") ;;
+      git-safe)
+        v=${val%/\*}
+        plugin_path_ok "$name" "$v" || _plugin_bad "@git-safe must be /opt/$name[/…] (optionally ending in /*) without . or .."
+        P_GIT+=("$val") ;;
+      *) _plugin_bad "unknown key @$key" ;;
+    esac
+  done
+  (( i < ${#L[@]} )) || { i=$(( ${#L[@]} - 1 )); line=""; _plugin_bad "no '# ---- body ----' line"; }
+  [[ -n ${once[name]-} && -n $P_VERSION ]] || _plugin_bad "@name and @version are required"
+  unset -f _plugin_bad
+}
+
+# Read the mapping and every plugin it names ONCE into the root-owned folder $1 (a snapshot:
+# what is checked here is exactly what is built later). Fills PROJECTS (in file order) and
+# PROJ_PLUGINS[project]="a b c"; per plugin PL_VERSION/PL_DEPENDS/PL_APT/PL_ENV/PL_PATH/PL_GIT/PL_SHA.
+plugins_snapshot() {
+  local snap=$1 line proj list n w seen d k e
+  local -A seen_proj=() on_line=() env_on_line=()
+  local -; set -f   # the lists below hold '*' (git-safe) – never glob them
+  local LC_ALL=C
+  local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
+  PROJECTS=() PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_SHA=()
+  [[ -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ]] || return 0
+  root_policy d "$CONF" && root_policy f "$PROJECT_PLUGINS" \
+    || abort "✗ ABORT: $PROJECT_PLUGINS (or $CONF) is not a root-owned file nobody else can write (or a symlink)"
+  mkdir -p "$snap/plugins"
+  cat -- "$PROJECT_PLUGINS" > "$snap/project-plugins"
+  while IFS= read -r line; do
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ $line =~ $re_map && ${#BASH_REMATCH[1]} -le 64 \
+       && ${BASH_REMATCH[1]} != *..* ]] \
+      || abort "✗ ABORT: $PROJECT_PLUGINS: not 'project: plugin …' (single spaces, valid names): ${line@Q}"
+    proj=${BASH_REMATCH[1]} list=${BASH_REMATCH[2]# }
+    [[ -z ${seen_proj[$proj]-} ]] || abort "✗ ABORT: $PROJECT_PLUGINS: project '$proj' has two lines"
+    seen_proj[$proj]=1
+    on_line=() env_on_line=()
+    for n in $list; do
+      [[ -z ${on_line[$n]-} ]] || abort "✗ ABORT: $PROJECT_PLUGINS: '$n' twice on the line of '$proj'"
+      if [[ -z ${PL_VERSION[$n]-} ]]; then
+        root_policy d "$PLUGIN_DIR" \
+          || abort "✗ ABORT: $PLUGIN_DIR is missing or not a root-owned folder nobody else can write"
+        root_policy f "$PLUGIN_DIR/$n.plugin" \
+          || abort "✗ ABORT: plugin '$n' (project '$proj'): $PLUGIN_DIR/$n.plugin is missing, a symlink," \
+                   "or not a root-owned file nobody else can write"
+        cat -- "$PLUGIN_DIR/$n.plugin" > "$snap/plugins/$n.plugin"
+        parse_plugin "$snap/plugins/$n.plugin" "$n"
+        PL_VERSION[$n]=$P_VERSION PL_DEPENDS[$n]=${P_DEPENDS[*]} PL_APT[$n]=${P_APT[*]}
+        PL_ENV[$n]=${P_ENV[*]} PL_PATH[$n]=${P_PATH[*]} PL_GIT[$n]=${P_GIT[*]}
+        PL_SHA[$n]=$(sha256sum < "$snap/plugins/$n.plugin" | cut -d' ' -f1)
+      fi
+      for d in ${PL_DEPENDS[$n]}; do
+        [[ -n ${on_line[$d]-} ]] || abort "✗ ABORT: $PROJECT_PLUGINS: '$n' needs '$d' earlier on the line of '$proj'"
+      done
+      for e in ${PL_ENV[$n]}; do
+        k=${e%%=*}
+        [[ -z ${env_on_line[$k]-} ]] \
+          || abort "✗ ABORT: $PROJECT_PLUGINS ($proj): '$n' and '${env_on_line[$k]}' both set $k"
+        env_on_line[$k]=$n
+      done
+      on_line[$n]=1
+    done
+    PROJECTS+=("$proj"); PROJ_PLUGINS[$proj]=$list
+  done < "$snap/project-plugins"
+  chmod -R a+rX "$snap"
+}
+
+# The plugin image's Containerfile: the base Containerfile ($1) with
+#   - the plugin layers inserted BEFORE the Claude Code install (a Claude bump rebuilds only the
+#     layers from there on; the plugins stay cached), and
+#   - the plugins' runtime settings (safe.directory, ENV, PATH) AFTER it: no plugin env or
+#     program is active while the installer and its hash check run, and an earlier plugin's
+#     runtime env (e.g. UV_OFFLINE) never reaches a later plugin's build.
+render_plugin_containerfile() {  # render_plugin_containerfile BASE_CONTAINERFILE PLUGIN…
+  local base=$1 n p g e
+  local -a paths=() gits=() envs=()
+  local -; set -f
+  shift
+  local layers="" runtime=""
+  for n in "$@"; do
+    layers+="# plugin $n ${PL_VERSION[$n]} (sha256 ${PL_SHA[$n]})"$'\n'
+    layers+="COPY plugins/$n.plugin /opt/$n/.plugin"$'\n'
+    [[ -z ${PL_APT[$n]} ]] || layers+="RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${PL_APT[$n]} && rm -rf /var/lib/apt/lists/*"$'\n'
+    layers+="RUN mkdir -p /tmp/h && HOME=/tmp/h bash /opt/$n/.plugin build && rm -rf /tmp/h /tmp/* /var/tmp/* && chmod -R a-w /opt/$n"$'\n'
+    for p in ${PL_PATH[$n]}; do paths+=("$p"); done
+    for g in ${PL_GIT[$n]}; do gits+=("$g"); done
+    for e in ${PL_ENV[$n]}; do envs+=("$e"); done
+  done
+  runtime+="# plugin runtime settings (after the Claude Code install)"$'\n'
+  if (( ${#gits[@]} )); then
+    runtime+="RUN"
+    for g in "${gits[@]}"; do runtime+=" git config --system --add safe.directory '$g' &&"; done
+    runtime+=" true"$'\n'
+  fi
+  for e in "${envs[@]}"; do runtime+="ENV $e"$'\n'; done
+  if (( ${#paths[@]} )); then
+    runtime+="ENV PATH=$(IFS=:; echo "${paths[*]}"):\$PATH"$'\n'
+  fi
+  # Insert at the two anchors; each must exist exactly once
+  [[ $(grep -c '^# Install Claude Code\. ' "$base") == 1 && $(grep -c '^# Fixed rules that settings in the home cannot weaken' "$base") == 1 ]] \
+    || abort "✗ ABORT: setup bug – the anchors for the plugin layers are not in the Containerfile"
+  LAYERS=$layers RUNTIME=$runtime awk '   # ENVIRON: awk -v would rewrite backslashes
+    /^# Install Claude Code\. / { printf "%s", ENVIRON["LAYERS"] }
+    /^# Fixed rules that settings in the home cannot weaken/ { printf "%s", ENVIRON["RUNTIME"] }
+    { print }' "$base"
+}
+
 # STEP 0 – is this script placed so that only root can change it?
 # The file and every folder above it are checked: owned by root, writable for nobody
 # else. Otherwise someone could swap the script before the next sudo.
@@ -298,33 +545,41 @@ done
 # Options:
 #   --update            build images without cache (current apk/apt packages; pins unchanged)
 #   --show-updates      read-only: print the upstream values for the PINS, change nothing
+#   --plugins-only      build only the plugin images (step 7); proxy and base image stay as they are
 #   --usb-dfu VID:PID   the ONE USB device for 'claude-box-start --usb' (step 6b) –
 #                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
 #   --usb-dfu off       remove the USB enablement
 #   without --usb-dfu   keep the existing enablement
-#   --usb-serial VID:PID[:SERIAL]  the ONE USB serial port (ttyUSB*/ttyACM*) for
-#                       'claude-box-start --serial' (step 6c) – usually the USB-UART bridge of a dev
-#                       board (lsusb "ID xxxx:yyyy"). SERIAL = the adapter's USB serial number
-#                       (udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT): strongly recommended,
-#                       CP210x/CH340/FTDI VID:PIDs are in countless devices.
+#   --usb-serial VID:PID[:SERIAL]  a USB serial port (ttyUSB*/ttyACM*) for
+#                       'claude-box-start --serial' (step 6c) – usually the USB-UART bridge or the
+#                       native USB port of a dev board (lsusb "ID xxxx:yyyy"). SERIAL = the device's
+#                       USB serial number ('claude-box-start --list-serial' shows it, warns if it
+#                       cannot be pinned, prints a base command with the enabled list and, opt-in,
+#                       candidates to append): strongly recommended, CP210x/CH340/FTDI VID:PIDs are in countless devices. It may
+#                       contain ':' (ESP32 native USB uses its MAC, e.g. 303a:1001:58:E6:C5:19:A1:F8).
+#                       Repeat the option for several boards (at most 4): the given list REPLACES
+#                       the enabled one as a whole – always name all boards you want.
 #   --usb-serial off    remove the serial enablement; without the option: keep it
 # Everything is checked here BEFORE setup changes anything.
 build_flags=()
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
-serial_arg=""    # the same for --usb-serial
+serial_args=()   # --usb-serial values: empty = keep existing enablement; (off) = remove; otherwise the new list
 show_updates=0
-allowed="allowed: [--update] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off] | --show-updates"
+plugins_only=0   # --plugins-only: skip the proxy and base image, build only the plugin images (step 7)
+allowed="allowed: [--update] [--plugins-only] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]... | --show-updates"
 if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
 [[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --update)    build_flags=(--no-cache) ;;
+    --plugins-only) plugins_only=1 ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
-    --usb-serial)   [[ $# -ge 2 ]] || abort "--usb-serial needs a value – $allowed"
-                    serial_arg=$2; shift; [[ -n $serial_arg ]] || abort "--usb-serial needs a value – $allowed" ;;
-    --usb-serial=*) serial_arg=${1#--usb-serial=}; [[ -n $serial_arg ]] || abort "--usb-serial needs a value – $allowed" ;;
+    --usb-serial)   [[ $# -ge 2 && -n $2 ]] || abort "--usb-serial needs a value – $allowed"
+                    serial_args+=("$2"); shift ;;
+    --usb-serial=*) [[ -n ${1#--usb-serial=} ]] || abort "--usb-serial needs a value – $allowed"
+                    serial_args+=("${1#--usb-serial=}") ;;
     *)           abort "Unknown option '$1' – $allowed" ;;
   esac
   shift
@@ -335,6 +590,9 @@ pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)"
                  "then set them in the reviewed copy, commit, review, install (header of this script)"
 ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
 DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
+# One setup at a time: two runs would build, tag and write $CONF files over each other
+exec 9> /run/claude-box-setup.lock
+flock -n 9 || abort "✗ ABORT: another claude-box-setup is running (lock /run/claude-box-setup.lock)"
 if [[ -n $usb_arg && $usb_arg != off ]]; then
   usb_arg=${usb_arg,,}   # lsusb shows lowercase, udev compares as text – so store lowercase
   [[ $usb_arg =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]] \
@@ -353,29 +611,56 @@ if [[ -n $usb_arg && $usb_arg != off ]]; then
     fi
   done
 fi
-if [[ -n $serial_arg && $serial_arg != off ]]; then
-  # VID:PID lowercase (lsusb shows it so, udev compares as text); the serial number stays
-  # as it is – it is case-sensitive. Its character set is kept to what udev's usb_id leaves
-  # unchanged in ID_SERIAL_SHORT and what is no udev glob (*?[|), so the rule matches literally.
-  [[ $serial_arg =~ ^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._-]{1,64})?$ ]] \
-    || abort "✗ ABORT: --usb-serial '$serial_arg' is not VID:PID[:SERIAL] and not 'off'" \
-               "VID:PID = 4 hex digits each (e.g. 10c4:ea60); SERIAL = 1–64 of A-Z a-z 0-9 . _ -"
-  serial_arg=${BASH_REMATCH[1],,}${BASH_REMATCH[2]}
+# serial_check LIST... – validate --usb-serial entries (or the stored list), normalise them into
+# serial_list or abort. Shared by the argument check here and step 6c (stored list).
+# VID:PID lowercase (lsusb shows it so, udev compares as text); the serial number stays
+# as it is – it is case-sensitive. Its character set is kept to what udev's usb_id leaves
+# unchanged in ID_SERIAL_SHORT (alnum and "#+-.:=@_", minus the ones we do not need) and what is
+# no udev glob (*?[|), so the rule matches literally. ':' is allowed (ESP32 native USB reports
+# its MAC as serial number); the serial is always everything after the 10th character.
+SERIAL_MAX=4
+SERIAL_RE='^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._:-]{1,64})?$'
+serial_check() {  # serial_check WHAT ENTRY... – WHAT names the source in error messages
+  local what=$1 e id seen; shift
+  serial_list=()
+  (( $# <= SERIAL_MAX )) || abort "✗ ABORT: $what: $# serial ports – at most $SERIAL_MAX"
+  for e in "$@"; do
+    [[ $e =~ $SERIAL_RE ]] \
+      || abort "✗ ABORT: $what: '$e' is not VID:PID[:SERIAL]" \
+                 "VID:PID = 4 hex digits each (e.g. 10c4:ea60); SERIAL = 1–64 of A-Z a-z 0-9 . _ : -"
+    id=${BASH_REMATCH[1],,}${BASH_REMATCH[2]}
+    # No two entries may match the same port: not twice the same entry, and a VID:PID without
+    # serial number may not stand next to another entry with that VID:PID ('start' must be able
+    # to tell for every port which entry it belongs to).
+    for seen in "${serial_list[@]}"; do
+      [[ ${seen:0:9} != "${id:0:9}" || ( -n ${seen:10} && -n ${id:10} && ${seen:10} != "${id:10}" ) ]] \
+        || abort "✗ ABORT: $what: '$seen' and '$id' can match the same serial port" \
+                   "give each board its serial number: VID:PID:SERIAL"
+    done
+    serial_list+=("$id")
+  done
+}
+if (( ${#serial_args[@]} )) && [[ ${serial_args[*]} != off ]]; then
+  [[ " ${serial_args[*]} " != *" off "* ]] || abort "--usb-serial off cannot be combined with other --usb-serial values – $allowed"
+  serial_check --usb-serial "${serial_args[@]}"
+  serial_new=("${serial_list[@]}")
   # The rule (step 6c) matches the tty's OWN USB device, so a hub cannot match – but a hub
   # VID:PID is certainly a mistake (the adapter's VID:PID was meant). Refuse it.
   for d in /sys/bus/usb/devices/*; do
     vid=$(cat "$d/idVendor" 2>/dev/null) || continue
     pid=$(cat "$d/idProduct" 2>/dev/null) || continue
     dev_class=$(cat "$d/bDeviceClass" 2>/dev/null) || continue
-    [[ ! ( $vid:$pid == "${serial_arg:0:9}" && $dev_class == 09 ) ]] \
-      || abort "✗ ABORT: --usb-serial ${serial_arg:0:9} is a USB HUB ($d) – that would enable every serial port behind it" \
-                 "use the VID:PID of the serial adapter itself (lsusb; dmesg shows 'ttyUSB0'/'ttyACM0' on plug-in)"
+    for e in "${serial_new[@]}"; do
+      [[ ! ( $vid:$pid == "${e:0:9}" && $dev_class == 09 ) ]] \
+        || abort "✗ ABORT: --usb-serial ${e:0:9} is a USB HUB ($d) – that would enable every serial port behind it" \
+                   "use the VID:PID of the serial adapter itself (lsusb; dmesg shows 'ttyUSB0'/'ttyACM0' on plug-in)"
+    done
   done
 fi
 
 # Check dependencies up front – otherwise setup only aborts midway,
 # when the user and sudoers rule have already been created
-for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find sha256sum; do
+for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find sha256sum flock df; do
   command -v "$c" >/dev/null \
     || abort "✗ ABORT: '$c' is missing" \
                "Arch/CachyOS: sudo pacman -S podman" \
@@ -392,8 +677,14 @@ check_4d
 check_4e
 
 # Clean up temp files on abort too (error, Ctrl-C)
-tmp="" ctx=""
-trap 'rm -rf "$tmp" "$ctx"' EXIT
+tmp="" ctx="" snap="" pbuild=""
+trap 'rm -rf "$tmp" "$ctx" "$snap" "$pbuild"' EXIT
+
+# Plugins (step 7): read the mapping and the plugin files ONCE now – a bad file aborts before
+# anything changes, and step 7 builds exactly what was checked here.
+snap=$(mktemp -d)
+plugins_snapshot "$snap"
+(( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
 
 # STEP 1 – dedicated user "claude"
 # Why: if Claude breaks out of the container, it is only this user on the host –
@@ -716,6 +1007,20 @@ fi
 as_claude podman network exists "$NET" \
   || as_claude podman network create --internal --disable-dns --subnet "$NET_SUBNET" "$NET" >/dev/null
 echo "6 ✓ network '$NET' ($NET_SUBNET, internal, without DNS), proxy DNS: $dns, settings in $CONF/"
+# Image plugins (step 7): the folder for the plugin files and an empty mapping to fill in
+install -d -m 755 -o root -g root "$PLUGIN_DIR"
+if [[ ! -e $PROJECT_PLUGINS ]]; then
+  cat > "$PROJECT_PLUGINS" <<'EOF'
+# Image plugins per project (claude-box-setup step 7). One line per project:
+#   project: plugin plugin …
+# The line order is the build order; a plugin's @depends must come earlier on its line.
+# Plugin files: /etc/claude-box/plugins/<name>.plugin – install them from your REVIEWED copy:
+#   sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
+# Then: sudo claude-box-setup --plugins-only. Example:
+# myproject: hello
+EOF
+  chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
+fi
 
 # STEP 6b – enable ONE USB device for 'claude-box-start --usb' (udev rule)
 # Why: for reverse engineering, Claude must talk to a microcontroller's bootloader via
@@ -788,85 +1093,225 @@ else
   echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
 fi
 
-# STEP 6c – enable ONE USB serial port for 'claude-box-start --serial' (udev rule)
-# Why: firmware debugging needs the board's UART (logs, esptool flash/reset via DTR/RTS).
+# STEP 6c – enable the USB serial port(s) for 'claude-box-start --serial' (udev rule)
+# Why: firmware debugging needs the board's UART (logs, esptool flash/reset via DTR/RTS), and
+# boards that talk to each other need one port each (at most $SERIAL_MAX).
 # Unlike --usb this passes a TTY (/dev/ttyUSB* or /dev/ttyACM*), not a raw USB node: the
 # container can only send/receive serial data and toggle DTR/RTS – no USB control transfers,
 # so it cannot reprogram the USB-UART bridge itself. It CAN flash the microcontroller behind
 # it (ROM bootloader) – the BadUSB warning in the header applies to that chip if it has its own
 # USB port (e.g. ESP32-S3 native USB): treat it as untrusted while it is plugged into the host.
 # Layout:
-#   - $SERIAL_RULE makes the tty node of this VID:PID[:SERIAL] owned by "$U" (= box in the
-#     container). It matches the tty's OWN USB device via udev's usb_id builtin (ENV{ID_*}) –
-#     not ATTRS{}, which would also match a hub or any other ancestor further up.
+#   - $SERIAL_RULE makes the tty node of each enabled VID:PID[:SERIAL] owned by "$U" (= box in
+#     the container), one line per entry. It matches the tty's OWN USB device via udev's usb_id
+#     builtin (ENV{ID_*}) – not ATTRS{}, which would also match a hub or any other ancestor further up.
 #     Group and mode stay the distribution default (dialout on Debian/Ubuntu, uucp on Arch,
 #     0660): if you are in that group, you keep access on the host, e.g. to flash from there.
-#   - $CONF/usb-serial (root-owned) tells 'start' which VID:PID[:SERIAL] it may pass through;
-#     'start' finds the tty itself in sysfs and only accepts the port whose OWN USB device has it.
+#   - $CONF/usb-serial (root-owned) lists, one per line, the VID:PID[:SERIAL] whose port 'start'
+#     may pass through; 'start' finds each tty itself in sysfs and only accepts a port whose OWN
+#     USB device has one of them.
 #   Without SERIAL, every adapter with the same VID:PID is enabled (CP210x/CH340/FTDI IDs are
 #   shared by countless devices) – setup warns then.
 SERIAL_RULE=/etc/udev/rules.d/72-claude-box-serial.rules
-old_serial=""
+# tty_usbdev / entry_matches: byte-identical function bodies to the ones in claude-box-start
+# (the sysfs matching 'start --serial' uses) – change both together. Comments: see there.
+# serial_report below holds a third copy of start's usb_str/safe_str character filter – change
+# all copies together. tests/serial-mock.sh checks the copies and the format rules.
+tty_usbdev() {
+  local sys=$1 dev
+  dev=$(readlink -f "$2/device" 2>/dev/null) || return 1
+  while [[ $dev == "$sys"/devices/* && ! -e $dev/idVendor ]]; do dev=${dev%/*}; done
+  [[ $dev == "$sys"/devices/* && -e $dev/idVendor ]] || return 1
+  printf '%s\n' "$dev"
+}
+entry_matches() {
+  local id=$1 dev=$2 vid pid sn
+  vid=$(cat "$dev/idVendor" 2>/dev/null) || return 1
+  pid=$(cat "$dev/idProduct" 2>/dev/null) || return 1
+  [[ $vid:$pid == "${id:0:9}" ]] || return 1
+  if [[ -z ${id:10} ]]; then return 0; fi
+  sn=$(cat "$dev/serial" 2>/dev/null) || return 1
+  [[ $sn == "${id:10}" ]]
+}
+# serial_rule_line ENTRY – the udev rule line for one checked VID:PID[:SERIAL] (serial_check):
+# owner "$U" for the tty whose own USB device has that VID:PID and, if pinned, ID_SERIAL_SHORT.
+serial_rule_line() {
+  local e=$1 serial_match
+  serial_match="ENV{ID_VENDOR_ID}==\"${e:0:4}\", ENV{ID_MODEL_ID}==\"${e:5:4}\""
+  [[ -z ${e:10} ]] || serial_match+=", ENV{ID_SERIAL_SHORT}==\"${e:10}\""
+  printf '%s\n' "SUBSYSTEM==\"tty\", KERNEL==\"ttyUSB[0-9]*|ttyACM[0-9]*\", IMPORT{builtin}=\"usb_id\", $serial_match, OWNER=\"$U\""
+}
+# serial_report – after 'udevadm settle': did the rule do what 'start' expects? For each enabled
+# entry, the port 'start' would match in sysfs and its owner; then any USB serial port owned by "$U"
+# that no entry matches. Notices only, never aborts – the board may simply be unplugged. Device
+# strings (udev's serial number) are filtered like start's usb_str before printing.
+serial_report() {
+  local e t name dev owner us uf um hit
+  for e in "${USB_SERIAL[@]}"; do
+    hit=0
+    for t in /sys/class/tty/ttyUSB* /sys/class/tty/ttyACM*; do
+      [[ -e $t ]] || continue
+      name=${t##*/}
+      [[ $name =~ ^tty(USB|ACM)[0-9]{1,3}$ ]] || continue
+      dev=$(tty_usbdev /sys "$t") || continue
+      entry_matches "$e" "$dev" || continue
+      hit=1
+      owner=$(stat -c %U "/dev/$name" 2>/dev/null) || owner="– (no /dev/$name)"
+      if [[ $owner == "$U" ]]; then
+        echo "  $e: connected as $name, owner $U ✓"
+      else
+        us=$(udevadm info -q property -n "/dev/$name" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p') || us=
+        # Exactly start's safe_str (copy – change all together): filter, compare BEFORE cutting to
+        # 64 (a clean long value gets no marker), '-' if nothing is left, "(sanitised)" if changed
+        uf=$(printf '%s' "$us" | LC_ALL=C tr -cd '[:alnum:] ._:/()+-')
+        um=${uf:0:64}; [[ -n $uf ]] || um=-
+        [[ $uf == "$us" ]] || um+=" (sanitised)"
+        echo "! $e: connected as $name but owner is $owner – rule did not apply (udev ID_SERIAL_SHORT=$um)"
+        echo "  check with: claude-box-start --list-serial"
+      fi
+    done
+    (( hit )) || echo "  $e: not connected – rule not checked (plug it in and run: claude-box-start --list-serial)"
+  done
+  for t in /sys/class/tty/ttyUSB* /sys/class/tty/ttyACM*; do
+    [[ -e $t ]] || continue
+    name=${t##*/}
+    [[ $name =~ ^tty(USB|ACM)[0-9]{1,3}$ ]] || continue
+    [[ $(stat -c %U "/dev/$name" 2>/dev/null) == "$U" ]] || continue
+    hit=0
+    if dev=$(tty_usbdev /sys "$t"); then
+      for e in "${USB_SERIAL[@]}"; do
+        if entry_matches "$e" "$dev"; then hit=1; break; fi
+      done
+    fi
+    (( hit )) || echo "! /dev/$name is owned by $U but matches no enabled entry in sysfs – 'start --serial' will not pass it;" \
+                      "re-plug it (claude-box-start --list-serial shows why)"
+  done
+  return 0
+}
+old_serial=()
 if [[ -e $CONF/usb-serial ]]; then
-  old_serial=$(entries "$CONF/usb-serial" | head -1 | tr -d '[:space:]')
-  [[ $old_serial =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._-]{1,64})?$ ]] || {
-    [[ -n $serial_arg ]] \
-      || abort "6c ✗ ABORT: $CONF/usb-serial does not contain a valid VID:PID[:SERIAL]: '$old_serial'" \
-                 "set a new value with --usb-serial VID:PID[:SERIAL] or remove with --usb-serial off"
-    old_serial=""
-  }
+  mapfile -t old_serial < <(entries "$CONF/usb-serial" | tr -d '[:blank:]\r')
+  # A broken stored list only matters if it is to be kept (no --usb-serial given) – serial_check
+  # aborts then; with a new list or 'off' it is replaced anyway.
+  if (( ! ${#serial_args[@]} )); then
+    # A list without entries (e.g. only comments left after a hand edit) is not silently turned
+    # into "no enablement" – say what to do instead.
+    (( ${#old_serial[@]} )) \
+      || abort "6c ✗ ABORT: $CONF/usb-serial contains no entry" \
+               "set it with: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …] (find the values with: claude-box-start --list-serial)" \
+               "or remove it with: sudo claude-box-setup --usb-serial off"
+    serial_check "6c: $CONF/usb-serial" "${old_serial[@]}"
+    old_serial=("${serial_list[@]}")
+  fi
 fi
-case $serial_arg in
-  "")  USB_SERIAL=$old_serial ;;
-  off) USB_SERIAL="" ;;
-  *)   USB_SERIAL=$serial_arg ;;
-esac
-if [[ -n $USB_SERIAL || -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
+if (( ! ${#serial_args[@]} )); then
+  USB_SERIAL=("${old_serial[@]}")
+elif [[ ${serial_args[*]} == off ]]; then
+  USB_SERIAL=()
+else
+  USB_SERIAL=("${serial_new[@]}")
+fi
+# A new list REPLACES the stored one as a whole: say which stored entries go, before writing
+# (notice only). Stored entries are compared with VID:PID in lower case (as serial_check writes
+# them); control characters are stripped before printing (a hand-edited file is not checked here).
+if (( ${#serial_args[@]} && ${#old_serial[@]} )) && [[ ${serial_args[*]} != off ]]; then
+  serial_gone=() serial_kept=() serial_added=()
+  for e in "${old_serial[@]}"; do
+    e=$(printf '%s%s' "$(tr A-F a-f <<<"${e:0:9}")" "${e:9}" | LC_ALL=C tr -d '[:cntrl:]')
+    if [[ " ${USB_SERIAL[*]} " == *" $e "* ]]; then serial_kept+=("$e"); else serial_gone+=("$e"); fi
+  done
+  for e in "${USB_SERIAL[@]}"; do
+    [[ " ${serial_kept[*]} " == *" $e "* ]] || serial_added+=("$e")
+  done
+  echo "6c: the new --usb-serial list replaces the stored one ($CONF/usb-serial):"
+  (( ! ${#serial_gone[@]} ))  || echo "  removed: ${serial_gone[*]}"
+  (( ! ${#serial_kept[@]} ))  || echo "  kept: ${serial_kept[*]}"
+  (( ! ${#serial_added[@]} )) || echo "  added: ${serial_added[*]}"
+fi
+if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   command -v udevadm >/dev/null || abort "6c ✗ ABORT: 'udevadm' is missing (systemd-udev)"
-  if [[ -n $USB_SERIAL ]]; then
+  # A running --serial session holds start's serial lock: $lockdir/claude-box.serial.lock, where
+  # start's lockdir is your runtime dir ($XDG_RUNTIME_DIR, normally /run/user/<uid>). Its ttys
+  # were passed at its start – a changed list reaches it only after a restart, and a board removed
+  # here falls back to root on the host, so that session may lose access. Notice only, no abort.
+  # The probe runs as $SUDO_USER, never as root: the path is in a directory that user controls, so
+  # a symlink swapped in after the -f/-L pre-check would still be followed – but only with that
+  # user's own rights (root opening a tty would assert DTR and can reset a board). Read-only open,
+  # shared non-blocking try, timeout 5 s (a FIFO would block the open). Only an explicit "held"
+  # on the LAST output line counts (a PAM module of runuser may print before it); anything unclear
+  # (other runtime dir, no file, setpriv/runuser missing or failing) says nothing.
+  # setpriv first (no PAM session stack), runuser only as fallback. 9>&-: the probe, running as
+  # $SUDO_USER, must not inherit setup's own lock fd 9 (/run/claude-box-setup.lock, see top).
+  # Only the default runtime dir /run/user/<uid> is looked at: a session started with another
+  # XDG_RUNTIME_DIR is not seen (README, serial section).
+  # Known, accepted: the shared lock is held for a moment, so a 'start --serial' starting at that
+  # very instant can abort with "another --serial session is already using the port(s)" – start
+  # it again.
+  serial_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.serial.lock
+  if [[ -f $serial_lock && ! -L $serial_lock ]]; then
+    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+    lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
+    lock_state=
+    if command -v setpriv >/dev/null; then
+      lock_state=$(setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
+                     -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+    elif command -v runuser >/dev/null; then
+      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+    fi
+    if [[ ${lock_state##*$'\n'} == held ]]; then
+      echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
+      echo "  a removed board may lose access in that session"
+    fi
+  fi
+  if (( ${#USB_SERIAL[@]} )); then
     rm -f -- "$tmp"
     tmp=""
     tmp=$(mktemp)
-    serial_vid=${USB_SERIAL:0:4} serial_pid=${USB_SERIAL:5:4} serial_sn=${USB_SERIAL:10}
-    serial_match="ENV{ID_VENDOR_ID}==\"$serial_vid\", ENV{ID_MODEL_ID}==\"$serial_pid\""
-    [[ -z $serial_sn ]] || serial_match+=", ENV{ID_SERIAL_SHORT}==\"$serial_sn\""
     printf '%s\n' \
-      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]|off" \
-      "# Gives ONLY the serial port(s) of this VID:PID[:SERIAL] to user $U (= box in the container, keep-id)." \
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]...|off" \
+      "# Gives ONLY the serial port(s) of these VID:PID[:SERIAL] to user $U (= box in the container, keep-id)." \
       "# usb_id sets ID_* from the tty's OWN USB device (never a hub or other ancestor)." \
-      "SUBSYSTEM==\"tty\", KERNEL==\"ttyUSB[0-9]*|ttyACM[0-9]*\", IMPORT{builtin}=\"usb_id\", $serial_match, OWNER=\"$U\"" \
       > "$tmp"
+    for e in "${USB_SERIAL[@]}"; do
+      serial_rule_line "$e" >> "$tmp"
+    done
     install -m 644 -o root -g root "$tmp" "$SERIAL_RULE"
     printf '%s\n' \
-      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]|off" \
-      "# The ONE VID:PID[:SERIAL] whose serial port 'claude-box-start --serial' may pass through." \
-      "$USB_SERIAL" > "$tmp"
+      "# Generated by claude-box-setup – do not change here, but: sudo claude-box-setup --usb-serial VID:PID[:SERIAL]...|off" \
+      "# The VID:PID[:SERIAL] (one per line) whose serial port 'claude-box-start --serial' may pass through." \
+      "${USB_SERIAL[@]}" > "$tmp"
     install -m 644 -o root -g root "$tmp" "$CONF/usb-serial"
   else
     rm -f -- "$SERIAL_RULE" "$CONF/usb-serial"
   fi
-  # Re-apply rules to all USB serial ports: the new one gets "$U", a previously enabled one
+  # Re-apply rules to all USB serial ports: the enabled ones get "$U", a previously enabled one
   # falls back to the default owner (root)
   udevadm control --reload
   udevadm trigger --subsystem-match=tty --sysname-match='ttyUSB*' --sysname-match='ttyACM*'
   udevadm settle --timeout=10 || true
-  if [[ -n $USB_SERIAL ]]; then
-    echo "6c ✓ serial: only $USB_SERIAL enabled ($SERIAL_RULE, $CONF/usb-serial) – usable with 'claude-box-start --serial'"
-    [[ -n ${USB_SERIAL:10} ]] || {
-      echo "! Warning: no serial number – EVERY adapter with $USB_SERIAL is handed to the box while plugged in."
-      echo "  Pin it: udevadm info /dev/ttyUSB0 | grep ID_SERIAL_SHORT, then --usb-serial $USB_SERIAL:<serial>"
-    }
+  if (( ${#USB_SERIAL[@]} )); then
+    echo "6c ✓ serial: only ${USB_SERIAL[*]} enabled ($SERIAL_RULE, $CONF/usb-serial) – usable with 'claude-box-start --serial'"
+    for e in "${USB_SERIAL[@]}"; do
+      [[ -n ${e:10} ]] || {
+        echo "! Warning: no serial number – EVERY adapter with $e is handed to the box while plugged in."
+        echo "  Pin it: claude-box-start --list-serial shows the serial number, then --usb-serial $e:<serial>"
+      }
+    done
   else
     echo "6c ✓ serial: no enablement (rule and $CONF/usb-serial removed)"
   fi
+  serial_report
 else
-  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID[:SERIAL])"
+  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"
 fi
 
 # Build images (part of setup, but already runs as "claude", not as root)
 # They end up in the Podman storage of "claude" – root does not see them, 'start' (as claude) does.
 # mktemp -d creates the folder with 700 for root → 755/644 so that "claude" can read it.
 
+if (( plugins_only )); then
+  echo "  --plugins-only: proxy and base image not built (they stay as they are)"
+else   # (not indented: the base build below is unchanged)
 # Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
 # Bump the Alpine pin regularly (PINS at the top) – tinyproxy is the only part processing foreign
 # network traffic, and security updates only exist for supported versions.
@@ -914,16 +1359,14 @@ rm -rf "$ctx"
 base_ok "$PROXY_IMAGE:new" "$ALPINE_REF" \
   || abort "✗ ABORT: $PROXY_IMAGE:new does not sit on the pinned base $ALPINE_REF – not used"
 echo "  ✓ image $PROXY_IMAGE:new built (base $ALPINE_REF)"
+fi   # plugins_only
+
 
 # Claude image: a Debian with Claude Code, git and dfu-util in it
 ctx=$(mktemp -d); chmod 755 "$ctx"
 cat > "$ctx/Containerfile" <<'EOF'
 ARG DEBIAN_REF
 FROM ${DEBIAN_REF}
-# Declared again after FROM, otherwise RUN does not see them (values: PINS in claude-box-setup)
-ARG CLAUDE_VERSION
-ARG INSTALL_SH_URL
-ARG INSTALL_SH_SHA256
 # dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
 # (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
 # Without --usb/--serial there is no device in the container – the programs then have no effect.
@@ -931,7 +1374,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
       dfu-util libusb-1.0-0 python3-serial \
  && rm -rf /var/lib/apt/lists/*
 # Normal user in the container (UID 1000); Claude never runs as root
-RUN useradd -m -u 1000 box
+# UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
+# (useradd alone would take the next free GID). Step 7 checks both for every plugin image.
+RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
 # Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
 # COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
 # author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
@@ -952,6 +1397,12 @@ RUN git config --system user.name "jonolt" \
 # error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
 # sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
 # EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
+# The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
+# later RUN, so a Claude bump rebuilds only from this step on (not the apt layer or the plugin
+# layers of a plugin image, which come before it). Values: PINS in claude-box-setup.
+ARG CLAUDE_VERSION
+ARG INSTALL_SH_URL
+ARG INSTALL_SH_SHA256
 RUN test -n "$CLAUDE_VERSION" \
  && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
  && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
@@ -969,6 +1420,11 @@ RUN test -n "$CLAUDE_VERSION" \
 # on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
 # A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
 # agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
+# The rm: in a plugin image the plugin layers (run as root) come before this point and could
+# leave files here (managed-settings.d/, .claude/agents/, managed-mcp.json, …) that would apply
+# to every session in the image – the folder is rebuilt from nothing below.
+# /bin/rm by absolute path: the plugins' PATH is already set here. Step 7 checks the result.
+RUN /bin/rm -rf /etc/claude-code
 COPY managed-settings.json /etc/claude-code/managed-settings.json
 # Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
 # (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
@@ -991,7 +1447,12 @@ ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_ERROR_REPORTING=1
 USER box
 ENTRYPOINT ["/usr/local/bin/box-entry"]
-CMD ["claude"]
+# By absolute path (start does the same): a plugin's @path comes first in PATH.
+CMD ["/usr/local/bin/claude"]
+# The pins this image was built with. 'start' (T7b, not yet) compares a plugin image's label with
+# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → warning.
+ARG DEBIAN_REF
+LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
 EOF
 cat > "$ctx/managed-settings.json" <<'EOF'
 {
@@ -1033,6 +1494,7 @@ exec "$@"
 EOF
 chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
 chmod 755 "$ctx/box-entry"
+if (( ! plugins_only )); then   # (not indented: unchanged base build)
 as_claude podman build "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
   --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
   --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$IMAGE:new" "$ctx"
@@ -1045,8 +1507,6 @@ echo "  ✓ image $IMAGE:new built (base $DEBIAN_REF, Claude Code ${version%% *}
 # Build record (B4): what the images were built from, read back from the images themselves.
 # Rewritten on every build; root-owned like the rest of $CONF. Packages are not pinned (PINS),
 # so this is where an uncached build shows what it fetched.
-inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
-in_image() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --entrypoint "$ep" "$img" "$@"; }
 # Every value is taken first (a failing command aborts here, set -e) – then written.
 built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 self_sha=$(sha256sum < "$self_path" | cut -d' ' -f1)
@@ -1096,4 +1556,197 @@ as_claude podman untag "$PROXY_IMAGE:new" "$PROXY_IMAGE:new"
 as_claude podman untag "$IMAGE:new" "$IMAGE:new"
 mv -f "$tmp" "$CONF/build-manifest"; tmp=""
 echo "  ✓ images $PROXY_IMAGE and $IMAGE in use; build record $CONF/build-manifest"
+fi   # plugins_only
+
+# STEP 7 – plugin images (T7): one image per project in $PROJECT_PLUGINS, from the snapshot taken
+# before step 1. Each is verified under the conditions of a session BEFORE 'start' may use it:
+# only then is it written into $PROJECT_IMAGES. A failure aborts setup; projects not built yet
+# keep their last verified image.
+declare -A proj_image=()
+read_project_images() {
+  local line
+  [[ -e $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write"
+  while IFS= read -r line; do
+    if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]]; then proj_image[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
+  done < "$PROJECT_IMAGES"
+  return 0
+}
+write_project_images() {  # only projects that are still mapped; file order = $PROJECT_PLUGINS order
+  local p
+  rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-images.XXXXXX")
+  { echo "# Generated by claude-box-setup after each verified plugin build – do not edit."
+    echo "# From T7b on, 'claude-box-start PROJECT' runs a project listed here in exactly this image (by ID)."
+    echo "# Not yet: start still runs the base image for every project."
+    for p in "${PROJECTS[@]}"; do [[ -z ${proj_image[$p]-} ]] || echo "$p: ${proj_image[$p]}"; done
+  } > "$tmp"
+  chmod 644 "$tmp"; mv -f "$tmp" "$PROJECT_IMAGES"; tmp=""
+}
+# The verify run: the arguments of a session ('start'), without network, with a time limit, a
+# fresh home and an empty /work (exec allowed, like a project's /work). The home is a tmpfs here
+# (in a session: the claude-box-home volume) and counts against the memory limit.
+# bash … verify: the plugin file needs no exec bit.
+plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
+  as_claude podman run --rm --pull=never --network none --timeout "$VERIFY_TIMEOUT" \
+    -e BOX_WIPE=0 \
+    --userns=keep-id:uid=1000,gid=1000 \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges \
+    --read-only \
+    --memory="$MEMORY" --pids-limit="$PIDS" \
+    --tmpfs /work:rw,nosuid,nodev,size=2g,mode=1777 \
+    --tmpfs /home/box:rw,nosuid,nodev,size=2g,mode=1777 \
+    -w /work \
+    "$1" bash "/opt/$2/.plugin" verify
+}
+read_project_images
+for p in "${!proj_image[@]}"; do [[ -n ${PROJ_PLUGINS[$p]-} ]] || unset "proj_image[$p]"; done
+[[ ! -e $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
+if (( ${#PROJECTS[@]} == 0 )); then
+  echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
+else
+  install -d -m 755 -o root -g root "$PROJECT_MANIFESTS"
+fi
+store=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers   # claude's podman storage
+[[ -d $store ]] || store=$(getent passwd "$U" | cut -d: -f6)
+for proj in "${PROJECTS[@]}"; do
+  read -ra plist <<< "${PROJ_PLUGINS[$proj]}"
+  echo "7 … project '$proj': plugins ${plist[*]}"
+  # Build context: the base image's files + the snapshot of the plugin files (never $PLUGIN_DIR)
+  rm -rf -- "$pbuild"; pbuild=$(mktemp -d); chmod 755 "$pbuild"
+  cp -a -- "$ctx"/. "$pbuild"/
+  mkdir -m 755 "$pbuild/plugins"
+  for n in "${plist[@]}"; do install -m 644 -- "$snap/plugins/$n.plugin" "$pbuild/plugins/$n.plugin"; done
+  render_plugin_containerfile "$ctx/Containerfile" "${plist[@]}" > "$pbuild/Containerfile"
+  # Name = hash of the LOCAL build inputs (rendered Containerfile, context files, pins) + the
+  # project as tag. NOT hashed: what the build downloads (apt, plugin downloads, the Claude
+  # installer's payload) – the same name can hold other bytes after a rebuild (--update).
+  phash=$( { cat "$pbuild/Containerfile"
+             ( cd "$pbuild" && find . -type f ! -name Containerfile -print0 | LC_ALL=C sort -z | xargs -0 sha256sum )
+             echo "$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"; } | sha256sum | cut -c1-16)
+  ptag=$(plugin_image_ref "$phash" "$proj") pnew=$(plugin_build_ref "$phash" "$proj")
+  # Disk: twice the size of the project's current image (old and new exist side by side), at
+  # least 2 GB. (Size = the whole image incl. the shared base – an upper estimate.)
+  need=2000000000
+  if [[ -n ${proj_image[$proj]-} ]] && osize=$(as_claude podman image inspect --format '{{.Size}}' "${proj_image[$proj]}" 2>/dev/null) \
+     && [[ $osize =~ ^[0-9]+$ ]] && (( osize * 2 > need )); then
+    need=$(( osize * 2 ))
+  fi
+  avail=$(df -B1 --output=avail "$store" | tail -1 | tr -d ' ')
+  if (( avail < need )); then
+    # Only images in no project's mapping and not the base image – never a bare 'prune': it
+    # would also take a verified image that lost its tag.
+    base_id=$(inspect_id "$IMAGE" 2>/dev/null || true)
+    mapfile -t stale < <(as_claude podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
+                         | stale_plugin_ids "$base_id" "${proj_image[@]}")
+    abort "7 ✗ ABORT: project '$proj': only $(( avail / 1000000000 )) GB free in $store, need about $(( need / 1000000000 + 1 )) GB" \
+          "images in no project's entry of $PROJECT_IMAGES (plugin or untagged; not the base image):" \
+          "${stale[@]:-(none found)}" \
+          "remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+  fi
+  as_claude podman build "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
+    --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
+    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$pnew" "$pbuild"
+  iid=$(inspect_id "$pnew") && [[ $iid =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pnew"
+  base_ok "$iid" "$DEBIAN_REF" || abort "7 ✗ ABORT: $pnew does not sit on the pinned base $DEBIAN_REF – not used"
+  # Programs are called by absolute path from here on: a plugin's @path comes first in PATH.
+  pversion=$(in_image "$iid" /usr/local/bin/claude --version)
+  [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
+  # As the session user with the image's ENV (incl. the plugins' PATH): 'claude' must still be
+  # /usr/local/bin/claude (start and CMD use the absolute path; this catches a shadowing plugin
+  # program for anything that calls 'claude' by name), and the user must be 1000:1000 (keep-id).
+  pcmd=$(in_image "$iid" /bin/sh -c 'command -v claude') || pcmd=""
+  [[ $pcmd == /usr/local/bin/claude ]] \
+    || abort "7 ✗ ABORT: project '$proj': 'command -v claude' in $pnew is ${pcmd@Q}, not /usr/local/bin/claude – a plugin shadows it; not used"
+  puid=$(in_image "$iid" /usr/bin/id -u) || puid=""
+  pgid=$(in_image "$iid" /usr/bin/id -g) || pgid=""
+  [[ $puid == 1000 && $pgid == 1000 ]] \
+    || abort "7 ✗ ABORT: project '$proj': the session user in $pnew is uid ${puid@Q} gid ${pgid@Q}, not 1000:1000 – not used"
+  # Nothing a plugin layer left in /etc/claude-code survived the rm in the Containerfile
+  pcc=$(in_image_root "$iid" /usr/bin/find /etc/claude-code) || pcc=""
+  claude_code_dir_ok <<< "$pcc" \
+    || abort "7 ✗ ABORT: project '$proj': /etc/claude-code in $pnew is not exactly what the Containerfile creates – not used" \
+             "${pcc@Q}"
+  # The plugin image downloads Claude Code itself: it must have the bytes of the base build
+  # (trust on first use; the base build of this version must exist – run setup without
+  # --plugins-only after a pin bump).
+  pbin=$(in_image "$iid" /usr/bin/sha256sum /usr/local/bin/claude | cut -d' ' -f1)
+  [[ $pbin =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the Claude binary's sha256 in $pnew"
+  bbin=$(sed -n "s/^claude binary: $CLAUDE_VERSION sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest" 2>/dev/null || true)
+  [[ -n $bbin ]] || abort "7 ✗ ABORT: no base build of Claude Code $CLAUDE_VERSION in $CONF/build-manifest" \
+                          "first: sudo claude-box-setup (without --plugins-only)"
+  [[ $bbin == "$pbin" ]] \
+    || abort "7 ✗ ABORT: Claude Code $CLAUDE_VERSION in $pnew has other bytes than in the base build – not used" \
+             "base: $bbin ($CONF/build-manifest)" "here: $pbin"
+  for n in "${plist[@]}"; do
+    plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
+                                       "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})}"
+    echo "  ✓ verify $n"
+  done
+  # Build record; downloads a body listed in /opt/<name>/.downloads ("<sha256>  <url>") must have
+  # the same hash as at the last build of the same plugin version (trust on first use).
+  mf=$PROJECT_MANIFESTS/$proj
+  rec="# claude-box plugin image record – written by claude-box-setup; do not edit
+built: $(date -u +%Y-%m-%dT%H:%M:%SZ)${build_flags[*]:+ (${build_flags[*]})}
+project: $proj
+image: $iid ($ptag)
+pins: $DEBIAN_REF claude $CLAUDE_VERSION
+claude binary: $CLAUDE_VERSION sha256 $pbin
+"
+  for n in "${plist[@]}"; do
+    # Output from the image goes into a root-owned file only after a strict check, line by line
+    sz=$(in_image_root "$iid" /usr/bin/du -sh "/opt/$n") || abort "7 ✗ ABORT: cannot read the size of /opt/$n"
+    sz=${sz%%[[:space:]]*}
+    [[ $sz =~ ^[0-9][0-9.,]*[KMGTP]?$ ]] || abort "7 ✗ ABORT: unexpected size of /opt/$n: ${sz@Q}"
+    rec+="plugin: $n ${PL_VERSION[$n]} sha256 ${PL_SHA[$n]}"$'\n'"size: $n $sz"$'\n'
+    if [[ -n ${PL_APT[$n]} ]]; then
+      read -ra apts <<< "${PL_APT[$n]}"
+      aptv=$(in_image "$iid" /usr/bin/dpkg-query -W -f "\${Package} \${Version}\n" "${apts[@]}") \
+        || abort "7 ✗ ABORT: cannot read the versions of $n's apt packages"
+      while IFS= read -r line; do
+        [[ $line =~ ^[a-z0-9][a-z0-9.+-]*\ [A-Za-z0-9.+~:-]+$ ]] || abort "7 ✗ ABORT: unexpected dpkg-query line: ${line@Q}"
+        rec+="apt: $n $line"$'\n'
+      done <<< "$aptv"
+    fi
+    # Root in the container (a root-only .downloads must not switch the check off); a missing
+    # file means "no downloads", an unreadable one fails.
+    dl=$(in_image_root "$iid" /bin/sh -c '[ ! -e "/opt/$1/.downloads" ] || cat "/opt/$1/.downloads"' sh "$n") \
+      || abort "7 ✗ ABORT: cannot read /opt/$n/.downloads"
+    while IFS= read -r line; do
+      [[ -z $line ]] && continue
+      [[ $line =~ ^([0-9a-f]{64})\ \ (https?://[!-~]+)$ ]] \
+        || abort "7 ✗ ABORT: project '$proj': /opt/$n/.downloads has a line that is not '<sha256>  <url>' – not used" "${line@Q}"
+      rec+="download: $n ${PL_VERSION[$n]} ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n'
+    done <<< "$dl"
+  done
+  # Baseline: every project's record – the same plugin version must download the same bytes
+  # in all of them
+  mapfile -t records < <(find "$PROJECT_MANIFESTS" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort)
+  if (( ${#records[@]} )); then
+    printf '%s' "$rec" > "$pbuild/record.new"
+    changed=$(awk -v new="$pbuild/record.new" '
+      FILENAME != new { if ($1 == "download:") old[$2" "$3" "$5] = $4 " (" FILENAME ")"; next }
+      $1 == "download:" && ($2" "$3" "$5) in old && substr(old[$2" "$3" "$5], 1, 64) != $4 { print $2, $3, $5, "was", old[$2" "$3" "$5] }' \
+      "${records[@]}" "$pbuild/record.new")
+    [[ -z $changed ]] || abort "7 ✗ ABORT: project '$proj': a download has another sha256 than at an earlier build of the same plugin version – not used" \
+                               "$changed" "find out why; to accept: move that record away and run setup again"
+  fi
+  # Go live: tag (input hash : project), record, then the mapping 'start' reads
+  as_claude podman tag "$iid" "$ptag"
+  as_claude podman untag "$pnew" "$pnew"
+  rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-manifest.XXXXXX")
+  printf '%s' "$rec" > "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$mf"; tmp=""
+  old=${proj_image[$proj]-}
+  proj_image[$proj]=$iid
+  write_project_images
+  echo "7 ✓ project '$proj': image ${iid:0:12} ($ptag) verified, in $PROJECT_IMAGES"
+  # The project's previous image: remove it unless another project still uses it (then it
+  # keeps that project's tag). Untag first, then rmi WITHOUT --force – a running session keeps
+  # it (left untagged; the hint names exactly this ID, which is in no entry of $PROJECT_IMAGES).
+  if [[ -n $old && $old != "$iid" && " ${proj_image[*]} " != *" $old "* ]]; then
+    as_claude podman untag "$old" 2>/dev/null || true
+    as_claude podman rmi "$old" >/dev/null 2>&1 && echo "  ✓ previous image ${old:0:12} removed" \
+      || echo "  ! previous image ${old:0:12} still in use – left untagged; later: sudo -u $U podman rmi $old"
+  fi
+done
 echo "Start with: claude-box-start"

@@ -7,8 +7,9 @@
 #                           claude-box-start PROJECT     (/srv/claude-work/PROJECT as /work)
 #                           claude-box-start --recover [PROJECT]  (do NOT clean home, see below)
 #                           claude-box-start --usb [PROJECT]      (pass through ONE USB device, see below)
-#                           claude-box-start --serial [PROJECT]   (pass through ONE serial port, see below)
+#                           claude-box-start --serial [PROJECT]   (pass through the enabled serial port(s), see below)
 #                           claude-box-start --team TEAM [PROJECT]  (run with ONE agent team, see below)
+#                           claude-box-start --list-serial        (read-only: list the USB serial ports, see below)
 #  --usb, --serial and --team can be combined.
 #  PROJECT is a subfolder under /srv/claude-work (setup step 4b); if it is missing, it
 #  is created. You and Claude share this folder (ACL) – none of your other files.
@@ -38,17 +39,27 @@
 #  app ↔ DFU), it gets a new node that the container does not see – then
 #  end the session and start again.
 #
-#  --serial (only on request): passes through EXACTLY ONE serial port /dev/ttyUSB* or /dev/ttyACM*
-#  – the one whose own USB device has the VID:PID[:SERIAL] from $CONF/usb-serial (setup step 6c).
-#  Start prints the device's manufacturer/product/serial – check it is your board.
+#  --serial (only on request): passes through the enabled serial ports /dev/ttyUSB* or /dev/ttyACM*
+#  – for each VID:PID[:SERIAL] in $CONF/usb-serial (setup step 6c, at most 4) EXACTLY ONE port,
+#  the one whose own USB device has it. An enabled board that is not plugged in is skipped (with a
+#  notice); none plugged in at all aborts. Several boards: e.g. two that talk to each other.
+#  Start prints each device's manufacturer/product/serial – check they are your boards.
 #  Meant for a dev board's USB-UART bridge: Claude can read logs, reset the chip via DTR/RTS
 #  and flash it through its ROM bootloader. It gets only the tty, not the raw USB device, so it
 #  cannot reprogram the bridge chip. The BadUSB warning above applies to the microcontroller
 #  behind it if that has its own USB port plugged into the host.
-#  A USB-UART bridge stays connected when the chip resets or is flashed. Native-USB serial ports
-#  (ttyACM of the chip itself) re-enumerate on reset – then restart the session.
+#  A USB-UART bridge is expected to stay connected when the chip behind it resets or is flashed
+#  (not yet tested). A native-USB serial port (the chip's own ttyACM) that re-enumerates is lost
+#  until the session is restarted: observed with an nRF native-USB board after a reset
+#  (2026-12-14); expected also for flashing or bootloader entry from inside the box; ESP32
+#  USB-Serial-JTAG (303a:1001) not tested.
 #  Your host keeps access to the port (group dialout/uucp) – close the monitor in the box before
 #  flashing from the host, two programs on one port garble each other.
+#  --list-serial (alone, read-only, needs no setup): lists every ttyUSB*/ttyACM* with its VID:PID,
+#  sysfs and udev serial number, node owner and the entry it matches, warns about boards that cannot
+#  be pinned, prints a base 'sudo claude-box-setup …' command that keeps only the enabled entries,
+#  and lists candidates (tty, USB port path, maker/product, '--usb-serial VID:PID:SERIAL') to append
+#  ONLY for your own boards: only connected ports that can be pinned, never a bare VID:PID.
 #
 #  --team TEAM (only on request): runs the session with ONE agent team, built beforehand as you with
 #  'claude-box-team build SPEC.md' into /srv/claude-work-teams/TEAM (TEAM = <team>-v<version>, e.g.
@@ -128,27 +139,334 @@ root_policy() {
 # Lines of a settings file without comments and blank lines (empty is not an error)
 entries() { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$1" || true; }
 
+# ---- Serial-port helpers: used by --serial (match_serial/find_serial below) and --list-serial.
+# Defined here, before the options, because --list-serial runs right after them. They only read
+# sysfs (and, for --list-serial on the real /sys, udevadm and /dev) – never write anything.
+SERIAL_MAX=4                          # at most this many entries in $CONF/usb-serial (setup step 6c)
+SN_RE='^[A-Za-z0-9._:-]{1,64}$'       # serial numbers setup accepts (SERIAL_RE in setup): what udev's
+                                      # usb_id is expected to leave unchanged in ID_SERIAL_SHORT
+usb_str() {  # usb_str FILE – a USB descriptor string, printable ASCII only, at most 64 chars; '-' if none
+  local v=
+  [[ -f $1 ]] && v=$(LC_ALL=C tr -cd '[:alnum:] ._:/()+-' <"$1" 2>/dev/null)
+  printf '%s' "${v:0:64}"; [[ -n $v ]] || printf -
+}
+# The same character filter is copied in claude-box-setup serial_report – change all copies together.
+safe_str() {  # safe_str STRING – the same filter as usb_str for a value already read (serial, udev)
+  local v
+  v=$(printf '%s' "$1" | LC_ALL=C tr -cd '[:alnum:] ._:/()+-')
+  printf '%s' "${v:0:64}"; [[ -n $v ]] || printf -
+  [[ $v == "$1" ]] || printf ' (sanitised)'
+}
+# tty_usbdev SYSROOT TTYPATH – the tty's OWN USB device: the nearest ancestor with idVendor (never a
+# hub further up). Prints its sysfs path; returns 1 if there is none (not a USB tty, or unplugged).
+# Byte-identical copy in claude-box-setup (step 6c) – change both.
+tty_usbdev() {
+  local sys=$1 dev
+  dev=$(readlink -f "$2/device" 2>/dev/null) || return 1
+  while [[ $dev == "$sys"/devices/* && ! -e $dev/idVendor ]]; do dev=${dev%/*}; done
+  [[ $dev == "$sys"/devices/* && -e $dev/idVendor ]] || return 1
+  printf '%s\n' "$dev"
+}
+# entry_matches ID DEV – true if USB device DEV has ID's VID:PID and, if ID has a serial number
+# (everything after the 10th character), exactly that sysfs serial. A device without a serial
+# number never matches a pinned entry. Read fault-tolerantly: the device can vanish meanwhile.
+# Byte-identical copy in claude-box-setup (step 6c) – change both.
+entry_matches() {
+  local id=$1 dev=$2 vid pid sn
+  vid=$(cat "$dev/idVendor" 2>/dev/null) || return 1
+  pid=$(cat "$dev/idProduct" 2>/dev/null) || return 1
+  [[ $vid:$pid == "${id:0:9}" ]] || return 1
+  if [[ -z ${id:10} ]]; then return 0; fi
+  sn=$(cat "$dev/serial" 2>/dev/null) || return 1
+  [[ $sn == "${id:10}" ]]
+}
+# udev_short TTYNAME – udev's ID_SERIAL_SHORT of /dev/TTYNAME, raw (sanitise before printing);
+# empty if udev has none. Only call it after 'command -v udevadm'.
+udev_short() {
+  udevadm info -q property -n "/dev/$1" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p'
+}
+# load_serial_ids FILE – one VID:PID[:SERIAL] per line, 1 to $SERIAL_MAX, checked like setup does
+# (step 6c): format, and no two entries that can match the same port. The serial number may contain
+# ':' (ESP32 MAC). Sets serial_ids; on an error returns 1 with the message lines in serial_err
+# (--serial aborts with them, --list-serial only reports them). The file is root-owned, but an
+# entry that fails the format check is printed without control characters anyway.
+load_serial_ids() {
+  local i j bad
+  serial_err=()
+  mapfile -t serial_ids < <(entries "$1" | tr -d '[:blank:]\r')
+  if (( ${#serial_ids[@]} < 1 || ${#serial_ids[@]} > SERIAL_MAX )); then
+    serial_err=("✗ ABORT: --serial: $1 must list 1 to $SERIAL_MAX VID:PID[:SERIAL], has ${#serial_ids[@]}")
+    return 1
+  fi
+  for i in "${!serial_ids[@]}"; do
+    if [[ ! ${serial_ids[i]} =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._:-]{1,64})?$ ]]; then
+      bad=$(printf '%s' "${serial_ids[i]}" | LC_ALL=C tr -d '[:cntrl:]')
+      serial_err=("✗ ABORT: --serial: $1: '$bad' is not VID:PID[:SERIAL]")
+      return 1
+    fi
+    for (( j = 0; j < i; j++ )); do
+      if ! [[ ${serial_ids[j]:0:9} != "${serial_ids[i]:0:9}" \
+              || ( -n ${serial_ids[j]:10} && -n ${serial_ids[i]:10} && ${serial_ids[j]:10} != "${serial_ids[i]:10}" ) ]]; then
+        serial_err=("✗ ABORT: --serial: $1: '${serial_ids[j]}' and '${serial_ids[i]}' can match the same port"
+                    "fix with: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …]")
+        return 1
+      fi
+    done
+  done
+}
+# --list-serial: read-only report of every USB serial port, what start would match, why a board
+# cannot be pinned, a base 'sudo claude-box-setup' command that keeps the enabled list, and the
+# candidate --usb-serial tokens to append by choice (opt-in). Every device string is sanitised (usb_str/safe_str) – a board can report anything, including escape
+# sequences.
+# list_serial SYSROOT [live]: SYSROOT is /sys or a mock tree for tests; only with 'live' does it ask
+# udevadm and look at /dev (never in a mock).
+list_serial() {
+  local sys=$1 live=${2:-} t name dev vid pid sn id s cand conflict n nvp udev same owner us why vp
+  local cfg udev_ok=0 colon=0 unknown o uo port room
+  local -a names=() tdevs=() devorder=() line=() added=() notes=() missing=()
+  local -A dev_ttys=() dev_vp=() dev_sn=() dev_hassn=() dev_snok=() dev_entry=() vp_devs=() vpsn_devs=() hits=()
+  [[ $live == live ]] && command -v udevadm >/dev/null && udev_ok=1
+  # The enabled list – only if root alone can change it (as for --serial). cfg records its state:
+  # with an untrusted or invalid list no paste line is printed (it would silently drop the list).
+  serial_ids=()
+  if [[ ! -e $CONF/usb-serial && ! -L $CONF/usb-serial ]]; then
+    cfg=none
+    echo "Enabled ($CONF/usb-serial): none"
+  elif ! root_policy f "$CONF/usb-serial"; then
+    cfg="not trusted (not root-only)"
+    echo "Enabled ($CONF/usb-serial): not trusted (not root-only), ignored"
+  elif ! load_serial_ids "$CONF/usb-serial"; then
+    cfg=invalid
+    # root-owned file, but strip control characters anyway before printing
+    echo "Enabled ($CONF/usb-serial): config invalid: $(printf '%s' "${serial_err[0]#✗ ABORT: --serial: }" | LC_ALL=C tr -d '[:cntrl:]') – matching against nothing"
+    serial_ids=()
+  else
+    cfg=ok
+    echo "Enabled ($CONF/usb-serial): ${serial_ids[*]}"
+  fi
+  for id in "${serial_ids[@]}"; do hits[$id]=0; done
+  # Collect the ttys and their own USB devices (a device can have several ttys)
+  for t in "$sys"/class/tty/ttyUSB* "$sys"/class/tty/ttyACM*; do
+    [[ -e $t ]] || continue
+    name=${t##*/}
+    if [[ ! $name =~ ^tty(USB|ACM)[0-9]{1,3}$ ]]; then
+      echo "  $(safe_str "$name"): unexpected name – ignored"; continue
+    fi
+    if ! dev=$(tty_usbdev "$sys" "$t"); then
+      echo "  $name: no USB device found (unplugged?) – ignored"; continue
+    fi
+    names+=("$name"); tdevs+=("$dev")
+    if [[ -z ${dev_ttys[$dev]:-} ]]; then
+      devorder+=("$dev")
+      vid=$(cat "$dev/idVendor" 2>/dev/null) || vid=
+      pid=$(cat "$dev/idProduct" 2>/dev/null) || pid=
+      dev_vp[$dev]=$vid:$pid
+      sn=$(cat "$dev/serial" 2>/dev/null) || sn=
+      dev_sn[$dev]=$sn
+      dev_hassn[$dev]=0; [[ -z $sn ]] || dev_hassn[$dev]=1
+      dev_snok[$dev]=0; [[ ! $sn =~ $SN_RE ]] || dev_snok[$dev]=1
+      dev_entry[$dev]=
+      for id in "${serial_ids[@]}"; do
+        if entry_matches "$id" "$dev"; then dev_entry[$dev]=$id; hits[$id]=$(( ${hits[$id]} + 1 )); break; fi
+      done
+      vp_devs[$vid:$pid]=$(( ${vp_devs[$vid:$pid]:-0} + 1 ))
+      vpsn_devs[$vid:$pid:$sn]=$(( ${vpsn_devs[$vid:$pid:$sn]:-0} + 1 ))
+    fi
+    dev_ttys[$dev]+="${dev_ttys[$dev]:+ }$name"
+  done
+  if (( ${#names[@]} == 0 )); then
+    echo "No USB serial port (ttyUSB*/ttyACM*) connected."
+  fi
+  # One block per tty
+  for n in "${!names[@]}"; do
+    name=${names[n]} dev=${tdevs[n]}
+    udev=n/a same=n/a owner=n/a us=
+    if (( udev_ok )); then
+      us=$(udev_short "$name") || us=
+      udev=$(safe_str "$us")
+      # An EMPTY udev value means "not known (yet)" – e.g. the event is not processed right after
+      # plug-in – not "rewritten": the rule imports usb_id itself and may well match.
+      if [[ -z $us ]]; then same=unknown
+      elif [[ $us == "${dev_sn[$dev]}" ]]; then same=yes; else same=no; fi
+    elif [[ $live == live ]]; then
+      udev="n/a (no udevadm)"
+    fi
+    if [[ $live == live ]]; then
+      if [[ -c /dev/$name && ! -L /dev/$name ]]; then owner=$(stat -c %U "/dev/$name" 2>/dev/null) || owner=?; else owner="no node"; fi
+    fi
+    if [[ ${dev_hassn[$dev]} == 1 ]]; then sn=$(safe_str "${dev_sn[$dev]}"); else sn=none; fi
+    echo "$name: $(safe_str "${dev_vp[$dev]}"), serial $sn, udev: $udev (equal: $same), owner $(safe_str "$owner"), entry ${dev_entry[$dev]:-–}"
+    echo "    $(usb_str "$dev/manufacturer") / $(usb_str "$dev/product")"
+    if [[ ${dev_hassn[$dev]} == 0 ]]; then
+      echo "    ! Warning: no serial number – cannot be pinned; enabling it by hand as bare VID:PID hands over EVERY device with it"
+    elif [[ ${dev_snok[$dev]} == 0 ]]; then
+      echo "    ! Warning: serial number outside A-Z a-z 0-9 . _ : - (or longer than 64) – cannot be pinned; enabling it by hand as bare VID:PID hands over EVERY device with it"
+    elif [[ $same == no ]]; then
+      echo "    ! Warning: sysfs serial and udev ID_SERIAL_SHORT differ – cannot be pinned (the udev rule would never match); enabling it by hand as bare VID:PID hands over EVERY device with it"
+    elif [[ $same == unknown ]]; then
+      echo "    ! udev value not available – re-run after the device settles"
+    fi
+    if [[ ${dev_ttys[$dev]} == *" "* ]]; then
+      echo "    ! Warning: several ttys under one USB device (${dev_ttys[$dev]}) – multi-port adapter, not supported"
+    fi
+    nvp=${vp_devs[${dev_vp[$dev]}]}
+    if (( nvp > 1 )) && [[ -z ${dev_entry[$dev]:10} ]]; then
+      echo "    ! Warning: $nvp devices with $(safe_str "${dev_vp[$dev]}") and no enabled entry pins this port – only an entry with its serial number tells them apart"
+    fi
+    if [[ ${dev_snok[$dev]} == 1 && ${dev_sn[$dev]} == *:* ]]; then colon=1; fi
+  done
+  (( ! colon )) || echo "  (a serial number with ':' needs claude-box-start from 0926608 or newer)"
+  # Opt-in output, never applied by itself: a BASE command with only the valid enabled entries,
+  # and one CANDIDATE row (with its own --usb-serial token) per connected device no entry matches –
+  # the user appends only the tokens of their own boards. A device is a candidate only if (a) it
+  # can be pinned (serial number in the charset and, when udev can be asked, udev reports the same
+  # one; an empty udev value is "unknown", the pinned form is kept with a note) and (b) its pinned
+  # form cannot also match another connected device: no other device (enabled or not) has the same
+  # VID:PID and sysfs serial (start could not tell them apart), and – when udev can be asked – no
+  # other device with the same VID:PID has a udev ID_SERIAL_SHORT equal to this serial number, or
+  # an unknown (empty) one while it has a sysfs serial. The rule matches udev's value, not sysfs: a
+  # device with sysfs "AB CD" may get udev "AB_CD", and the rule for another device's "AB_CD" would
+  # then hand both to $U on the host. Two boards of one type with different serial numbers are both
+  # candidates. A bare VID:PID is never a candidate: it would hand over EVERY device with that ID.
+  # Every other port goes to the notes. Nothing here can tell an unrelated adapter of the same type
+  # (Zigbee stick, UPS, printer) from your board – hence opt-in, the USB port path per row and the
+  # "unplug one and re-run" hint. 'line' (enabled + candidates so far) is only used for the
+  # can-match-the-same-port check and is never printed as one command.
+  line=("${serial_ids[@]}")
+  for dev in "${devorder[@]}"; do
+    [[ -z ${dev_entry[$dev]} ]] || continue
+    vp=$(safe_str "${dev_vp[$dev]}")
+    if [[ ${dev_ttys[$dev]} == *" "* ]]; then
+      notes+=("${dev_ttys[$dev]}: not added – multi-port adapter, not supported"); continue
+    fi
+    if [[ ! ${dev_vp[$dev]} =~ ^[0-9a-f]{4}:[0-9a-f]{4}$ ]]; then
+      notes+=("${dev_ttys[$dev]}: not added – unexpected VID:PID $vp"); continue
+    fi
+    why= unknown=0
+    if [[ ${dev_hassn[$dev]} == 0 ]]; then
+      why="no serial number"
+    elif [[ ${dev_snok[$dev]} == 0 ]]; then
+      why="serial number outside A-Z a-z 0-9 . _ : - or longer than 64"
+    elif (( udev_ok )); then
+      us=$(udev_short "${dev_ttys[$dev]}") || us=
+      if [[ -z $us ]]; then unknown=1
+      elif [[ $us != "${dev_sn[$dev]}" ]]; then why="udev ID_SERIAL_SHORT differs from the sysfs serial number"; fi
+    fi
+    if [[ -n $why ]]; then
+      notes+=("${dev_ttys[$dev]}: not added – cannot be pinned ($why); enable only by hand if you accept that EVERY device with $vp is handed over")
+      continue
+    fi
+    cand=${dev_vp[$dev]}:${dev_sn[$dev]}
+    nvp=${vpsn_devs[$cand]}
+    if [[ $nvp != 1 ]]; then
+      notes+=("${dev_ttys[$dev]}: not added – $nvp connected devices have $vp with serial number $(safe_str "${dev_sn[$dev]}"); identical serial numbers cannot be told apart – not supported")
+      continue
+    fi
+    if (( udev_ok && ${vp_devs[${dev_vp[$dev]}]} > 1 )); then
+      # Another device of this VID:PID whose udev value equals this serial number (or is unknown)
+      # would also match the rule. Asked on its first tty: all ttys of one device share the value.
+      conflict=
+      for o in "${devorder[@]}"; do
+        [[ $o != "$dev" && ${dev_vp[$o]} == "${dev_vp[$dev]}" ]] || continue
+        uo=$(udev_short "${dev_ttys[$o]%% *}") || uo=
+        # An empty value counts only if that device HAS a sysfs serial (udev has not caught up):
+        # a device without one gets no ID_SERIAL_SHORT, and the pinned rule cannot match it.
+        # ASSUMPTION: usb_id sets no ID_SERIAL_SHORT without a serial descriptor ([MEMORY], host test)
+        if [[ ( -z $uo && ${dev_hassn[$o]} == 1 ) || ( -n $uo && $uo == "${dev_sn[$dev]}" ) ]]; then
+          conflict=${dev_ttys[$o]}; break
+        fi
+      done
+      if [[ -n $conflict ]]; then
+        notes+=("${dev_ttys[$dev]}: not added – $conflict (also $vp) has a udev ID_SERIAL_SHORT that is equal to this serial number or unknown; the udev rule could hand both over")
+        continue
+      fi
+    fi
+    conflict=
+    for s in "${line[@]}"; do
+      if [[ ${s:0:9} == "${cand:0:9}" && ( -z ${s:10} || ${s:10} == "${cand:10}" ) ]]; then
+        conflict=$s; break
+      fi
+    done
+    if [[ -n $conflict ]]; then
+      notes+=("${dev_ttys[$dev]}: not added – $(safe_str "$cand") and $conflict could match the same port"); continue
+    fi
+    (( ! unknown )) || notes+=("${dev_ttys[$dev]}: udev value not available – re-run after the device settles (listed as a candidate pinned to the sysfs serial number)")
+    line+=("$cand"); added+=("$dev")
+  done
+  for id in "${serial_ids[@]}"; do
+    [[ ${hits[$id]} != 0 ]] || missing+=("$id")
+  done
+  echo
+  for s in "${notes[@]}"; do echo "  $s"; done
+  if [[ $cfg != ok && $cfg != none ]]; then
+    echo "No base command and no candidates: the enabled list is $cfg – a command built here would drop its entries."
+    echo "Fix it first: sudo claude-box-setup --usb-serial VID:PID:SERIAL [--usb-serial …], or --usb-serial off"
+    return 0
+  fi
+  for s in "${line[@]}"; do   # only charset-valid tokens are ever printed as --usb-serial values
+    [[ $s =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._:-]{1,64})?$ ]] \
+      || { echo "No base command and no candidates: unexpected entry (internal error)"; return 0; }
+  done
+  if (( ${#added[@]} == 0 && ${#names[@]} )); then
+    echo "Nothing to add: no connected port is unmatched, pinnable and unique."
+  fi
+  # The base command holds ONLY the valid enabled entries (root-owned config) – never a candidate.
+  # It is printed whenever the config is ok or absent, also with nothing to add: the notes above
+  # invite enabling a device by hand, and that list must start from the enabled one.
+  # Candidates are opt-in: one row each, the user appends the tokens of their own boards by hand.
+  printf 'Base command (keeps the enabled list): sudo claude-box-setup'
+  (( ! ${#serial_ids[@]} )) || printf ' --usb-serial %s' "${serial_ids[@]}"
+  echo
+  (( ! ${#missing[@]} )) || echo "  (it keeps these although they are not connected now: ${missing[*]})"
+  if (( ${#added[@]} )); then
+    echo "Candidates – append only the ones that are YOUR boards:"
+    for dev in "${added[@]}"; do
+      port=${dev##*/}   # the USB device's sysfs name = its physical port path (bus-port[.port…])
+      [[ $port =~ ^[0-9]+(-[0-9]+)(\.[0-9]+)*$ ]] || port='?'
+      echo "    ${dev_ttys[$dev]}  USB port $port  ($(usb_str "$dev/manufacturer") / $(usb_str "$dev/product"))  --usb-serial ${dev_vp[$dev]}:${dev_sn[$dev]}"
+    done
+  fi
+  room=$(( SERIAL_MAX - ${#serial_ids[@]} ))
+  echo "The --usb-serial list you give REPLACES the enabled one as a whole (hence the base command);"
+  echo "at most $SERIAL_MAX entries in total: ${#serial_ids[@]} enabled, so append at most $room."
+  (( room > 0 )) || echo "  No room left: to add a board, leave out an enabled entry you no longer use."
+  (( ${#added[@]} )) || return 0
+  echo "Not sure which is which? Unplug one board and run --list-serial again; the port path shows the physical USB port."
+  echo "  – not a board a running --serial session or a host program is using (it loses its port)."
+}
+
 # Options and optional project name
 recover=0        # do NOT clean home – keep leftovers of an earlier session
 project=""       # empty = ephemeral /work as before; otherwise /srv/claude-work/<project>
 usb=0            # 1 = pass through the one USB device from $CONF/usb-dfu
-serial=0         # 1 = pass through the one serial port from $CONF/usb-serial
+serial=0         # 1 = pass through the enabled serial port(s) from $CONF/usb-serial
 team=""          # empty = no agent team; otherwise a folder name under $TEAM_ROOT (<team>-v<version>)
 session_dir=     # set in step 8 – NOT from the environment: cleanup() deletes it (rm -rf)
 forwards=()      # validated lines of $CONF/forwards ("PORT TARGET:PORT"), for the session file
+list_ports=0     # 1 = --list-serial: only list the serial ports, then exit
+for a in "$@"; do
+  [[ $a != --list-serial ]] || (( $# == 1 )) || abort "--list-serial takes no other options"
+done
 while [[ $# -gt 0 ]]; do
   case $1 in
     --recover) recover=1 ;;
     --usb)     usb=1 ;;
     --serial)  serial=1 ;;
+    --list-serial) list_ports=1 ;;
     --team)    [[ $# -ge 2 && -n $2 && -z $team ]] || abort "--team needs exactly one team name, e.g. --team nis-v0.7.3 (list: claude-box-team list)"
                team=$2; shift ;;
-    -*)        abort "Unknown option '$1' – allowed: [--recover] [--usb] [--serial] [--team TEAM] [PROJECT]" ;;
+    -*)        abort "Unknown option '$1' – allowed: [--recover] [--usb] [--serial] [--team TEAM] [PROJECT] | --list-serial" ;;
     *)         [[ -z $project ]] || abort "Only one project name allowed (already '$project', then '$1')"
                project=$1 ;;
   esac
   shift
 done
+# --list-serial: read-only, needs nothing of the sandbox (no project, lock, proxy or container) –
+# so it runs before the root/terminal checks and before any title escape code (output may be piped).
+if (( list_ports )); then
+  list_serial /sys live
+  exit 0
+fi
 # Check the project name strictly – it becomes a path component $WORK_ROOT/<project>. No
 # '/' (no subpath, no absolute path), no '..', must not start with '.' or '-'
 # (so it is never read as an option and cannot break out of $WORK_ROOT).
@@ -368,55 +686,94 @@ find_usb() {
     || abort "✗ ABORT: --usb: $usb_node is not owned by '$U' ($(stat -c '%U %a' "$usb_node"))" \
                "udev rule missing or not applied: sudo claude-box-setup, then re-plug the device"
 }
-# --serial: find the ONE allowed serial port. VID:PID[:SERIAL] only from $CONF/usb-serial
-# (root-owned), the tty only from sysfs. A tty counts only if its OWN USB device (the nearest
-# ancestor with idVendor – never a hub further up) has the VID:PID and, if one is configured,
-# exactly that serial number. Sets serial_node=/dev/ttyUSBn|ttyACMn and serial_info (the
-# device's manufacturer/product/serial, sanitised for the terminal) or aborts. Runs twice like
-# find_usb. The sysfs part is match_serial SYSROOT (no /dev access) so it can be tested against
-# a mock tree.
-usb_str() {  # usb_str FILE – a USB descriptor string, printable ASCII only, at most 64 chars; '-' if none
-  local v=
-  [[ -f $1 ]] && v=$(LC_ALL=C tr -cd '[:alnum:] ._:/()+-' <"$1" 2>/dev/null)
-  printf '%s' "${v:0:64}"; [[ -n $v ]] || printf -
-}
-match_serial() {  # match_serial SYSROOT – sets serial_name (ttyUSBn/ttyACMn) and serial_info
-  local sys=$1 t dev vid pid sn found=() devs=() name
-  for t in "$sys"/class/tty/ttyUSB* "$sys"/class/tty/ttyACM*; do
-    [[ -e $t ]] || continue
-    dev=$(readlink -f "$t/device" 2>/dev/null) || continue
-    while [[ $dev == "$sys"/devices/* && ! -e $dev/idVendor ]]; do dev=${dev%/*}; done
-    vid=$(cat "$dev/idVendor" 2>/dev/null) || continue
-    pid=$(cat "$dev/idProduct" 2>/dev/null) || continue
-    [[ $vid:$pid == "${serial_id:0:9}" ]] || continue
-    if [[ -n ${serial_id:10} ]]; then
-      sn=$(cat "$dev/serial" 2>/dev/null) || continue   # no serial number → not ours
-      [[ $sn == "${serial_id:10}" ]] || continue
+# --serial: find the allowed serial ports. VID:PID[:SERIAL] only from $CONF/usb-serial
+# (root-owned, list in serial_ids), the ttys only from sysfs. A tty counts only if its OWN USB
+# device (the nearest ancestor with idVendor – never a hub further up) has one entry's VID:PID
+# and, if that entry has one, exactly its serial number. Per entry at most ONE tty (more →
+# abort, ambiguous); an entry without a tty is skipped; no tty at all → abort. Sets
+# serial_nodes (/dev/ttyUSBn|ttyACMn), serial_found (the entry of each) and serial_infos (the
+# device's manufacturer/product/serial, sanitised for the terminal) – same order – or aborts.
+# Runs twice like find_usb; the second run passes 'quiet' so the "not connected – skipped"
+# notices are printed only once. Enabled entries that are not connected are kept in
+# serial_skipped (for the session file). The sysfs part is match_serial SYSROOT (no /dev access)
+# so it can be tested against a mock tree.
+# (usb_str, tty_usbdev, entry_matches, udev_short: see the serial-port helpers at the top.)
+match_serial() {  # match_serial SYSROOT [quiet] – sets serial_names (ttyUSBn/ttyACMn), serial_found, serial_infos, serial_skipped
+  local sys=$1 quiet=${2:-} t dev sn id hit found=() devs=() odd=() name i
+  serial_names=() serial_found=() serial_infos=() serial_skipped=()
+  for id in "${serial_ids[@]}"; do
+    found=() devs=() odd=()
+    for t in "$sys"/class/tty/ttyUSB* "$sys"/class/tty/ttyACM*; do
+      [[ -e $t ]] || continue
+      dev=$(tty_usbdev "$sys" "$t") || continue
+      if entry_matches "$id" "$dev"; then found+=("$t"); devs+=("$dev"); continue; fi
+      # Same VID:PID but another serial number: if that one is outside the charset, udev rewrites
+      # it – the board can never be pinned, say so instead of a bare "not connected".
+      if [[ -n ${id:10} ]] && entry_matches "${id:0:9}" "$dev"; then
+        sn=$(cat "$dev/serial" 2>/dev/null) || sn=
+        [[ -z $sn || $sn =~ $SN_RE ]] || odd+=("$(safe_str "$sn")")
+      fi
+    done
+    if (( ${#found[@]} == 0 )); then
+      serial_skipped+=("$id")
+      if [[ $quiet == quiet ]]; then
+        :
+      elif (( ${#odd[@]} )); then
+        for sn in "${odd[@]}"; do
+          echo "  --serial: $id is not connected – skipped; a ${id:0:9} with serial number '$sn' contains characters udev rewrites –"
+          echo "    it cannot be pinned; use claude-box-start --list-serial"
+        done
+      else
+        echo "  --serial: $id is not connected – skipped"
+      fi
+      continue
     fi
-    found+=("$t"); devs+=("$dev")
+    (( ${#found[@]} == 1 )) \
+      || abort "✗ ABORT: --serial: ${#found[@]} serial ports of $id (${found[*]##*/}) – ambiguous" \
+                 "plug in only one, or pin the adapter's serial number: sudo claude-box-setup --usb-serial VID:PID:SERIAL" \
+                 "(adapters with several ports are not supported)"
+    name=$(sed -n 's/^DEVNAME=//p' "${found[0]}/uevent" 2>/dev/null) \
+      || abort "✗ ABORT: --serial: $id just disappeared (unplugged?) – start again"
+    [[ $name =~ ^tty(USB|ACM)[0-9]{1,3}$ ]] \
+      || abort "✗ ABORT: --serial: unexpected device name '$(safe_str "$name")' for $id"
+    # setup refuses entries that can match the same port – check anyway, never pass a port twice
+    for hit in "${serial_names[@]}"; do
+      [[ $hit != "$name" ]] || abort "✗ ABORT: --serial: $name matches two entries of $CONF/usb-serial"
+    done
+    serial_names+=("$name"); serial_found+=("$id")
+    serial_infos+=("$(usb_str "${devs[0]}/manufacturer") / $(usb_str "${devs[0]}/product") / serial $(usb_str "${devs[0]}/serial")")
   done
-  (( ${#found[@]} > 0 )) \
-    || abort "✗ ABORT: --serial: no serial port of $serial_id connected" \
-               "Is it plugged in? Check with: lsusb | grep -i $serial_id; ls /dev/ttyUSB* /dev/ttyACM*"
-  (( ${#found[@]} == 1 )) \
-    || abort "✗ ABORT: --serial: ${#found[@]} serial ports of $serial_id (${found[*]##*/}) – ambiguous" \
-               "plug in only one, or pin the adapter's serial number: sudo claude-box-setup --usb-serial VID:PID:SERIAL" \
-               "(adapters with several ports are not supported)"
-  name=$(sed -n 's/^DEVNAME=//p' "${found[0]}/uevent" 2>/dev/null) \
-    || abort "✗ ABORT: --serial: $serial_id just disappeared (unplugged?) – start again"
-  [[ $name =~ ^tty(USB|ACM)[0-9]{1,3}$ ]] \
-    || abort "✗ ABORT: --serial: unexpected device name '$name' for $serial_id"
-  serial_name=$name
-  serial_info="$(usb_str "${devs[0]}/manufacturer") / $(usb_str "${devs[0]}/product") / serial $(usb_str "${devs[0]}/serial")"
+  (( ${#serial_names[@]} > 0 )) \
+    || abort "✗ ABORT: --serial: none of the enabled serial ports is connected (${serial_ids[*]})" \
+               "Is it plugged in? Check with: lsusb; ls /dev/ttyUSB* /dev/ttyACM*"
 }
-find_serial() {
-  match_serial /sys
-  serial_node=/dev/$serial_name
-  [[ -c $serial_node && ! -L $serial_node ]] \
-    || abort "✗ ABORT: --serial: $serial_node is not a device node"
-  [[ $(stat -c %u "$serial_node") == "$(id -u "$U")" ]] && as_claude test -r "$serial_node" -a -w "$serial_node" \
-    || abort "✗ ABORT: --serial: $serial_node is not owned by '$U' ($(stat -c '%U %a' "$serial_node"))" \
-               "udev rule missing or not applied: sudo claude-box-setup, then re-plug the device"
+find_serial() {  # find_serial [quiet]
+  local i n node us why
+  match_serial /sys "${1:-}"
+  serial_nodes=()
+  for i in "${!serial_names[@]}"; do
+    n=${serial_names[i]} node=/dev/${serial_names[i]}
+    [[ -c $node && ! -L $node ]] \
+      || abort "✗ ABORT: --serial: $node is not a device node"
+    if ! { [[ $(stat -c %u "$node") == "$(id -u "$U")" ]] && as_claude test -r "$node" -a -w "$node"; }; then
+      # sysfs matched the entry, but the udev rule did not apply: show whether udev sees the same
+      # serial number (then the rule just was not re-applied) or a rewritten one (cannot be pinned)
+      why=()
+      if [[ -n ${serial_found[i]:10} ]] && command -v udevadm >/dev/null; then
+        us=$(udev_short "$n") || us=
+        if [[ -z $us ]]; then
+          why=("udev ID_SERIAL_SHORT not available (event not processed yet?) – wait a moment or re-plug the device, then start again")
+        elif [[ $us == "${serial_found[i]:10}" ]]; then
+          why=("udev ID_SERIAL_SHORT=$(safe_str "$us"), entry=${serial_found[i]:10}: same – rule not applied, re-plug the device")
+        else
+          why=("udev ID_SERIAL_SHORT=$(safe_str "$us"), entry=${serial_found[i]:10}: differs – cannot be pinned, see claude-box-start --list-serial")
+        fi
+      fi
+      abort "✗ ABORT: --serial: $node is not owned by '$U' ($(stat -c '%U %a' "$node"))" \
+            "udev rule missing or not applied: sudo claude-box-setup, then re-plug the device" "${why[@]}"
+    fi
+    serial_nodes+=("$node")
+  done
 }
 # Runtime directory for ALL locks of this script (USB lock right below, project and
 # proxy locks in step 7). Comes before --usb so that the USB lock can be taken before the first
@@ -457,18 +814,19 @@ fi
 serial_dev=()    # stays empty without --serial
 if (( serial )); then
   root_policy f "$CONF/usb-serial" \
-    || setup_missing "--serial: $CONF/usb-serial is missing or not writable by root only – enable with: sudo claude-box-setup --usb-serial VID:PID"
-  serial_id=$(entries "$CONF/usb-serial" | tr -d '[:space:]')
-  [[ $serial_id =~ ^[0-9a-f]{4}:[0-9a-f]{4}(:[A-Za-z0-9._-]{1,64})?$ ]] \
-    || abort "✗ ABORT: --serial: $CONF/usb-serial does not contain exactly one VID:PID[:SERIAL]: '$serial_id'"
+    || setup_missing "--serial: $CONF/usb-serial is missing or not writable by root only – enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial)"
+  # One VID:PID[:SERIAL] per line, at most 4, checked like setup does (load_serial_ids, top)
+  load_serial_ids "$CONF/usb-serial" || abort "${serial_err[@]}"
   # ONLY ONE --serial session at a time (global, like the USB lock): two sessions on one
   # port garble each other's data and can interrupt a flash. fd 5, held until the container ends.
   exec 5>>"$lockdir/claude-box.serial.lock"
   flock -xn 5 \
-    || abort "✗ ABORT: --serial: another --serial session is already using the port" \
+    || abort "✗ ABORT: --serial: another --serial session is already using the port(s)" \
                "End the running --serial session, then start again."
   find_serial
-  echo "Serial: $serial_id found as $serial_node ($serial_info)"
+  for i in "${!serial_nodes[@]}"; do
+    echo "Serial: ${serial_found[i]} found as ${serial_nodes[i]} (${serial_infos[i]})"
+  done
 fi
 
 # DNS server of the proxy: fixed IP from $CONF/dns or "auto" = determine now
@@ -707,15 +1065,18 @@ esac
 #                                write permission and usbfs ioctls, no capabilities –
 #                                --cap-drop=ALL, --read-only etc. remain unchanged.
 #                                Claude can use it to flash firmware onto this device.
-#   --device (only with --serial) exactly ONE tty /dev/ttyUSBn or /dev/ttyACMn (from sysfs), rw.
+#   --device (only with --serial) per enabled board exactly ONE tty /dev/ttyUSBn or /dev/ttyACMn
+#                                (from sysfs, at most 4), rw.
 #                                Serial data and DTR/RTS only – no capabilities needed.
 #   -v …/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro   the session file (below): Claude Code's
 #                                managed memory, facts about THIS session. Read-only, one file.
 #   "$image_id"                  the image by ID (read in the checks above), not by name: the
 #                                self-test ran exactly this image and the session file names it.
+#   /usr/local/bin/claude        by absolute path, not 'claude' via PATH: in a plugin image a
+#                                plugin's @path comes first in PATH (box-entry: exec "$@").
 #
 # Deliberately NOT included: arbitrary -v for your folders, your home, any --device other than the
-# one USB node with --usb and the one tty with --serial (never all of /dev/bus/usb or /dev/tty*),
+# one USB node with --usb and the enabled boards' ttys with --serial (never all of /dev/bus/usb or /dev/tty*),
 # credentials, --privileged. Your
 # files only get in via two deliberate -v: the shared project folder under
 # $WORK_ROOT (rw, below) and – if created – $INBOX_ROOT as /inbox (READ-ONLY).
@@ -784,12 +1145,19 @@ if (( usb )); then
   echo "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
 fi
 if (( serial )); then
-  serial_prev=$serial_node
-  find_serial
-  [[ $serial_node == "$serial_prev" ]] \
-    || abort "✗ ABORT: --serial: $serial_id has re-enumerated ($serial_prev → $serial_node) – please start again"
-  serial_dev=(--device "$serial_node:$serial_node:rw")
-  echo "! --serial: $serial_id ($serial_node, $serial_info) is in the container – Claude can flash the chip behind it."
+  serial_prev="${serial_found[*]} = ${serial_nodes[*]}"
+  find_serial quiet
+  [[ "${serial_found[*]} = ${serial_nodes[*]}" == "$serial_prev" ]] \
+    || abort "✗ ABORT: --serial: the serial ports have changed ($serial_prev → ${serial_found[*]} = ${serial_nodes[*]})" \
+               "(re-enumerated, plugged in or unplugged) – please start again"
+  for i in "${!serial_nodes[@]}"; do
+    serial_dev+=(--device "${serial_nodes[i]}:${serial_nodes[i]}:rw")
+    echo "! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container – Claude can flash the chip behind it."
+    # A native-USB port (the chip's own ttyACM) that re-enumerates leaves the box only the dead old
+    # node (observed with an nRF board after a reset, 2026-12-14) – say so where it matters.
+    [[ ${serial_nodes[i]} != /dev/ttyACM* ]] \
+      || echo "  If ${serial_nodes[i]} is the chip's own (native) USB port: a reset re-enumerated an nRF board and the port was lost (observed 2026-12-14); expected also for flashing or bootloader entry from the box (ESP32 USB-Serial-JTAG not tested) – then restart the session."
+  done
 fi
 # Terminal: Podman's -it default is TERM=xterm without COLORTERM – Claude Code then uses a
 # reduced palette (session colour, theme). xterm-256color is always in the image's terminfo; the
@@ -860,8 +1228,18 @@ session_md() {
     printf '%s\n' "- USB device: none."
   fi
   if (( serial )); then
-    printf '%s\n' "- Serial port (--serial): $serial_id at $serial_node. If it re-enumerates" \
-                  "  (unplugged, native-USB reset), this session loses it."
+    for i in "${!serial_nodes[@]}"; do
+      printf '%s\n' "- Serial port (--serial): ${serial_found[i]} at ${serial_nodes[i]}."
+    done
+    for f in "${serial_skipped[@]}"; do
+      printf '%s\n' "- Serial port (--serial): $f enabled but NOT connected at start – not available in this session."
+    done
+    printf '%s\n' "  If a port re-enumerates (unplugged, or a native-USB port – the chip's own ttyACM – reset), it" \
+                   "  is lost until the session is restarted, even if the board gets the same /dev/ttyXXXn back" \
+                   "  (observed 2026-12-14 with an nRF native-USB board after a reset: the old node shows as" \
+                   "  c--------- nobody nogroup, Permission denied). Expected also when a native-USB port is flashed" \
+                   "  or put into its bootloader from this session; ESP32 USB-Serial-JTAG not tested. A USB-UART" \
+                   "  bridge is expected to stay connected when the chip behind it resets (not yet tested)."
   else
     printf '%s\n' "- Serial port: none."
   fi
@@ -922,4 +1300,4 @@ as_claude podman run --rm -it --pull=never \
   -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
-  "$image_id" claude
+  "$image_id" /usr/local/bin/claude
