@@ -172,11 +172,26 @@ it – verifies every plugin in it, and only then records the image ID in
 `/etc/claude-box/project-images`, with a build record in `/etc/claude-box/project-manifests/`.
 Plugin builds use the host network (like `apt-get` in the base build); review every plugin file.
 
+**Not used by sessions yet:** `claude-box-start` does not read `project-images` so far – every
+session still runs the base image. Running a project in its plugin image is the next step (T7b);
+see Known gaps for what has to be fixed with it.
+
 ## Known gaps
 
 - CPU and persistent-disk quotas are not yet enforced.
 - Egress is hostname-allowlisted at the proxy; network-layer (nftables) enforcement is planned.
 - No runtime/adversarial integration test suite yet.
+- Image plugins (T7b, before sessions use plugin images – review of 2026-12-17):
+  - start runs `claude` by PATH, and a plugin `@path` comes first: run `/usr/local/bin/claude`
+    and check `command -v claude` in step 7.
+  - Plugin builds run as root before the Claude Code install and can leave files in
+    `/etc/claude-code/` (only `managed-settings.json` is overwritten): clear it before the copy.
+  - The tag is a hash of the plugin inputs only: two projects with the same plugin list share it,
+    and `setup --update` can strand the first project's image (then `podman image prune` deletes
+    it). Tag per project.
+  - `box`'s GID 1000 is not pinned and only `hello.plugin` checks the UID: pin it in the base
+    image and check `id -u`/`id -g` for every plugin image in step 7.
+  - The plugin ENV deny list misses `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `GIT_CONFIG_*`.
 
 ## Reviewing this repo
 
