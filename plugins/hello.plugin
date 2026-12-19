@@ -7,8 +7,15 @@
 # ---- body ----
 # Test plugin for the plugin mechanism (claude-box-setup step 7): no download, small.
 # build  – runs in the image build as root, HOME=/tmp/h; writes only below /opt/hello.
-#          It does not see its own @env (the image ENV comes after the last plugin).
+#          It does not see its own @env (the plugins' ENV and PATH are the last lines of the image).
 # verify – runs like a session: user box, read-only system, no network, fresh home.
+# A plugin that must ADD an entry outside /opt/<name> declares it in its HEADER (comments are not
+# allowed there, so the example is here): one new file or folder directly in /etc, /usr/share,
+# /var/lib or /opt, e.g.
+#   # @writes: /usr/share/hello
+# Existing system files can never be changed. Libraries, env and config a toolchain needs go
+# into its wrapper scripts in /opt/<name>/bin. hello needs no @writes: it writes only below
+# /opt/hello, and @path exposes only its own name 'hello'.
 set -euo pipefail
 P=/opt/hello
 build() {
