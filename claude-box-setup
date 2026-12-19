@@ -1587,7 +1587,7 @@ write_project_images() {  # only projects that are still mapped; file order = $P
 # (in a session: the claude-box-home volume) and counts against the memory limit.
 # bash … verify: the plugin file needs no exec bit.
 plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
-  as_claude podman run --rm --pull=never --network none --timeout "$VERIFY_TIMEOUT" \
+  as_claude podman run --rm --pull=never --tz=local --network none --timeout "$VERIFY_TIMEOUT" \
     -e BOX_WIPE=0 \
     --userns=keep-id:uid=1000,gid=1000 \
     --cap-drop=ALL \
