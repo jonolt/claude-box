@@ -15,7 +15,13 @@
 #  stubbed 'podman image mount' – one test-only rewrite: its PATH line – and image_facts_ok), the
 #  stale-image filter, both config readers with a last line without newline, the cleanup
 #  orchestration with a stub as_claude that logs argv and returns scripted exit codes (podman_build
-#  exit-code mapping, on_exit order and keep set, unmapped-project cleanup and archive), and (grep
+#  exit-code mapping, on_exit order, keep set and time limits, on_exit with a dead stdout/stderr,
+#  unmapped-project cleanup and archive, unmapping only after the loop, the go-live order and the
+#  removal of a previous image's parents), the facts checks added in GF-1 (symlinks below /opt
+#  resolved inside the mock image, /opt/<n>/.plugin hashes, C-folder owner/mode via a stat stub that
+#  maps the test user to 0:0, @path name collisions, dead wrappers), GF-2 (run-time-only link targets,
+#  links and /tmp/h/ text below @writes, missing @path, old records without parents, parents' rmi
+#  refused, 'image not known' = gone), and (grep
 #  level) that step 7 wires it together and start ends its podman run in /usr/local/bin/claude. The
 #  facts script runs under dash and bash when installed. NOT covered: anything podman does – build,
 #  diff output format, image mount/unshare, verify run, tag/untag/rmi semantics, 'podman images'
@@ -56,14 +62,19 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              render_plugin_containerfiles plugin_input_hash list_capped podman_err_line bodies_diff_ok
              image_facts_sh image_facts_ok image_facts_args read_project_images
              podman_build image_layers parent_of_kept rmi_unless_kept on_exit manifest_image cleanup_unmapped
-             plugin_image_ref plugin_build_ref plugin_sys_ref plugin_bod_ref stale_plugin_ids claude_code_dir_ok)
+             plugin_image_ref plugin_build_ref plugin_sys_ref plugin_bod_ref stale_plugin_ids claude_code_dir_ok
+             cleanup_podman manifest_parents unmap_projects plugin_go_live write_project_images in_image
+             parents_unknown)
 : >"$TMP/setup.sh"
 missing=()
 for f in "${SETUP_FUNCS[@]}"; do
   extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("setup:$f")
   cat "$TMP/fn" >>"$TMP/setup.sh"
 done
-for v in PLUGIN_NAME_RE PLUGIN_IMAGE_PREFIX WRITES_ROOT_RE WRITES_NEVER; do var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v"); done
+for v in PLUGIN_NAME_RE PLUGIN_IMAGE_PREFIX WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB \
+         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT; do
+  var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v")
+done
 # The base Containerfile: setup's heredoc written to $ctx/Containerfile that starts with
 # 'ARG DEBIAN_REF' (the proxy's Containerfile is written the same way, from ALPINE_REF)
 awk '/^cat > "\$ctx\/Containerfile" <<.EOF.$/ { on = 1; buf = ""; next }
@@ -100,12 +111,16 @@ for k in BASH_ENV ENV NODE_OPTIONS GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 
          PERL5OPT RUBYOPT JAVA_TOOL_OPTIONS _JAVA_OPTIONS SSL_CERT_FILE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE \
          XDG_CONFIG_HOME TMPDIR LD_LIBRARY_PATH GCONV_PATH LOCPATH NLSPATH GLIBC_TUNABLES MALLOC_ARENA_MAX \
          OPENSSL_CONF OPENSSL_MODULES BUN_OPTIONS SHELLOPTS BASHOPTS EDITOR VISUAL PAGER MANPAGER \
-         PIP_INDEX_URL PIP_CONFIG_FILE NPM_CONFIG_REGISTRY UV_INDEX_URL UV_OFFLINE; do
+         PIP_INDEX_URL PIP_CONFIG_FILE NPM_CONFIG_REGISTRY UV_INDEX_URL UV_OFFLINE \
+         SSH_ASKPASS BROWSER LESSOPEN LESSCLOSE JDK_JAVA_OPTIONS PROMPT_COMMAND CDPATH HOSTALIASES \
+         RES_OPTIONS LOCALDOMAIN TERMINFO TERMINFO_DIRS INPUTRC ZDOTDIR PS4 GLOBIGNORE BASH_XTRACEFD TZDIR \
+         MAKEFLAGS GNUPGHOME GOFLAGS CARGO_HOME CARGO_BUILD_RUSTC_WRAPPER RUSTC_WRAPPER LUA_PATH LUA_INIT \
+         DEBUGINFOD_URLS WGETRC GEM_HOME GEM_PATH SSLKEYLOGFILE; do
   mkplugin e "# @env: $k=x"
   run "$TMP/env-$k" envtest
   check "env: $k rejected" "$TMP/env-$k" eval "[[ \$rc != 0 ]] && has '$TMP/env-$k' '@env may not set $k'"
 done
-for k in HELLO_GREETING ENVIRONMENT IDF_PATH ZEPHYR_BASE NCS_VERSION; do
+for k in HELLO_GREETING ENVIRONMENT IDF_PATH ZEPHYR_BASE NCS_VERSION IDF_TOOLS_PATH GOROOT; do
   mkplugin e "# @env: $k=x"
   run "$TMP/env-$k" envtest
   check "env: $k accepted" "$TMP/env-$k" eval "[[ \$rc == 0 ]] && has '$TMP/env-$k' 'OK $k=x'"
@@ -133,7 +148,9 @@ for w in /etc/passwd /etc/ld.so.preload /etc/claude-box/team/x /etc/claude-code 
          /etc/ld.so.conf /etc/ld.so.conf.d /etc/ld.so.cache /etc/ssl /etc/ca-certificates /etc/alternatives /etc/xdg \
          /etc/ssh /etc/python3 /etc/python3.11 /usr/share/git-core /usr/share/ca-certificates /var/lib/dpkg /var/lib/apt \
          /etc/profile.d /etc/gitconfig /etc/environment /etc/security /etc/pam.d /etc/sudoers /etc/shadow /etc/group \
-         /etc/pip.conf /etc/pip /etc/uv /etc/npmrc /etc/gitattributes /etc/environment.d /etc/ld.so.preload; do
+         /etc/pip.conf /etc/pip /etc/uv /etc/npmrc /etc/gitattributes /etc/environment.d /etc/ld.so.preload \
+         /etc/ld.so.nohwcap /etc/ld.so.foo /etc/netrc /etc/netrc.d /etc/zshenv /etc/zsh /etc/curlrc /etc/wgetrc \
+         /etc/perl /usr/share/perl /usr/share/perl5 /etc/gnutls /etc/krb5.conf /etc/inputrc; do
   i=$((i + 1))
   mkplugin w "# @writes: $w"
   run "$TMP/w-bad$i" wtest
@@ -207,7 +224,10 @@ l_env1=$(grep -nE '^ENV (HELLO_GREETING|TWO_X|PATH)=' "$FIN" | head -1 | cut -d:
 check "cf final: no RUN after the first plugin ENV line" "$FIN" eval \
   "[[ -n '$l_env1' ]] && ! tail -n +$l_env1 '$FIN' | grep -q '^RUN'"
 check "cf final: plugin ENV lines are the last lines (PATH last)" "$FIN" eval \
-  "[[ \$(tail -3 '$FIN') == \$(printf '%s\\n' 'ENV HELLO_GREETING=hello-from-the-hello-plugin' 'ENV TWO_X=1' 'ENV PATH=/opt/hello/bin:/opt/two/bin:\$PATH') ]]"
+  "[[ \$(tail -3 '$FIN') == \$(printf '%s\\n' 'ENV HELLO_GREETING=hello-from-the-hello-plugin' 'ENV TWO_X=1' 'ENV PATH=\$PATH:/opt/hello/bin:/opt/two/bin') ]]"
+check "cf final (U2): the plugins' @path is APPENDED to the system PATH, line order kept" "$FIN" eval \
+  "[[ \$(grep -c '^ENV PATH=' '$FIN') == 1 ]] && grep -qxF 'ENV PATH=\$PATH:/opt/hello/bin:/opt/two/bin' '$FIN'"
+
 check "cf final: no ENV line between the Claude install and the plugin ENV lines but the base's" "$FIN" eval \
   "[[ \$(grep -c '^ENV ' '$FIN') == 4 ]]"
 check "cf final: safe.directory by /usr/bin/git, before the rm and before USER box" "$FIN" eval \
@@ -228,7 +248,7 @@ check "cf (base): rm before the COPY there too" "$TMP/Containerfile.base" eval \
   "(( \$(line '$TMP/Containerfile.base' '$RM') + 1 == \$(line '$TMP/Containerfile.base' '$COPYMS') ))"
 check "cf (base): sys + final (minus FROM and plugin lines) give back the base" - eval \
   "cat '$TMP/Containerfile.base' >'$TMP/b1'; { grep -v -e 'apt-get install -y --no-install-recommends jq' -e '^# plugin hello: @apt' '$SYS'; \
-   tail -n +2 '$FIN' | grep -v -e '^# plugin safe.directory entries' -e '^# plugin runtime settings' -e '^ENV HELLO_GREETING' -e '^ENV TWO_X' -e '^ENV PATH=/opt' | grep -vxF -- \"\$GITL\"; } >'$TMP/b2'; cmp -s '$TMP/b1' '$TMP/b2'"
+   tail -n +2 '$FIN' | grep -v -e '^# plugin safe.directory entries' -e '^# plugin runtime settings' -e '^ENV HELLO_GREETING' -e '^ENV TWO_X' -e '^ENV PATH=\$PATH:/opt' | grep -vxF -- \"\$GITL\"; } >'$TMP/b2'; cmp -s '$TMP/b1' '$TMP/b2'"
 # no plugin -> no runtime block
 render0() { T; mkdir -p "$TMP/r0"; render_plugin_containerfiles "$TMP/Containerfile.base" "$TMP/r0" S B; }
 run "$TMP/render0" render0
@@ -320,7 +340,24 @@ cat >"$TMP/stub/podman" <<'EOF'
 #!/bin/sh
 case "$1 $2" in "image mount") echo "$MOCK_M" ;; "image unmount") exit 0 ;; *) exit 9 ;; esac
 EOF
-chmod 755 "$TMP/stub/podman"
+# stat: inside 'podman unshare' the image's files are owned by 0:0; the mock tree is the test user's,
+# so for the owner check ('%a %u %g') the test user's IDs read as 0 – everything else is the real stat
+cat >"$TMP/stub/stat" <<'EOF'
+#!/bin/sh
+if [ "$#" = 3 ] && [ "$1" = -c ] && [ "$2" = '%a %u %g' ]; then
+  out=$("$MOCK_STAT" -c '%a %u %g' "$3") || exit 1
+  set -- $out
+  u=$2 g=$3
+  if [ "$u" = "$MOCK_UID" ]; then u=0; fi
+  if [ "$g" = "$MOCK_GID" ]; then g=0; fi
+  echo "$1 $u $g"
+else
+  exec "$MOCK_STAT" "$@"
+fi
+EOF
+chmod 755 "$TMP/stub/podman" "$TMP/stub/stat"
+export MOCK_STAT MOCK_UID MOCK_GID
+MOCK_STAT=$(command -v stat) MOCK_UID=$(id -u) MOCK_GID=$(id -g)
 ( T; image_facts_sh ) | sed "s|^PATH=/usr/sbin:/usr/bin:/sbin:/bin\$|PATH=$TMP/stub:/usr/sbin:/usr/bin:/sbin:/bin|" >"$TMP/facts.sh"
 grep -qxF "PATH=$TMP/stub:/usr/sbin:/usr/bin:/sbin:/bin" "$TMP/facts.sh" || { echo "FAIL extract: image_facts_sh PATH rewrite did not apply"; exit 1; }
 # the mock final image (plugins hello and wr; wr adds /usr/share/wr)
@@ -335,6 +372,12 @@ printf 'root:x:0:0:root:/root:/bin/bash\nbox:x:1000:1000::/home/box:/bin/sh\n' >
 printf 'root:x:0:\nbox:x:1000:\n' >"$G/etc/group"
 echo hi >"$G/opt/hello/bin/hello"; echo plugin >"$G/opt/hello/.plugin"; echo plugin >"$G/opt/wr/.plugin"
 echo doc >"$G/usr/share/wr/doc/x"
+# the accepted C folders as in a real image: root's (the stat stub), 755 – /var/tmp 1777
+chmod 755 "$G" "$G/opt" "$G/usr" "$G/usr/share"; chmod 1777 "$G/var/tmp"
+# legitimate links: relative within /opt, absolute into /usr/bin, through the /bin -> usr/bin link
+ln -s bin/hello "$G/opt/hello/hello-link"; ln -s /usr/bin/git "$G/opt/hello/git-abs"; ln -s /bin/sh "$G/opt/hello/sh-via-bin"
+ln -s ../../usr/bin/ls "$G/opt/hello/ls-rel"
+PSHA=$(printf 'plugin\n' | sha256sum | cut -d' ' -f1)
 printf '%s  https://example.com/a.tgz\n' "$(printf 'a%.0s' {1..64})" >"$G/opt/hello/.downloads"
 printf 'Package: jq\nStatus: install ok installed\nVersion: 1.7.1-3\n\nPackage: gone\nStatus: deinstall ok config-files\nVersion: 1\n' >"$G/var/lib/dpkg/status"
 BBIN=$(sha256sum <"$G/usr/local/bin/claude" | cut -d' ' -f1) MS=$(sha256sum <"$G/etc/claude-code/managed-settings.json" | cut -d' ' -f1)
@@ -344,13 +387,19 @@ for sh in dash bash; do if command -v "$sh" >/dev/null; then FSHELLS+=("$(comman
 echo "facts script shells: ${FSHELLS[*]}"
 FSH=${FSHELLS[0]}
 # facts DIR - run the script on the mock image DIR (with $FSH), then image_facts_ok on its output
+# (plugins hello wr, plus those in $FEXTRA: "name=pluginfile …")
+mkplugin wp '# @path: /opt/wp/bin'
+FEXTRA=""
 facts() {
+  local -a pl=(hello wr); local x
   T; load hello "$HERE/../plugins/hello.plugin"; load wr "$TMP/wr.plugin"
+  for x in $FEXTRA; do load "${x%%=*}" "${x#*=}"; pl+=("${x%%=*}"); done
+  for x in "${pl[@]}"; do PL_SHA[$x]=$PSHA; done
   FACT_CPATHS=(/opt /usr /usr/share /var/tmp)
-  mapfile -t fa < <(image_facts_args "$(printf 'f%.0s' {1..64})" hello wr)
+  mapfile -t fa < <(image_facts_args "$(printf 'f%.0s' {1..64})" "${pl[@]}")
   local src=0; MOCK_M=$1 "$FSH" "$TMP/facts.sh" "${fa[@]}" >"$TMP/facts.out" || src=$?; echo "script rc $src"
   FACT_BBIN=$BBIN FACT_MS=$MS
-  image_facts_ok hello wr <"$TMP/facts.out" && echo "IMAGE OK size=${FACT_SIZE[hello]} apt=${FACT_APT[*]} dl=${FACT_DL[hello]}"
+  image_facts_ok "${pl[@]}" <"$TMP/facts.out" && echo "IMAGE OK size=${FACT_SIZE[hello]} apt=${FACT_APT[*]} dl=${FACT_DL[hello]}"
 }
 # variant NAME CMD MSG - a copy of the good image changed by CMD (run in the copy), expected to fail
 # with MSG in the output; okvariant NAME CMD CHECK - expected to pass, and CHECK (on facts.out) holds
@@ -399,6 +448,58 @@ variant dl-bad          'echo "nohash http://x" >> opt/hello/.downloads'     "no
 variant dl-link         'rm opt/hello/.downloads && ln -s /etc/hostname opt/hello/.downloads' '.downloads is link'
 variant apt-missing     'printf "Package: jq\nStatus: deinstall ok config-files\nVersion: 1\n" > var/lib/dpkg/status' '@apt package jq of hello is not installed'
 variant opt-link        'mv opt opt2 && ln -s opt2 opt'                       'missing or not a real folder/file: /opt'
+# FB: symlinks below /opt, resolved inside the image
+OUTMSG='resolves into /tmp, /var/tmp, /home, /root, /work, /run, /dev/shm, /proc or /sys'
+variant link-tmp        'ln -s /tmp/h/.espressif/tools opt/hello/idf-tools'   "$OUTMSG: /opt/hello/idf-tools -> /tmp/h/.espressif/tools"
+variant link-home       'ln -s /home/box/.local/bin/west opt/hello/bin/west-x' "$OUTMSG: /opt/hello/bin/west-x -> /home/box/.local/bin/west"
+variant link-rel-home   'ln -s ../../../../../home/box opt/hello/up'          "$OUTMSG: /opt/hello/up -> ../../../../../home/box"
+variant link-via-link   'ln -s /work opt/hello/w && ln -s w/x opt/hello/wx'   "$OUTMSG: /opt/hello/wx -> w/x"
+variant link-dotdot     'ln -s /usr/../var/tmp/x opt/hello/vt'                "$OUTMSG: /opt/hello/vt -> /usr/../var/tmp/x"
+variant link-dangling   'ln -s ../nothere opt/hello/bin/gone'                 'symlink dangles (its target is not in the image): /opt/hello/bin/gone -> ../nothere'
+variant link-dangl-abs  'ln -s /usr/bin/nothere opt/hello/na'                 'dangles (its target is not in the image): /opt/hello/na -> /usr/bin/nothere'
+variant link-notdir     'ln -s /usr/bin/git/x opt/hello/nd'                   'dangles (its target is not in the image): /opt/hello/nd -> /usr/bin/git/x'
+variant link-loop       'ln -s l2 opt/hello/l1 && ln -s l1 opt/hello/l2'      'symlink takes more than 40 hops: /opt/hello/l1 -> l2'
+variant link-host-only  'ln -s /etc/hostname opt/hello/hn'                    'dangles (its target is not in the image): /opt/hello/hn -> /etc/hostname'
+variant link-nl-target  "ln -s \"\$(printf '/tmp/a\\nb')\" \"opt/hello/\$(printf 'n\\nl')\""  "$OUTMSG: /opt/hello/n?l -> /tmp/a?b"
+# FG: each /opt/<name>/.plugin is the reviewed file
+variant plugin-changed  'echo other > opt/wr/.plugin'                         '/opt/wr/.plugin is not the reviewed plugin file'
+variant plugin-missing  'rm opt/hello/.plugin'                                '/opt/hello/.plugin is not the reviewed plugin file (sha256 none'
+# FH: the accepted C folders keep owner and mode
+variant cdir-mode       'chmod 777 usr'                                       "changed folder /usr has mode/owner/group '777 0 0', must be '755 0 0'"
+variant cdir-sticky     'chmod 0755 var/tmp'                                  "changed folder /var/tmp has mode/owner/group '755 0 0', must be '1777 0 0'"
+# U2: a name also in the system is a dead wrapper (the system's comes first)
+variant shadow-dead     'echo x > opt/hello/bin/ls'                           "@path comes after the system PATH, so hello's 'ls' would never run"
+# U1: two plugins expose the same name – also one the system does not have
+FEXTRA="wp=$TMP/wp.plugin"
+variant collision       'mkdir -p opt/wp/bin && echo plugin > opt/wp/.plugin && echo x > opt/hello/bin/cmake && echo x > opt/wp/bin/cmake' \
+                        "name collision: 'cmake' is in the @path of both hello and wp"
+okvariant no-collision  'mkdir -p opt/wp/bin && echo plugin > opt/wp/.plugin && echo x > opt/wp/bin/cmake' \
+                        "grep -qxF 'pe wp cmake' \"\$TMP/f-no-collision-\${FSH##*/}.out\""
+FEXTRA=""
+okvariant links-ok      ':' \
+  "grep -qxF 'psha hello $PSHA' \"\$TMP/f-links-ok-\${FSH##*/}.out\" && grep -qxF 'cdir /var/tmp dir 1777 0 0' \"\$TMP/f-links-ok-\${FSH##*/}.out\" \
+   && grep -qxF 'cdir /usr dir 755 0 0' \"\$TMP/f-links-ok-\${FSH##*/}.out\" && ! grep -q '^lnk ' \"\$TMP/f-links-ok-\${FSH##*/}.out\""
+okvariant link-odd-name "ln -s /usr/bin/git \"opt/hello/\$(printf 'a\\nb')\"" \
+  "! grep -q '^lnk ' \"\$TMP/f-link-odd-name-\${FSH##*/}.out\""
+# GF-2 item 2: run-time-only targets are fine, directly or after a hop; /run, /dev/shm stay forbidden
+okvariant link-runtime  'for t in /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/stdin /dev/stdout /dev/stderr /dev/fd/3 /proc/self/exe /proc/self/fd/1; do ln -s "$t" "opt/hello/rt-${t//\//_}"; done; ln -s rt-_dev_null opt/hello/hop-null' \
+  "! grep -q '^lnk ' \"\$TMP/f-link-runtime-\${FSH##*/}.out\""
+variant link-devshm     'ln -s /dev/shm/x opt/hello/shm'                      "$OUTMSG: /opt/hello/shm -> /dev/shm/x"
+variant link-run        'ln -s /run/user/1000/x opt/hello/run'                "$OUTMSG: /opt/hello/run -> /run/user/1000/x"
+variant link-proc-other 'ln -s /proc/1/root opt/hello/p1'                     "$OUTMSG: /opt/hello/p1 -> /proc/1/root"
+variant link-dev-other  'ln -s /dev/sda opt/hello/sda'                        'symlink dangles (its target is not in the image): /opt/hello/sda -> /dev/sda'
+# GF-2 item 3: the same link scan below every @writes path
+variant link-writes     'ln -s /home/box/a usr/share/wr/a'                    "$OUTMSG: /usr/share/wr/a -> /home/box/a"
+variant link-writes-dgl 'ln -s nothere usr/share/wr/doc/b'                    'symlink dangles (its target is not in the image): /usr/share/wr/doc/b -> nothere'
+# GF-2 item 4: a @path folder missing in the final image
+variant path-missing    'rm -r opt/hello/bin'                                 '@path /opt/hello/bin of hello is missing in the final image'
+# GF-2 item 5: text files naming the discarded build HOME, below /opt and @writes
+variant home-text-opt   'printf "#!/bin/sh\nexec /tmp/h/.espressif/tools/x \"\$@\"\n" > opt/hello/bin/idf-x' \
+                        'files name the discarded build HOME /tmp/h/'
+variant home-text-wr    'echo "home = /tmp/h/.local/py" > usr/share/wr/doc/pyvenv.cfg' '  /usr/share/wr/doc/pyvenv.cfg'
+okvariant home-binary   'printf "\000\001/tmp/h/x\000" > opt/hello/blob; echo "/tmp/hx and /tmp/h only" > opt/hello/note' \
+  "! grep -q '^home ' \"\$TMP/f-home-binary-\${FSH##*/}.out\""
+
 # names with a newline or ESC: one line each, sanitised; a forged "bin …" line cannot appear
 okvariant odd-names "touch \"opt/hello/bin/\$(printf 'a\\nb')\" \"opt/hello/bin/\$(printf 'x\\033y')\" \"opt/hello/bin/\$(printf 'z\\nbin 0000')\"" \
   "grep -qxF 'pe hello a?b' \"\$TMP/f-odd-names-\${FSH##*/}.out\" && grep -qxF 'pe hello z?bin 0000' \"\$TMP/f-odd-names-\${FSH##*/}.out\" \
@@ -406,7 +507,7 @@ okvariant odd-names "touch \"opt/hello/bin/\$(printf 'a\\nb')\" \"opt/hello/bin/
 done
 FSH=${FSHELLS[0]}
 # image_facts_ok alone: incomplete or unexpected output
-fok() { T; load hello "$HERE/../plugins/hello.plugin"; load wr "$TMP/wr.plugin"; FACT_CPATHS=(/opt /usr /usr/share /var/tmp)
+fok() { T; load hello "$HERE/../plugins/hello.plugin"; load wr "$TMP/wr.plugin"; FACT_CPATHS=(/opt /usr /usr/share /var/tmp); PL_SHA[hello]=$PSHA PL_SHA[wr]=$PSHA
         FACT_BBIN=$BBIN FACT_MS=$MS; printf '%s\n' "$@" | image_facts_ok hello wr; }
 run "$TMP/f-good-again" facts "$G"; cp "$TMP/facts.out" "$TMP/facts.good"
 mapfile -t GOODLINES <"$TMP/facts.good"
@@ -422,7 +523,7 @@ run "$TMP/fok-2bin" fok "bin $BBIN" "${GOODLINES[@]}"
 check "facts: two Claude binary lines -> rejected" "$TMP/fok-2bin" eval "[[ \$rc != 0 ]] && has '$TMP/fok-2bin' '2 Claude binary lines'"
 run "$TMP/fok-scan" fok 'scanfail cc' "${GOODLINES[@]}"
 check "facts: a scanfail line -> rejected" "$TMP/fok-scan" eval "[[ \$rc != 0 ]] && has '$TMP/fok-scan' 'a scan failed'"
-nocdir() { T; load hello "$HERE/../plugins/hello.plugin"; load wr "$TMP/wr.plugin"; FACT_CPATHS=(/opt /usr /usr/share /var/tmp)
+nocdir() { T; load hello "$HERE/../plugins/hello.plugin"; load wr "$TMP/wr.plugin"; FACT_CPATHS=(/opt /usr /usr/share /var/tmp); PL_SHA[hello]=$PSHA PL_SHA[wr]=$PSHA
            FACT_BBIN=$BBIN FACT_MS=$MS; grep -v -e '^cdir /usr/share ' -e '^wdir wr ' "$TMP/facts.good" | image_facts_ok hello wr; }
 run "$TMP/fok-nocdir" nocdir
 check "facts: a missing cdir/wdir result -> rejected" "$TMP/fok-nocdir" eval \
@@ -503,21 +604,32 @@ check "ccd: a folder replaced by a file -> rejected" "$TMP/ccd5" eval "[[ \$rc !
 # AS_OUT / AS_ERR: "<glob>=<text>" – printf %b of the text to stdout / stderr when the glob matches.
 # AS_LAYERS: "<ID>=<layer> <layer>…" – what 'podman image inspect' prints as the ID's RootFS layers
 # (an ID without an entry: inspect fails).
+# A leading 'timeout [--foreground] --kill-after=N N' is logged as is to aslog.raw and stripped for
+# the matching and for aslog (the tests on the time limits read aslog.raw).
 stub() {
-  T; : >"$TMP/aslog"; AS_RC=() AS_OUT=() AS_ERR=() AS_LAYERS=()
+  T; : >"$TMP/aslog"; : >"$TMP/aslog.raw"; AS_RC=() AS_OUT=() AS_ERR=() AS_LAYERS=()
   as_claude() {
     local r a="$*"
+    printf '%s\n' "$a" >>"$TMP/aslog.raw"
+    if [[ $1 == timeout ]]; then
+      shift
+      if [[ $1 == --foreground ]]; then shift; fi
+      if [[ $1 == --kill-after=* ]]; then shift; fi
+      shift
+      a="$*"
+    fi
     if [[ $a == "podman image inspect --format {{range .RootFS.Layers}}{{println .}}{{end}} "* ]]; then
       for r in "${AS_LAYERS[@]}"; do
         if [[ ${a##* } == "${r%%=*}" ]]; then printf '%s\n' ${r#*=}; return 0; fi
       done
       return 125
     fi
-    printf '%s\n' "$*" >>"$TMP/aslog"
-    for r in "${AS_OUT[@]}"; do if [[ "$*" == ${r%%=*} ]]; then printf '%b' "${r#*=}"; fi; done
-    for r in "${AS_ERR[@]}"; do if [[ "$*" == ${r%%=*} ]]; then printf '%b' "${r#*=}" >&2; fi; done
+    # 'image inspect --format {{.Id}}' (rmi_unless_kept's "already gone" probe) only in aslog.raw
+    if [[ $a != "podman image inspect --format {{.Id}} "* ]]; then printf '%s\n' "$a" >>"$TMP/aslog"; fi
+    for r in "${AS_OUT[@]}"; do if [[ "$a" == ${r%%=*} ]]; then printf '%b' "${r#*=}"; fi; done
+    for r in "${AS_ERR[@]}"; do if [[ "$a" == ${r%%=*} ]]; then printf '%b' "${r#*=}" >&2; fi; done
     for r in "${AS_RC[@]}"; do
-      if [[ "$*" == ${r%=*} ]]; then return "${r##*=}"; fi
+      if [[ "$a" == ${r%=*} ]]; then return "${r##*=}"; fi
     done
     return 0
   }
@@ -526,12 +638,13 @@ stub() {
 pb() { stub; AS_RC=("*podman build*=$1"); podman_build "test image" -t x .; echo "BUILD OK"; }
 run "$TMP/pb0" pb 0
 check "build: rc 0 -> ok, argv has the time limit" "$TMP/pb0" eval \
-  "[[ \$rc == 0 ]] && has '$TMP/pb0' 'BUILD OK' && grep -qxF 'timeout --foreground --kill-after=60 7200 podman build -t x .' '$TMP/aslog'"
+  "[[ \$rc == 0 ]] && has '$TMP/pb0' 'BUILD OK' && grep -qxF 'timeout --foreground --kill-after=60 7200 podman build -t x .' '$TMP/aslog.raw'"
 run "$TMP/pb1" pb 1
 check "build: rc 1 -> failed, exit code named" "$TMP/pb1" eval "[[ \$rc != 0 ]] && has '$TMP/pb1' 'failed (podman build exit code 1)'"
 run "$TMP/pb124" pb 124
-check "build: rc 124 -> time limit, hint podman ps --external" "$TMP/pb124" eval \
-  "[[ \$rc != 0 ]] && has '$TMP/pb124' 'did not finish within 7200 s' && has '$TMP/pb124' 'sudo -u claude podman ps --external'"
+check "build: rc 124 -> time limit, hint podman ps --external and rm -f" "$TMP/pb124" eval \
+  "[[ \$rc != 0 ]] && has '$TMP/pb124' 'did not finish within 7200 s' && has '$TMP/pb124' 'sudo -u claude podman ps --external' \
+   && has '$TMP/pb124' 'sudo -u claude podman rm -f <id>'"
 run "$TMP/pb137" pb 137
 check "build: rc 137 -> killed (timeout or out of memory)" "$TMP/pb137" eval \
   "[[ \$rc != 0 ]] && has '$TMP/pb137' 'was killed (SIGKILL: the time limit' && has '$TMP/pb137' 'out of memory' && has '$TMP/pb137' 'podman ps --external'"
@@ -569,12 +682,33 @@ oe5() { stub; AS_LAYERS=("$IB=L0" "$I5=L0 L5"); tmp="" ctx="" snap="" pwork=""; 
         proj_image=([live]=$I6) base_id=$IB; on_exit; echo "--"; cat "$TMP/aslog"; }
 run "$TMP/oe5" oe5
 check "on_exit: a kept image whose layers cannot be read -> nothing removed (fail closed)" "$TMP/oe5" eval \
-  "! grep -q 'podman rmi' '$TMP/oe5' && has '$TMP/oe5' 'kept: a parent of a kept image (or its layers could not be read)'"
+  "! grep -q 'podman rmi' '$TMP/oe5' && has '$TMP/oe5' \"kept: its layers or a kept image's could not be read\""
 oe7() { stub; AS_LAYERS=("$IB=L0" "$I6=L0 L1 L2"); tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=("$I5")
         proj_image=([live]=$I6) base_id=$IB; on_exit; echo "--"; cat "$TMP/aslog"; }
 run "$TMP/oe7" oe7
 check "on_exit: a build ID whose own layers cannot be read -> not removed (fail closed)" "$TMP/oe7" eval \
   "! grep -q 'podman rmi' '$TMP/oe7' && has '$TMP/oe7' 'build image 555555555555 kept'"
+# FC: on_exit runs to the end with stdout AND stderr into a pipe nobody reads (SIGPIPE ignored,
+# no errexit): every rmi is still tried; a facts run in progress is unmounted first; time limits
+oeclosed() { stub; AS_LAYERS=("${LAYERS[@]}"); AS_RC=("podman rmi $I5=1")
+             tmp="" ctx="" snap="" pwork=""; building_tags=(N:p B:p) building_ids=("$I5" "$I7" "$I9"); proj_image=() base_id=$IB
+             facts_iid=$I5; set -e; ( sleep 0.3; on_exit; echo "after" >>"$TMP/aslog" ) 2>&1 | :; echo "--"; cat "$TMP/aslog"; echo "--"
+             cp "$TMP/aslog.raw" "$TMP/oeclosed.raw"; }
+I9=$(printf '9%.0s' {1..64})
+LAYERS+=("$I9=L0 L7 L9")
+run "$TMP/oeclosed" oeclosed
+check "on_exit (FC): closed stdout/stderr – unmount first, all untags and rmi still run" "$TMP/oeclosed" eval \
+  "[[ \$(awk '/^--\$/ { n++; next } n == 1' '$TMP/oeclosed') == \$(printf '%s\n' \"podman unshare podman image unmount $I5\" 'podman untag N:p N:p' 'podman untag B:p B:p' \"podman rmi $I5\" \"podman rmi $I7\" \"podman rmi $I9\" after) ]]"
+check "on_exit (FC): every podman call of the cleanup (unmount, untag, inspect, rmi) has the time limit" "$TMP/oeclosed.raw" eval \
+  "[[ -s '$TMP/oeclosed.raw' ]] && ! grep -v '^timeout --kill-after=30 120 podman ' '$TMP/oeclosed.raw' && grep -q ' podman image inspect ' '$TMP/oeclosed.raw'"
+check "on_exit (FC): set +e and trap '' PIPE first, messages to stderr" - eval \
+  "extract '$SETUP' on_exit | sed -n 3p | grep -qxF \"  set +e; trap '' PIPE\" && extract '$SETUP' on_exit | grep -qF 'rmi_unless_kept \"\$t\" \"build image\" >&2 || true'"
+# FD: EQUAL layer lists are not a parent (only a strict prefix is)
+oeeq() { stub; AS_LAYERS=("${LAYERS[@]}" "$I4=L0 L1 L2"); tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=("$I4")
+         proj_image=([live]=$I6) base_id=$IB; on_exit; echo "--"; cat "$TMP/aslog"; }
+run "$TMP/oeeq" oeeq
+check "parent_of_kept (FD): an image with the same layers as a kept one is removed, not kept as a parent" "$TMP/oeeq" eval \
+  "grep -qxF 'podman rmi $I4' '$TMP/oeeq' && ! has '$TMP/oeeq' 'kept: a parent'"
 oe6() { stub; AS_LAYERS=("${LAYERS[@]}"); AS_RC=("podman rmi $I5=1" "podman rmi $I7=1")
         AS_ERR=("podman rmi $I5=Error: image has dependent child images\n" "podman rmi $I7=Error: image is in use by a container\n")
         tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=("$I5" "$I7"); proj_image=() base_id=$IB; on_exit; }
@@ -599,6 +733,159 @@ check "unmapped: gone untagged + removed, shared ID kept, odd tag left alone, re
    && ! grep -q 'podman rmi $I6' '$TMP/um' && ! grep -q '$I7' '$TMP/um' \
    && grep -qE '^gone\\.[0-9]{8}T[0-9]{6}Z\$' '$TMP/um' && grep -qE '^shared\\.[0-9]{8}T' '$TMP/um' && grep -qE '^badtag\\.[0-9]{8}T' '$TMP/um' \
    && grep -qx kept '$TMP/um' && ! grep -qx gone '$TMP/um' && has '$TMP/um' 'record archived to'"
+# FD: the unmapped project's bodies and sys images (from its record) go too, child first
+um2() {
+  stub; PROJECT_MANIFESTS=$TMP/pm2; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\nbodies: %s\nsys: %s\n' "$I5" "$I7" "$I9" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um2" um2
+check "unmapped (FD): final, then its bodies, then its sys image removed; record archived" "$TMP/um2" eval \
+  "[[ \$rc == 0 && \$(grep '^podman rmi' '$TMP/um2') == \$(printf '%s\n' \"podman rmi $I5\" \"podman rmi $I7\" \"podman rmi $I9\") ]] \
+   && ! grep -qx gone '$TMP/um2'"
+# FE: the untag fails and the tag is still on the image -> nothing removed, record kept
+um3() {
+  stub; PROJECT_MANIFESTS=$TMP/pm3; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\n' "$I5" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  AS_RC=("podman untag *=1"); AS_OUT=("podman image inspect --format {{.Id}} localhost/claude-box-p-0123456789abcdef:gone=$I5\n")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um3" um3
+check "unmapped (FE): a failed untag keeps the record, nothing removed, no 'removed' message" "$TMP/um3" eval \
+  "[[ \$rc == 0 ]] && grep -qx gone '$TMP/um3' && ! grep -q 'podman rmi' '$TMP/um3' && ! has '$TMP/um3' 'tag removed' \
+   && has '$TMP/um3' 'could not be removed – record kept' && has '$TMP/um3' 'image $I5'"
+# … the tag is gone already (an earlier run) -> the rmi is tried again
+um4() {
+  stub; PROJECT_MANIFESTS=$TMP/pm4; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\n' "$I5" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  AS_RC=("podman untag *=1" "podman image inspect --format {{.Id}} *=125")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um4" um4
+check "unmapped (FE): tag already gone -> rmi tried, record archived" "$TMP/um4" eval \
+  "[[ \$rc == 0 ]] && grep -qxF 'podman rmi $I5' '$TMP/um4' && ! grep -qx gone '$TMP/um4' && has '$TMP/um4' 'record archived'"
+# FE: podman refuses the rmi -> record kept, image ID printed
+um5() {
+  stub; PROJECT_MANIFESTS=$TMP/pm5; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\nbodies: %s\nsys: %s\n' "$I5" "$I7" "$I9" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  AS_RC=("podman rmi $I5=1"); AS_ERR=("podman rmi $I5=Error: image is in use by a container\n")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um5" um5
+check "unmapped (FE): a refused rmi keeps the record and prints the ID; parents not tried" "$TMP/um5" eval \
+  "[[ \$rc == 0 ]] && grep -qx gone '$TMP/um5' && has '$TMP/um5' 'image $I5 is still there – record kept' \
+   && ! grep -q 'podman rmi $I7' '$TMP/um5' && ! has '$TMP/um5' 'record archived'"
+# FE: unmapping happens only in unmap_projects; a missing mapping file unmaps nothing
+unm() {
+  stub; PROJECT_MANIFESTS=$TMP/pm6; PROJECT_IMAGES=$TMP/pi6 PROJECT_PLUGINS=$TMP/nonexistent CONF=$TMP; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\n' "$I5" >"$PROJECT_MANIFESTS/gone"
+  printf 'gone: %s\n' "$I5" >"$PROJECT_IMAGES"
+  PROJ_PLUGINS=() PROJECTS=() proj_image=([gone]=$I5) base_id=$IB tmp=""; AS_LAYERS=("${LAYERS[@]}"); MAPPING_PRESENT=$1
+  unmap_projects; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"; echo "--"; cat "$PROJECT_IMAGES"
+}
+run "$TMP/unm0" unm 0
+check "unmap (FE): no mapping file -> notice, nothing untagged/removed, records and project-images kept" "$TMP/unm0" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/unm0' 'does not exist – no project is unmapped' && ! grep -q '^podman' '$TMP/unm0' \
+   && grep -qx gone '$TMP/unm0' && grep -qx 'gone: $I5' '$TMP/unm0'"
+run "$TMP/unm1" unm 1
+check "unmap (FE): an existing (empty) mapping -> unmapped: entry dropped, image removed, record archived" "$TMP/unm1" eval \
+  "[[ \$rc == 0 ]] && grep -qxF 'podman rmi $I5' '$TMP/unm1' && ! grep -qx gone '$TMP/unm1' && ! grep -q '^gone: ' '$TMP/unm1'"
+S7A=$(sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP")
+check "unmap (FE): called once, after the project loop; not before it" - eval \
+  "l1=\$(grep -nx '  plugin_go_live' <<< \"\$S7A\" | cut -d: -f1); l2=\$(grep -nx 'unmap_projects' <<< \"\$S7A\" | cut -d: -f1); \
+   l3=\$(grep -nx 'done' <<< \"\$S7A\" | tail -1 | cut -d: -f1); \
+   [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l3 && l3 < l2 )) && [[ \$(grep -cx '  *cleanup_unmapped' <<< \"\$S7A\") == 1 ]] \
+   && [[ \$(grep -c 'unset \"proj_image' <<< \"\$S7A\") == 1 ]]"
+# FD/FJ: go-live – keep set first, build names forgotten only after project-images; old image + parents go
+golive() {
+  stub; CONF=$TMP/glconf-${1:-ok}; PROJECT_IMAGES=$CONF/project-images; mkdir -p "$CONF"
+  proj=p1 PROJECTS=(p1) PROJ_PLUGINS=([p1]=hello) iid=$I6 ptag=T:p1 pnew=N:p1 pbod=B:p1 psys=S:p1 mf=$CONF/p1
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:p1)\nbodies: %s\nsys: %s\n' "$I5" "$I7" "$I9" >"$mf"
+  if [[ ${1-} == old ]]; then printf 'image: %s (localhost/claude-box-p-0123456789abcdef:p1)\n' "$I5" >"$mf"; fi
+  rec="image: $I6 (T:p1)"$'\n'"bodies: $I8"$'\n'"sys: $IB"$'\n'
+  proj_image=([p1]=$I5) base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  building_tags=(N:p1 B:p1 S:p1) building_ids=("$I6" "$I8" "$IB"); tmp="" ctx="" snap="" pwork=""
+  if [[ ${1-} == fail ]]; then write_project_images() { return 1; }; fi
+  trap on_exit EXIT
+  plugin_go_live; echo "--"; cat "$TMP/aslog"; echo "--"; cat "$mf"; echo "--"; cat "$PROJECT_IMAGES"
+}
+run "$TMP/gl" golive
+check "go-live (FD): tag, untag build names, record + project-images, then old final, its bodies, its sys removed" "$TMP/gl" eval \
+  "[[ \$rc == 0 && \$(awk '/^--\$/ { n++; next } n == 1' '$TMP/gl') == \$(printf '%s\n' 'podman tag $I6 T:p1' 'podman untag N:p1 N:p1' 'podman untag B:p1 B:p1' 'podman untag S:p1 S:p1' \
+      'podman untag $I5 localhost/claude-box-p-0123456789abcdef:p1' \"podman rmi $I5\" \"podman rmi $I7\" \"podman rmi $I9\") ]] \
+   && grep -qx 'p1: $I6' '$TMP/gl' && grep -qx 'bodies: $I8' '$TMP/gl'"
+run "$TMP/gl-fail" golive fail
+check "go-live (FJ): project-images write fails -> on_exit never removes the new image or its parents" "$TMP/gl-fail" eval \
+  "[[ \$rc != 0 ]] && ! grep -q 'podman rmi $I6' '$TMP/aslog' && ! grep -q 'podman rmi $I8' '$TMP/aslog' && ! grep -q 'podman rmi $I5' '$TMP/aslog' \
+   && grep -qxF 'podman untag N:p1 N:p1' '$TMP/aslog' && [[ \$(grep -c 'podman untag N:p1 N:p1' '$TMP/aslog') == 2 ]]"
+check "go-live (FD): the record has the sys and bodies IDs" - eval \
+  "grep -qxF 'bodies: \$bod_id' '$SETUP' && grep -qxF 'sys: \$sys_id' '$SETUP'"
+mpar() { T; printf 'image: x\nbodies: %s\nsys: %s\n' "$I7" "$I9" >"$TMP/mp1"; printf 'image: x\n' >"$TMP/mp2"
+         manifest_parents "$TMP/mp1"; manifest_parents "$TMP/mp2" || echo "OLD RECORD FAILS"; }
+run "$TMP/mpar" mpar
+check "manifest_parents: reads bodies and sys; an old record without them fails" "$TMP/mpar" eval \
+  "[[ \$(head -1 '$TMP/mpar') == '$I7 $I9' ]] && has '$TMP/mpar' 'OLD RECORD FAILS'"
+# FK: in_image's optional time limit
+ini() { stub; in_image --timeout 60 IMG /usr/local/bin/claude --version; in_image IMG ep a; cat "$TMP/aslog"; }
+run "$TMP/ini" ini
+check "in_image (FK): --timeout goes to podman run; without it none" "$TMP/ini" eval \
+  "grep -qxF 'podman run --rm --pull=never --network none --timeout 60 --entrypoint /usr/local/bin/claude IMG --version' '$TMP/ini' \
+   && grep -qxF 'podman run --rm --pull=never --network none --entrypoint ep IMG a' '$TMP/ini'"
+# GF-2 item 1: --foreground only for podman_build; diff and facts run with a plain timeout
+check "GF-2: --foreground only in podman_build, not on the diff or the facts run" - eval \
+  "[[ \$(grep -c 'timeout --foreground' '$SETUP') == 1 ]] && grep -qF 'as_claude timeout --foreground --kill-after=\"\$BUILD_KILL_AFTER\"' '$SETUP' \
+   && grep -qF 'Ctrl-C during these two checks takes effect when they end' '$SETUP' && grep -qF 'Ctrl-C during these two checks takes effect when they end' '$HERE/../README.md'"
+# GF-2 item 6: an old record without bodies:/sys: -> notice, no parent rmi
+run "$TMP/gl-old" golive old
+check "go-live (GF-2): record from an older setup -> 'parents unknown' notice, only the old final removed" "$TMP/gl-old" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/gl-old' 'parents of 555555555555 unknown (record from an older setup) – see: sudo -u claude podman images -a' \
+   && grep -qxF 'podman rmi $I5' '$TMP/gl-old' && [[ \$(grep -c '^podman rmi' '$TMP/gl-old') == 1 ]]"
+um7() {
+  stub; PROJECT_MANIFESTS=$TMP/pm7; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\n' "$I5" >"$PROJECT_MANIFESTS/gone"
+  printf 'garbage\n' >"$PROJECT_MANIFESTS/badrec"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um7" um7
+check "unmapped (GF-2): old record -> notice; a record without an image line says so, not 'tag removed'" "$TMP/um7" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/um7' 'parents of 555555555555 unknown' && ! grep -qx gone '$TMP/um7' \
+   && grep -q \"project 'badrec' is no longer mapped: its record has no valid image line – nothing untagged or removed\" '$TMP/um7' \
+   && ! grep -q \"'badrec'.*tag removed\" '$TMP/um7'"
+# GF-2 item 7: a refused bodies/sys rmi keeps the record too
+um8() {
+  stub; PROJECT_MANIFESTS=$TMP/pm8; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\nbodies: %s\nsys: %s\n' "$I5" "$I7" "$I9" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  AS_RC=("podman rmi $I9=1"); AS_ERR=("podman rmi $I9=Error: image is in use by a container\n")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um8" um8
+check "unmapped (GF-2): sys rmi refused -> record kept, the held parent ID printed" "$TMP/um8" eval \
+  "[[ \$rc == 0 ]] && grep -qx gone '$TMP/um8' && has '$TMP/um8' 'but not its parent image(s) $I9' && ! has '$TMP/um8' 'record archived'"
+# … and an ID podman no longer knows (a retry after the final went) counts as gone, no rmi
+um9() {
+  stub; PROJECT_MANIFESTS=$TMP/pm9; mkdir -p "$PROJECT_MANIFESTS"
+  printf 'image: %s (localhost/claude-box-p-0123456789abcdef:gone)\nbodies: %s\nsys: %s\n' "$I5" "$I7" "$I9" >"$PROJECT_MANIFESTS/gone"
+  PROJ_PLUGINS=() proj_image=() base_id=$IB; AS_LAYERS=("${LAYERS[@]}")
+  AS_RC=("podman untag *=1" "podman image inspect --format {{.Id}} $I5=125" "podman image inspect --format {{.Id}} $I7=125" "podman image inspect --format {{.Id}} *:gone=125")
+  AS_ERR=("podman image inspect --format {{.Id}} $I5=Error: $I5: image not known\n" "podman image inspect --format {{.Id}} $I7=Error: image not known\n")
+  cleanup_unmapped; echo "--"; cat "$TMP/aslog"; echo "--"; ls -A "$PROJECT_MANIFESTS"
+}
+run "$TMP/um9" um9
+check "rmi (GF-2): 'image not known' -> already removed, no rmi; the rest removed, record archived" "$TMP/um9" eval \
+  "[[ \$rc == 0 ]] && ! grep -qxF 'podman rmi $I5' '$TMP/um9' && ! grep -qxF 'podman rmi $I7' '$TMP/um9' && grep -qxF 'podman rmi $I9' '$TMP/um9' \
+   && has '$TMP/um9' '555555555555 already removed' && ! grep -qx gone '$TMP/um9' && has '$TMP/um9' 'record archived'"
+# GF-2 item 8: the low-disk hint lists images of projects no longer mapped
+check "GF-2: low-disk abort also lists unmapped projects' images with an rmi hint" - eval \
+  "grep -qF \"no longer mapped – removed after a successful run; remove now with: sudo -u \\\$U podman rmi \\\${proj_image[\\\$p]})\" '$SETUP' \
+   && grep -qF '\"\${gone_proj[@]}\" \\' '$SETUP'"
+
+
 
 # ---- 9. step 7 wiring and start's command line (grep level: they need podman)
 S7=$TMP/step7; sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP" >"$S7"
@@ -607,16 +894,24 @@ check "step7: three builds; bodies and final with --pull=never" "$S7" eval \
   "grep -qF -- '-f \"\$pbuild/Containerfile.sys\" -t \"\$psys\"' '$S7' \
    && grep -qF 'podman_build \"\$pbod\" --pull=never' '$S7' && grep -qF 'podman_build \"\$pnew\" --pull=never' '$S7'"
 check "step7: every podman build goes through podman_build (timeout)" - eval \
-  "! grep -qE 'as_claude podman build' '$SETUP' && grep -qF 'timeout --foreground --kill-after=60 \"\$BUILD_TIMEOUT\" podman build' '$SETUP'"
+  "! grep -qE 'as_claude podman build' '$SETUP' && grep -qF 'timeout --foreground --kill-after=\"\$BUILD_KILL_AFTER\" \"\$BUILD_TIMEOUT\" podman build' '$SETUP'"
 check "step7: podman diff (by ID, with a time limit) -> bodies_diff_ok before the final build" "$S7" eval \
-  "l1=\$(lineof '$S7' 'as_claude timeout --kill-after=30 \"\$CHECK_TIMEOUT\" podman diff \"\$bod_id\" \"\$sys_id\"'); l2=\$(lineof '$S7' 'bodies_diff_ok \"\${plist[@]}\"'); \
+  "l1=\$(lineof '$S7' 'as_claude timeout --kill-after=\"\$CHECK_KILL_AFTER\" \"\$CHECK_TIMEOUT\" podman diff \"\$bod_id\" \"\$sys_id\"'); l2=\$(lineof '$S7' 'bodies_diff_ok \"\${plist[@]}\"'); \
    l3=\$(lineof '$S7' 'podman_build \"\$pnew\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
 check "step7: mounted-image checks via podman unshare, validated by image_facts_ok" "$S7" eval \
-  "grep -qF 'as_claude timeout --kill-after=30 \"\$CHECK_TIMEOUT\" podman unshare /bin/sh -c \"\$(image_facts_sh)\" _ \"\${fargs[@]}\"' '$S7' \
+  "grep -qF 'as_claude timeout --kill-after=\"\$CHECK_KILL_AFTER\" \"\$CHECK_TIMEOUT\" podman unshare /bin/sh -c \"\$(image_facts_sh)\" _ \"\${fargs[@]}\"' '$S7' \
    && grep -qF 'image_facts_ok \"\${plist[@]}\"' '$S7' && grep -qF 'FACT_CPATHS=(\"\${BODIES_C_PATHS[@]}\")' '$S7'"
 check "step7: in_image only for claude --version (no in_image_root left)" - eval \
-  "! grep -q 'in_image_root' '$SETUP' && [[ \$(grep -c 'in_image \"\$iid\"' '$S7') == 1 ]] \
-   && grep -qF 'pversion=\$(in_image \"\$iid\" /usr/local/bin/claude --version) || pversion=\"\"' '$S7'"
+  "! grep -q 'in_image_root' '$SETUP' && [[ \$(grep -c 'in_image .*\"\$iid\"' '$S7') == 1 ]] \
+   && grep -qF 'pversion=\$(in_image --timeout \"\$CLAUDE_VERSION_TIMEOUT\" \"\$iid\" /usr/local/bin/claude --version) || pversion=\"\"' '$S7'"
+check "step7 (FK): claude --version runs only after the mounted-image checks passed" "$S7" eval \
+  "l1=\$(lineof '$S7' 'if ! image_facts_ok \"\${plist[@]}\"'); l2=\$(lineof '$S7' 'pversion=\$(in_image --timeout'); \
+   l3=\$(lineof '$S7' 'plugin_verify \"\$iid\" \"\$n\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
+check "step7 (FK): a failed facts run lists its output line by line (capped)" "$S7" eval \
+  "grep -qF 'mapfile -t flines <<< \"\${facts:-(no output)}\"' '$S7' && grep -qF 'mapfile -t off < <(list_capped \"\${flines[@]}\")' '$S7'"
+check "setup (FK): an unreadable build-manifest aborts, a missing one is a first build" - eval \
+  "grep -qF 'if [[ -e \$CONF/build-manifest || -L \$CONF/build-manifest ]]; then' '$SETUP' \
+   && grep -qF 'cannot read the last build record' '$SETUP' && ! grep -qF 'build-manifest\" 2>/dev/null || true)' '$SETUP'"
 check "step7: verify runs /bin/bash by absolute path" "$S7" grep -qF '"$1" /bin/bash "/opt/$2/.plugin" verify' "$S7"
 check "step7: base binary checked before the project loop" "$S7" eval \
   "l1=\$(lineof '$S7' 'bbin=\$(sed -n'); l2=\$(lineof '$S7' 'for proj in \"\${PROJECTS[@]}\"; do'); [[ -n \$l1 && -n \$l2 ]] && (( l1 < l2 ))"
@@ -626,11 +921,12 @@ check "step7: abort cleans up by ID (on_exit), success untags sys and bodies" - 
   "grep -qF 'trap on_exit EXIT' '$SETUP' && grep -qF 'building_tags=(\"\$pnew\" \"\$pbod\" \"\$psys\") building_ids=()' '$S7' \
    && grep -qF 'building_ids=(\"\$iid\" \"\$bod_id\" \"\$sys_id\")' '$S7' \
    && grep -qF 'as_claude podman untag \"\$psys\" \"\$psys\"' '$S7' && grep -qF 'building_tags=() building_ids=()' '$S7' \
-   && ! grep -qE 'rmi (-f|--force)' '$SETUP' && [[ \$(grep -c 'as_claude podman rmi' '$SETUP') == 1 ]]"
+   && ! grep -qE 'rmi (-f|--force)' '$SETUP' && [[ \$(grep -c 'podman rmi \"' '$SETUP') == 1 ]] \
+   && grep -qF 'err=\$(cleanup_podman rmi \"\$id\" 2>&1 >/dev/null)' '$SETUP'"
 check "step7: unmapped projects leave the download baseline" "$S7" eval \
   "grep -qF 'is no longer mapped' '$S7' && grep -qF 'records+=(\"\$PROJECT_MANIFESTS/\$p\")' '$S7' && ! grep -qF 'find \"\$PROJECT_MANIFESTS\"' '$S7'"
 check "step7: a failed or killed facts run unmounts the image before the abort" "$S7" eval \
-  "l1=\$(lineof '$S7' 'as_claude podman unshare podman image unmount \"\$iid\" >/dev/null 2>&1 || true'); \
+  "l1=\$(lineof '$S7' 'cleanup_podman unshare podman image unmount \"\$iid\" >/dev/null 2>&1 || true'); \
    l2=\$(lineof '$S7' 'the checks on the mounted image \$pnew did not run or timed out'); l0=\$(lineof '$S7' 'facts=\$(as_claude timeout'); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 ))"
 check "step7: the input hash is a checked function" "$S7" grep -qF 'phash=$(plugin_input_hash "$pbuild" "$pins_str") || abort' "$S7"
