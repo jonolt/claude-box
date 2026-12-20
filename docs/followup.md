@@ -44,6 +44,40 @@ remove project-specific names (`claude-sandbox`) from generic instructions.
 **A5. Optional: `claude-box-review install`** – the same checks as A1 for updates after a merge
 (clean tree, reviewed copy only, `cmp`), so the printed "After the merge" commands become one step.
 
+**A6. Ubuntu 26.04: host AppArmor profile breaks the proxy** (measured 2026-12-20, Ubuntu
+26.04.1 LTS, podman 5.7.0, ufw inactive). `claude-box-start` aborts with "proxy does not answer at
+10.89.99.2:8888". The kernel log shows:
+`apparmor="DENIED" operation="open" profile="tinyproxy" name="/etc/tinyproxy/filter" comm="tinyproxy" requested_mask="r"`.
+Ubuntu ships an AppArmor profile for `tinyproxy` that attaches by path; rootless podman gives the
+proxy container no profile of its own, so the host profile applies to `/usr/bin/tinyproxy` inside
+the container and forbids reading the mounted filter list.
+- *Workaround (worked on that PC):* disable only that profile (tinyproxy is not used on the host):
+  `sudo ln -s /etc/apparmor.d/tinyproxy /etc/apparmor.d/disable/tinyproxy` and
+  `sudo apparmor_parser -R /etc/apparmor.d/tinyproxy`, then reboot (or stop the old proxy
+  container) and run `claude-box-start` again.
+- *Fix:* in the proxy image, run tinyproxy under its own path (e.g. copy it to
+  `/usr/local/bin/claude-box-tinyproxy` and exec that), so a path-based host profile never
+  attaches; let setup warn when `aa-status` lists a `tinyproxy` profile. Document it under
+  "Getting started" (A2).
+- Also seen in the same log, probably harmless, to check: `profile="pasta" … signal=term` denied
+  (podman's network helper cannot be signalled), `profile="fusermount3" … capname="setuid"`.
+
+**A7. Inbox reported "not readable for 'claude'"** (same Ubuntu PC, not yet diagnosed). Start
+prints "! Note: /srv/claude-work-inbox is not readable for 'claude' – /inbox will not be
+mounted". Setup step 4c creates the folder 2750 owner `$SUDO_USER`, with the ACLs
+`u:claude:rx` and a default ACL. To check: `ls -ld /srv /srv/claude-work-inbox`,
+`getfacl /srv/claude-work-inbox`, and from `/`: `sudo -u claude test -r /srv/claude-work-inbox;
+echo $?` – e.g. missing ACL support on the filesystem, a folder left from an earlier wrong install,
+or setup step 4c not run since the reinstall.
+
+**A8. Install mistakes that happened on that PC, to be caught by `install.sh` (A1):** a copy of
+`claude-box-setup` was installed as `/usr/local/bin/claude-box-start` (start then printed setup's
+"Please run as a normal user like this: sudo …/claude-box-start"). `install.sh` must `cmp` every
+installed file. Also reword that setup message: it means "run from your own account with sudo,
+not from a root shell", not "without sudo". Note in the README: commands as `claude`
+(`sudo -u claude …`) must be run from a folder `claude` can enter (e.g. `cd /`), otherwise
+"cannot chdir"; and `claude-box-start` refuses a pipe ("Please run in a terminal").
+
 ---
 
 ## B. Image plugins – remaining items
