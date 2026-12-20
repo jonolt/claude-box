@@ -41,8 +41,13 @@
 #    git status --porcelain            # must be empty (only reviewed, committed states)
 #    sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/
 #    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
-#  Image plugins (step 7) the same way, from the reviewed copy's plugins/ – only those you use
-#  (step 7 is NOT tested on a host yet – build, verify, tags, cleanup; sessions do not use plugin
+#  Image plugins (step 7) the same way, from the reviewed copy's plugins/ – only those you use.
+#  Plugin builds are trusted like root code: review a plugin and what it downloads. (Step 7 was
+#  host-tested 2026-12-19/20: 612649b and 3acd83e – three-image build, appended PATH, all image checks
+#  without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update with
+#  parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive, a real
+#  Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s); NOT exercised: a timed-out
+#  facts run, the --foreground build kill, a real toolchain plugin; sessions do not use plugin
 #  images yet, T7b):
 #    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
 #    cmp <(git show HEAD:plugins/<name>.plugin) /etc/claude-box/plugins/<name>.plugin
@@ -84,6 +89,13 @@
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
 # =============================================================================
 set -euo pipefail   # abort immediately on any error instead of carrying on
+# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit, set further down) then cleans up.
+# Without this, bash's cooperative exit lets setup CONTINUE after a Ctrl-C whenever the child it
+# waits for was not killed by the signal itself (e.g. 'timeout' without --foreground, which keeps
+# its own process group, or a command that catches SIGINT and exits 0). With the trap, bash runs
+# on_signal as soon as that child has ended.
+on_signal() { trap '' INT; echo "✗ interrupted" >&2 || true; exit 130; }
+trap on_signal INT TERM HUP
 
 # Setup runs as root. Enforce a fixed, root-only-writable search path
 # BEFORE the first command is called (step 0 also uses find/stat/dirname).
@@ -112,8 +124,15 @@ PROJECT_IMAGES=$CONF/project-images   # project → verified plugin image ID (se
 PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (plugin_image_ref)
 VERIFY_TIMEOUT=1800                   # seconds one plugin's verify run may take
+BUILD_TIMEOUT=7200                    # seconds one 'podman build' may take (each of them)
+CHECK_TIMEOUT=900                     # seconds 'podman diff' of the bodies may take
+FACTS_TIMEOUT=3600                    # seconds the checks on the mounted final image may take (they read every file below /opt)
+CLEANUP_TIMEOUT=120                   # seconds one podman call of the cleanup (untag, inspect, rmi, unmount) may take
+BUILD_KILL_AFTER=60                   # grace (s) after the build's time limit before timeout sends SIGKILL
+CHECK_KILL_AFTER=30                   # the same for the diff, the mounted-image checks and the cleanup calls
+CLAUDE_VERSION_TIMEOUT=60             # seconds 'claude --version' in a plugin image may take
 MEMORY=4g PIDS=512                    # the verify run's limits – keep equal to claude-box-start's
-declare -A PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_SHA=()
+declare -A PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_WRITES=() PL_SHA=()
 PROJECTS=()
 PODMAN_MIN=4.3.0                      # --userns=keep-id:uid=… exists from this version on
 
@@ -290,22 +309,64 @@ base_ok() {  # base_ok IMAGE REF
 }
 
 # Read from a built image: its ID; a command run in it without network
+# (in_image [--timeout SECONDS] IMAGE ENTRYPOINT ARG…: podman run's own time limit)
 inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
-in_image() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --entrypoint "$ep" "$img" "$@"; }
-# … as the container's root (reads files a plugin made root-only); only for plugin images (step 7)
-in_image_root() { local img=$1 ep=$2; shift 2; as_claude podman run --rm --pull=never --network none --user 0 --entrypoint "$ep" "$img" "$@"; }
+in_image() {
+  local -a to=()
+  if [[ $1 == --timeout ]]; then to=(--timeout "$2"); shift 2; fi
+  local img=$1 ep=$2; shift 2
+  as_claude podman run --rm --pull=never --network none "${to[@]}" --entrypoint "$ep" "$img" "$@"
+}
+# 'podman build' as claude with a time limit; a failure or timeout aborts with a clear message.
+# --foreground: Ctrl-C still reaches the build as before (timeout stays in the terminal's group).
+# Under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and setup
+# aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap covers runs without sudo's pty.
+podman_build() {  # podman_build WHAT BUILD-ARG…
+  local what=$1 rc=0
+  shift
+  as_claude timeout --foreground --kill-after="$BUILD_KILL_AFTER" "$BUILD_TIMEOUT" podman build "$@" || rc=$?
+  if (( rc == 124 )); then
+    abort "✗ ABORT: the build of $what did not finish within $BUILD_TIMEOUT s (BUILD_TIMEOUT) – stopped, not used" \
+          "a build container may be left over: sudo -u $U podman ps --external" \
+          "remove it with: sudo -u $U podman rm -f <id>"
+  elif (( rc == 137 )); then
+    abort "✗ ABORT: the build of $what was killed (SIGKILL: the time limit's kill, or out of memory) – not used" \
+          "a build container may be left over: sudo -u $U podman ps --external" \
+          "remove it with: sudo -u $U podman rm -f <id>"
+  elif (( rc != 0 )); then
+    abort "✗ ABORT: the build of $what failed (podman build exit code $rc) – not used"
+  fi
+  return 0
+}
 
 # IMAGE PLUGINS (T7) – toolchains prebuilt into a project's own image.
 #   $CONF/plugins/<name>.plugin   one file per toolchain (installed like the scripts, from the
 #                                 reviewed copy's plugins/ – never from the project folder)
 #   $CONF/project-plugins         "project: plugin plugin …" – the line order is the build order
-#   $CONF/project-images          written by setup after verify: "project: <image ID>"; 'start'
-#                                 runs that project in exactly this image
+#   $CONF/project-images          written by setup after verify: "project: <image ID>"; from T7b on
+#                                 (not yet), 'start' runs that project in exactly this image
 #   $CONF/project-manifests/<p>   build record per plugin image
 # A plugin file is PARSED here, never sourced (setup is root); its body runs only inside the
 # build container ('bash /opt/<name>/.plugin build') and in the verify run ('… verify').
-# STATUS: fixed after the review of 2026-12-17, but NOT tested on a host yet (build, verify,
-# tags, cleanup) – only the podman-free parts are covered by tests/plugin-mock.sh.
+# Plugin builds are TRUSTED like the base build (review a plugin and what it downloads like root
+# code). Step 7 builds three images per project – sys (base + @apt), bodies (the plugin builds),
+# final (Claude Code, the fixed rules, the plugins' env last, their @path APPENDED to the system
+# PATH) – and checks with podman and host tools, not with the image's own programs: what the bodies
+# changed ('podman diff BODIES SYS' of the two IDs against an allowlist: /opt/<name>, NEW entries at
+# declared @writes, C on folders above them), and the final image's Claude binary, /etc/claude-code,
+# /etc/claude-box, the changed folders (still root-owned folders with their mode), setuid files
+# below /opt and @writes, symlinks below /opt and @writes (none into /tmp, /home, /work, … and none
+# dangling), text files there naming the discarded build HOME /tmp/h/, every @path folder exists,
+# each /opt/<name>/.plugin (the reviewed file's sha256), the box user, names a plugin's @path shares
+# with the system (dead wrappers: the system's comes first) and names two plugins' @path share. The
+# diff is podman's (layer metadata: paths, change kinds), not a content hash: it catches accidental
+# and undeclared writes; it is not a malware scan – the content of /opt is not inspected.
+# STATUS: host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended PATH, all image
+# checks without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update
+# with parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive, a real
+# Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT exercised: a timed-out facts
+# run, the --foreground build kill, a real toolchain plugin. The podman-free parts are covered by
+# tests/plugin-mock.sh.
 # Same check as 'start' (byte-identical copy): a root-owned file/folder nobody else can write,
 # no symlink.
 root_policy() {
@@ -318,29 +379,55 @@ PLUGIN_NAME_RE='^[a-z0-9][a-z0-9-]{0,31}$'
 # Environment keys a plugin may not set: they belong to the box (proxy, home, user, Claude Code,
 # box-entry) or change how programs are loaded or configured:
 #   BASH_ENV, ENV       a file every non-interactive bash / every POSIX sh sources at start
-#   NODE_OPTIONS        options (e.g. --require) for every node process
-#   GIT_CONFIG*         GIT_CONFIG, GIT_CONFIG_COUNT/_KEY_n/_VALUE_n, _GLOBAL, _SYSTEM, _NOSYSTEM,
-#                       _PARAMETERS: inject git config (core.hooksPath, core.fsmonitor, …) past
-#                       the image's read-only /etc/gitconfig
+#   LD_*                the dynamic loader (LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT, …)
+#   GIT_*               incl. GIT_CONFIG*, GIT_SSH*, GIT_EXEC_PATH, GIT_DIR: inject git config
+#                       (core.hooksPath, core.fsmonitor, …) or programs past /etc/gitconfig
+#   NODE_*, PYTHON*, PERL*, RUBY*, JAVA_*, _JAVA_OPTIONS   startup options/paths of interpreters
+#                       (NODE_OPTIONS --require, PYTHONSTARTUP, PERL5OPT, RUBYOPT, JAVA_TOOL_OPTIONS)
+#   SSL_*, CURL_*, REQUESTS_CA_BUNDLE, OPENSSL_*   which CA certificates / TLS config clients use
+#   XDG_*, TMPDIR       where programs look for config and write temp files
+#   GCONV_PATH, LOCPATH, NLSPATH, GLIBC_TUNABLES, MALLOC_*   glibc: load modules/data from a path,
+#                       change the allocator
+#   SHELLOPTS, BASHOPTS, EDITOR, VISUAL, PAGER, MANPAGER   shell options; programs other tools start
+#   BUN_*, PIP_*, NPM_CONFIG_*, UV_*   package managers: index URLs, options, preloads
+#   CARGO_*, RUSTC_WRAPPER, GOFLAGS, GEM_*, LUA_*, MAKEFLAGS, JDK_JAVA_OPTIONS   build tools and
+#                       interpreters: wrappers, flags, module paths
+#   SSH_ASKPASS, BROWSER, LESSOPEN, LESSCLOSE   programs other tools start
+#   PROMPT_COMMAND, CDPATH, PS4, GLOBIGNORE, BASH_XTRACEFD, INPUTRC, ZDOTDIR   shell behaviour
+#   HOSTALIASES, RES_OPTIONS, LOCALDOMAIN   name resolution
+#   TERMINFO, TERMINFO_DIRS, TZDIR   data files read from a path
+#   GNUPGHOME, WGETRC, DEBUGINFOD_URLS, SSLKEYLOGFILE   keys, config, URLs fetched, TLS key logs
+# A plugin that needs such a variable sets it in its own wrapper scripts in /opt/<name>/bin.
 env_key_denied() {
   case $1 in
     PATH|HOME|USER|SHELL|LD_*|*_PROXY|*_proxy|NO_PROXY|ANTHROPIC_*|CLAUDE_*|DISABLE_*|BOX_*) return 0 ;;
-    BASH_ENV|ENV|NODE_OPTIONS|GIT_CONFIG|GIT_CONFIG_*) return 0 ;;
+    BASH_ENV|ENV|GIT_*|NODE_*|PYTHON*|PERL*|RUBY*|JAVA_*|_JAVA_OPTIONS) return 0 ;;
+    SSL_*|CURL_*|REQUESTS_CA_BUNDLE|OPENSSL_*|XDG_*|TMPDIR) return 0 ;;
+    GCONV_PATH|LOCPATH|NLSPATH|GLIBC_TUNABLES|MALLOC_*) return 0 ;;
+    SHELLOPTS|BASHOPTS|EDITOR|VISUAL|PAGER|MANPAGER) return 0 ;;
+    BUN_*|PIP_*|NPM_CONFIG_*|UV_*) return 0 ;;
+    CARGO_*|RUSTC_WRAPPER|GOFLAGS|GEM_*|LUA_*|MAKEFLAGS|JDK_JAVA_OPTIONS) return 0 ;;
+    SSH_ASKPASS|BROWSER|LESSOPEN|LESSCLOSE) return 0 ;;
+    PROMPT_COMMAND|CDPATH|PS4|GLOBIGNORE|BASH_XTRACEFD|INPUTRC|ZDOTDIR) return 0 ;;
+    HOSTALIASES|RES_OPTIONS|LOCALDOMAIN|TERMINFO|TERMINFO_DIRS|TZDIR) return 0 ;;
+    GNUPGHOME|WGETRC|DEBUGINFOD_URLS|SSLKEYLOGFILE) return 0 ;;
   esac
   return 1
 }
 # A plugin image's name: one repository per plugin-input hash, one TAG PER PROJECT – two projects
 # with the same plugins never share (or move) each other's tag. Project names are <= 64 chars of
 # [A-Za-z0-9_][A-Za-z0-9._-]* (plugins_snapshot), within podman's tag rules (<= 128 chars, same
-# characters). ASSUMPTION: podman tag syntax from memory (A6). The build tag is in another
-# repository ('-new-'): a hash is hex, so it never collides with a final name.
-# plugin_image_ref / plugin_build_ref PHASH PROJECT
+# characters). ASSUMPTION: podman tag syntax from memory (A6). The build tags are in other
+# repositories ('-sys-', '-bod-', '-new-'): a hash is hex, so they never collide with a final name.
+# plugin_image_ref / plugin_build_ref / plugin_sys_ref / plugin_bod_ref PHASH PROJECT
 plugin_image_ref() { printf '%s-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
 plugin_build_ref() { printf '%s-new-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
+plugin_sys_ref() { printf '%s-sys-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
+plugin_bod_ref() { printf '%s-bod-%s:%s\n' "$PLUGIN_IMAGE_PREFIX" "$1" "$2"; }
 # stale_plugin_ids KEEP_ID… – reads 'podman images --no-trunc --format "{{.ID}} {{.Repository}}"'
 # lines and prints (once each) the IDs of plugin images (and untagged images) that are NOT in
 # KEEP (the IDs in $PROJECT_IMAGES and the base image): what may be removed with 'podman rmi'.
-# ASSUMPTION: --no-trunc may print the ID as 'sha256:<hex>' (A6) – both forms are accepted.
+# --no-trunc prints the ID as 'sha256:<hex>' (measured on the host 2026-12-19) – both forms are accepted.
 stale_plugin_ids() {
   local id repo k
   local -A keep=() seen=()
@@ -354,19 +441,42 @@ stale_plugin_ids() {
   done
   return 0
 }
-# claude_code_dir_ok – reads 'find /etc/claude-code' (as root in the image) and succeeds only if it
-# is exactly what the Containerfile creates after its rm: no file a plugin layer left behind.
+# claude_code_dir_ok – reads '<type> <path>' lines (find -P -printf '%y /%p' in the mounted image)
+# and succeeds only if they are exactly what the Containerfile creates after its rm: these folders
+# (empty below) and files, nothing a plugin layer left behind.
 claude_code_dir_ok() {
-  [[ $(LC_ALL=C sort) == "$(printf '%s\n' /etc/claude-code /etc/claude-code/.claude /etc/claude-code/.claude/agents \
-        /etc/claude-code/CLAUDE.md /etc/claude-code/managed-settings.d /etc/claude-code/managed-settings.json | LC_ALL=C sort)" ]]
+  [[ $(LC_ALL=C sort) == "$(printf '%s\n' 'd /etc/claude-code' 'd /etc/claude-code/.claude' \
+        'd /etc/claude-code/.claude/agents' 'f /etc/claude-code/CLAUDE.md' \
+        'd /etc/claude-code/managed-settings.d' 'f /etc/claude-code/managed-settings.json' | LC_ALL=C sort)" ]]
 }
 # /opt/<name>[/component…] – no '.' or '..' component
 plugin_path_ok() {  # plugin_path_ok NAME VALUE
   [[ $2 =~ ^/opt/$1(/[A-Za-z0-9._-]+)*$ && /$2/ != */./* && /$2/ != */../* ]]
 }
+# @writes: a plugin may add NEW entries (never change or delete existing ones, bodies_diff_ok)
+# at exactly these places – one entry directly in one of these folders:
+WRITES_ROOT_RE='^/(etc|usr/share|var/lib|opt)/[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$'
+# A second layer: what a declared path may never be, lie below or lie above. (/opt/<x> is allowed
+# by the shape rule; x may not be a plugin name on the project's line – plugins_snapshot.)
+WRITES_NEVER=(/etc/claude-code /etc/claude-box /home /root /usr/local /usr/local/bin /etc/ld.so.preload /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/gitconfig /etc/profile /etc/profile.d /etc/bash.bashrc /etc/environment /etc/security /etc/pam.d /etc/apt /proc /sys /dev /run /bin /sbin /usr/bin /usr/sbin /lib /lib32 /lib64 /libx32 /usr/lib /usr/lib32 /usr/lib64 /usr/libx32 /usr/libexec /usr/share/git-core /usr/share/ca-certificates /etc/ld.so.conf /etc/ld.so.conf.d /etc/ld.so.cache /etc/ssl /etc/ca-certificates /etc/alternatives /etc/xdg /etc/ssh /var/lib/dpkg /var/lib/apt /etc/pip.conf /etc/pip /etc/uv /etc/npmrc /etc/gitattributes /etc/environment.d /etc/zshenv /etc/zsh /etc/curlrc /etc/wgetrc /etc/perl /etc/gnutls /etc/krb5.conf /etc/inputrc)
+# … and these name patterns (one entry each, so 'on' is enough):
+WRITES_NEVER_GLOB=('/etc/python3*' '/etc/ld.so.*' '/etc/netrc*' '/usr/share/perl*')
+# writes_path_ok PATH – the shape rule, not on/below/above a WRITES_NEVER path, no WRITES_NEVER_GLOB
+writes_path_ok() {
+  local p=$1 nv
+  [[ $p =~ $WRITES_ROOT_RE ]] || return 1
+  for nv in "${WRITES_NEVER_GLOB[@]}"; do
+    # shellcheck disable=SC2053   # the pattern is meant to match
+    [[ $p != $nv ]] || return 1
+  done
+  for nv in "${WRITES_NEVER[@]}"; do
+    if [[ $p == "$nv" || $p == "$nv"/* || $nv == "$p"/* ]]; then return 1; fi
+  done
+  return 0
+}
 
-# parse_plugin FILE NAME – checks the header and fills P_VERSION P_DEPENDS P_APT P_ENV P_PATH P_GIT.
-# Header = line 2 up to the exact line '# ---- body ----'; each line exactly '# @key: value'.
+# parse_plugin FILE NAME – checks the header and fills P_VERSION P_DEPENDS P_APT P_ENV P_PATH P_GIT
+# P_WRITES. Header = line 2 up to the exact line '# ---- body ----'; each line exactly '# @key: value'.
 parse_plugin() {
   local f=$1 name=$2 i key val w k v line
   local -a L words
@@ -374,7 +484,7 @@ parse_plugin() {
   local -; set -f   # no globbing of header values (a '*' must stay a '*'); restored on return
   local LC_ALL=C    # character ranges mean ASCII, whatever the caller's locale
   local re_line='^# @([a-z-]+): ([^[:space:]]|[^[:space:]].*[^[:space:]])$'
-  P_VERSION="" P_DEPENDS=() P_APT=() P_ENV=() P_PATH=() P_GIT=()
+  P_VERSION="" P_DEPENDS=() P_APT=() P_ENV=() P_PATH=() P_GIT=() P_WRITES=()
   _plugin_bad() { abort "✗ ABORT: plugin '$name': line $((i + 1)): $1" "the line: ${line@Q}" "file: $PLUGIN_DIR/$name.plugin"; }
   mapfile -t L < "$f"
   i=0 line=${L[0]-}
@@ -418,6 +528,17 @@ parse_plugin() {
         v=${val%/\*}
         plugin_path_ok "$name" "$v" || _plugin_bad "@git-safe must be /opt/$name[/…] (optionally ending in /*) without . or .."
         P_GIT+=("$val") ;;
+      writes)
+        [[ $val =~ ^[^[:space:]]+(\ [^[:space:]]+)*$ ]] || _plugin_bad "words must be separated by single spaces"
+        read -ra words <<< "$val"
+        for w in "${words[@]}"; do
+          writes_path_ok "$w" \
+            || _plugin_bad "invalid @writes path '$w': it must be /etc/<x>, /usr/share/<x>, /var/lib/<x> or /opt/<x>" \
+                           "(x: A-Z a-z 0-9 . _ + -, starting with a letter or digit, at most 64; not ${WRITES_NEVER_GLOB[*]})," \
+                           "and not on, below or above: ${WRITES_NEVER[*]}" \
+                           "(libraries, env and config a toolchain needs: put them in its wrapper scripts in /opt/<name>/bin)"
+          P_WRITES+=("$w")
+        done ;;
       *) _plugin_bad "unknown key @$key" ;;
     esac
   done
@@ -428,20 +549,25 @@ parse_plugin() {
 
 # Read the mapping and every plugin it names ONCE into the root-owned folder $1 (a snapshot:
 # what is checked here is exactly what is built later). Fills PROJECTS (in file order) and
-# PROJ_PLUGINS[project]="a b c"; per plugin PL_VERSION/PL_DEPENDS/PL_APT/PL_ENV/PL_PATH/PL_GIT/PL_SHA.
+# PROJ_PLUGINS[project]="a b c"; per plugin PL_VERSION/PL_DEPENDS/PL_APT/PL_ENV/PL_PATH/PL_GIT/
+# PL_WRITES/PL_SHA. MAPPING_PRESENT=1 if $PROJECT_PLUGINS exists (0: missing – step 7 then
+# unmaps nothing).
 plugins_snapshot() {
   local snap=$1 line proj list n w seen d k e
   local -A seen_proj=() on_line=() env_on_line=()
   local -; set -f   # the lists below hold '*' (git-safe) – never glob them
   local LC_ALL=C
   local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
-  PROJECTS=() PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_SHA=()
+  PROJECTS=() PROJ_PLUGINS=() PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_WRITES=() PL_SHA=()
+  MAPPING_PRESENT=0
   [[ -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ]] || return 0
+  MAPPING_PRESENT=1
   root_policy d "$CONF" && root_policy f "$PROJECT_PLUGINS" \
     || abort "✗ ABORT: $PROJECT_PLUGINS (or $CONF) is not a root-owned file nobody else can write (or a symlink)"
   mkdir -p "$snap/plugins"
   cat -- "$PROJECT_PLUGINS" > "$snap/project-plugins"
-  while IFS= read -r line; do
+  # '|| [[ -n $line ]]': a last line without a newline counts too
+  while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
     [[ $line =~ $re_map && ${#BASH_REMATCH[1]} -le 64 \
        && ${BASH_REMATCH[1]} != *..* ]] \
@@ -461,7 +587,7 @@ plugins_snapshot() {
         cat -- "$PLUGIN_DIR/$n.plugin" > "$snap/plugins/$n.plugin"
         parse_plugin "$snap/plugins/$n.plugin" "$n"
         PL_VERSION[$n]=$P_VERSION PL_DEPENDS[$n]=${P_DEPENDS[*]} PL_APT[$n]=${P_APT[*]}
-        PL_ENV[$n]=${P_ENV[*]} PL_PATH[$n]=${P_PATH[*]} PL_GIT[$n]=${P_GIT[*]}
+        PL_ENV[$n]=${P_ENV[*]} PL_PATH[$n]=${P_PATH[*]} PL_GIT[$n]=${P_GIT[*]} PL_WRITES[$n]=${P_WRITES[*]}
         PL_SHA[$n]=$(sha256sum < "$snap/plugins/$n.plugin" | cut -d' ' -f1)
       fi
       for d in ${PL_DEPENDS[$n]}; do
@@ -475,49 +601,499 @@ plugins_snapshot() {
       done
       on_line[$n]=1
     done
+    for n in $list; do   # a @writes /opt/<x> may not be the /opt folder of a plugin on this line
+      for w in ${PL_WRITES[$n]}; do
+        [[ $w != /opt/* || -z ${on_line[${w#/opt/}]-} ]] \
+          || abort "✗ ABORT: $PROJECT_PLUGINS ($proj): '$n' declares @writes $w – the folder of plugin '${w#/opt/}' on this line"
+      done
+    done
     PROJECTS+=("$proj"); PROJ_PLUGINS[$proj]=$list
   done < "$snap/project-plugins"
   chmod -R a+rX "$snap"
 }
 
-# The plugin image's Containerfile: the base Containerfile ($1) with
-#   - the plugin layers inserted BEFORE the Claude Code install (a Claude bump rebuilds only the
-#     layers from there on; the plugins stay cached), and
-#   - the plugins' runtime settings (safe.directory, ENV, PATH) AFTER it: no plugin env or
-#     program is active while the installer and its hash check run, and an earlier plugin's
-#     runtime env (e.g. UV_OFFLINE) never reaches a later plugin's build.
-render_plugin_containerfile() {  # render_plugin_containerfile BASE_CONTAINERFILE PLUGIN…
-  local base=$1 n p g e
+# The plugin images' three Containerfiles, written into OUTDIR (from the base Containerfile BASE):
+#   Containerfile.sys     the base lines up to the Claude Code install + one apt layer per plugin
+#                         with @apt (packages are trusted like the base's)
+#   Containerfile.bodies  FROM SYS_REF + per plugin (line order) its file and its build run – the
+#                         only image the plugin bodies run in; step 7 checks what they changed
+#                         (bodies_diff_ok) before anything is built on top
+#   Containerfile.final   FROM BOD_REF + the base lines from the Claude Code install to the end,
+#                         the plugins' safe.directory entries (root, absolute git) just before
+#                         the fixed rules, and the plugins' ENV and PATH as the very LAST lines: no
+#                         RUN of the image (Claude install, rm, mkdir, …) ever runs with a plugin's
+#                         env or PATH, and no plugin's runtime env reaches a later plugin's build.
+#                         The @path folders are APPENDED to the system PATH (ENV PATH=$PATH:…, line
+#                         order kept): a system program always wins over a plugin's name.
+# A Claude bump rebuilds only the final image (sys and bodies stay cached).
+render_plugin_containerfiles() {  # render_plugin_containerfiles BASE OUTDIR SYS_REF BOD_REF PLUGIN…
+  local base=$1 out=$2 sysref=$3 bodref=$4 n p g e
   local -a paths=() gits=() envs=()
   local -; set -f
-  shift
-  local layers="" runtime=""
+  shift 4
+  local apt="" bodies="" git="" runenv=""
+  # Cut at the two anchors; each must exist exactly once
+  [[ $(grep -c '^# Install Claude Code\. ' "$base") == 1 && $(grep -c '^# Fixed rules that settings in the home cannot weaken' "$base") == 1 ]] \
+    || abort "✗ ABORT: setup bug – the anchors for the plugin images are not in the Containerfile"
   for n in "$@"; do
-    layers+="# plugin $n ${PL_VERSION[$n]} (sha256 ${PL_SHA[$n]})"$'\n'
-    layers+="COPY plugins/$n.plugin /opt/$n/.plugin"$'\n'
-    [[ -z ${PL_APT[$n]} ]] || layers+="RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${PL_APT[$n]} && rm -rf /var/lib/apt/lists/*"$'\n'
-    layers+="RUN mkdir -p /tmp/h && HOME=/tmp/h bash /opt/$n/.plugin build && rm -rf /tmp/h /tmp/* /var/tmp/* && chmod -R a-w /opt/$n"$'\n'
+    if [[ -n ${PL_APT[$n]} ]]; then
+      apt+="# plugin $n: @apt"$'\n'
+      apt+="RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${PL_APT[$n]} && rm -rf /var/lib/apt/lists/*"$'\n'
+    fi
+    bodies+="# plugin $n ${PL_VERSION[$n]} (sha256 ${PL_SHA[$n]})"$'\n'
+    bodies+="COPY plugins/$n.plugin /opt/$n/.plugin"$'\n'
+    bodies+="RUN /bin/mkdir -p /tmp/h && HOME=/tmp/h /bin/bash /opt/$n/.plugin build && /usr/bin/find /tmp /var/tmp -mindepth 1 -delete && /bin/chmod -R a-w /opt/$n"$'\n'
     for p in ${PL_PATH[$n]}; do paths+=("$p"); done
     for g in ${PL_GIT[$n]}; do gits+=("$g"); done
     for e in ${PL_ENV[$n]}; do envs+=("$e"); done
   done
-  runtime+="# plugin runtime settings (after the Claude Code install)"$'\n'
   if (( ${#gits[@]} )); then
-    runtime+="RUN"
-    for g in "${gits[@]}"; do runtime+=" git config --system --add safe.directory '$g' &&"; done
-    runtime+=" true"$'\n'
+    git="# plugin safe.directory entries (root, before USER box)"$'\n'"RUN"
+    for g in "${gits[@]}"; do git+=" /usr/bin/git config --system --add safe.directory '$g' &&"; done
+    git+=" true"$'\n'
   fi
-  for e in "${envs[@]}"; do runtime+="ENV $e"$'\n'; done
-  if (( ${#paths[@]} )); then
-    runtime+="ENV PATH=$(IFS=:; echo "${paths[*]}"):\$PATH"$'\n'
+  if (( ${#envs[@]} || ${#paths[@]} )); then
+    runenv+="# plugin runtime settings – the last lines: no RUN after them"$'\n'
+    for e in "${envs[@]}"; do runenv+="ENV $e"$'\n'; done
+    if (( ${#paths[@]} )); then runenv+="ENV PATH=\$PATH:$(IFS=:; echo "${paths[*]}")"$'\n'; fi
   fi
-  # Insert at the two anchors; each must exist exactly once
-  [[ $(grep -c '^# Install Claude Code\. ' "$base") == 1 && $(grep -c '^# Fixed rules that settings in the home cannot weaken' "$base") == 1 ]] \
-    || abort "✗ ABORT: setup bug – the anchors for the plugin layers are not in the Containerfile"
-  LAYERS=$layers RUNTIME=$runtime awk '   # ENVIRON: awk -v would rewrite backslashes
-    /^# Install Claude Code\. / { printf "%s", ENVIRON["LAYERS"] }
-    /^# Fixed rules that settings in the home cannot weaken/ { printf "%s", ENVIRON["RUNTIME"] }
-    { print }' "$base"
+  { awk '/^# Install Claude Code\. / { exit } { print }' "$base"; printf '%s' "$apt"; } > "$out/Containerfile.sys"
+  { echo "FROM $sysref"; printf '%s' "$bodies"; } > "$out/Containerfile.bodies"
+  { echo "FROM $bodref"
+    GIT=$git awk '   # ENVIRON: awk -v would rewrite backslashes
+      /^# Install Claude Code\. / { on = 1 }
+      /^# Fixed rules that settings in the home cannot weaken/ { printf "%s", ENVIRON["GIT"] }
+      on { print }' "$base"
+    printf '%s' "$runenv"; } > "$out/Containerfile.final"
+}
+
+# The hash of the LOCAL build inputs: every file in DIR (path + sha256) and the pins (PINS).
+# Fails – instead of hashing a partial input – if any part fails. Prints 16 hex characters.
+plugin_input_hash() {  # plugin_input_hash DIR PINS
+  local d=$1 pins=$2 sums h
+  local -; set -o pipefail
+  sums=$(cd -- "$d" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum --) || return 1
+  [[ -n $sums ]] || return 1
+  h=$(printf '%s\n%s\n' "$sums" "$pins" | sha256sum) || return 1
+  h=${h:0:16}
+  [[ $h =~ ^[0-9a-f]{16}$ ]] || return 1
+  echo "$h"
+}
+
+# list_capped LINE... - at most 40 lines, characters other than printable ASCII as '?', then "... N more"
+list_capped() {
+  local LC_ALL=C l i=0
+  for l in "$@"; do
+    if (( i < 40 )); then printf '%s\n' "${l//[^[:print:]]/?}"; fi
+    i=$((i + 1))
+  done
+  if (( i > 40 )); then echo "... $((i - 40)) more"; fi
+  return 0
+}
+
+# podman_err_line TEXT - podman's own error line from its stderr: the first line starting with
+# "Error", else the last non-empty line; sanitised and cut to 200 characters
+podman_err_line() {
+  local l e="" last=""
+  while IFS= read -r l || [[ -n $l ]]; do
+    [[ -n $l ]] || continue
+    last=$l
+    if [[ -z $e && $l == Error* ]]; then e=$l; fi
+  done <<< "$1"
+  e=${e:-${last:-(no message)}}
+  list_capped "${e:0:200}"
+}
+
+# bodies_diff_ok PLUGIN... < output of 'podman diff BODIES_ID SYS_ID' ("<A|C|D> <path>" per line).
+# It works on podman's diff (paths and change kinds from the layer metadata), not on file contents.
+# Allowed, in two passes:
+#   1. any line at or below /opt/<name> of a PLUGIN;
+#      "A" at or below a path a PLUGIN declares in @writes - only NEW paths: a "C" or "D" there
+#      (an existing file changed or deleted) fails;
+#      "C /tmp", "C /var/tmp" (the build run empties them);
+#   2. "C" on a folder above such a path - only if the same diff has a line from 1 strictly below it.
+# Anything else - incl. a line not of that form - is printed (list_capped) and fails. Sets
+# BODIES_WRITES_USED ("<plugin> <path>" per declared path the diff touched) and BODIES_C_PATHS (the
+# accepted "C" paths outside /opt/<name>: image_facts_ok checks that they are real folders).
+bodies_diff_ok() {
+  local line t p n w a d ok found
+  local -a bad=() roots=() writes=() direct=() cand=()
+  local -A used=() cseen=()
+  local -; set -f
+  local LC_ALL=C
+  BODIES_WRITES_USED=() BODIES_C_PATHS=()
+  for n in "$@"; do
+    roots+=("/opt/$n")
+    for w in ${PL_WRITES[$n]-}; do writes+=("$w"); done
+  done
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ ! $line =~ ^([ACD])\ (/.*)$ ]]; then bad+=("$line"); continue; fi
+    t=${BASH_REMATCH[1]} p=${BASH_REMATCH[2]}
+    if [[ $p != / && ! ( $p =~ ^(/[^/]+)+$ && $p/ != */./* && $p/ != */../* ) ]]; then bad+=("$line"); continue; fi
+    ok=0
+    for a in "${roots[@]}"; do
+      if [[ $p == "$a" || $p == "$a"/* ]]; then ok=1; break; fi
+    done
+    if (( ! ok )); then
+      for w in "${writes[@]}"; do
+        if [[ $p == "$w" || $p == "$w"/* ]]; then ok=2; break; fi
+      done
+      if (( ok == 2 )) && [[ $t != A ]]; then bad+=("$line"); continue; fi
+      if (( ok == 2 )); then
+        for n in "$@"; do
+          for w in ${PL_WRITES[$n]-}; do
+            if [[ $p == "$w" || $p == "$w"/* ]]; then used["$n $w"]=1; fi
+          done
+        done
+      fi
+    fi
+    if (( ! ok )) && [[ $t == C && ( $p == /tmp || $p == /var/tmp ) ]]; then
+      ok=1
+      if [[ -z ${cseen[$p]-} ]]; then cseen[$p]=1; BODIES_C_PATHS+=("$p"); fi
+    fi
+    if (( ok )); then direct+=("$p"); continue; fi
+    # a candidate for pass 2: "C" on a folder above an allowed root
+    if [[ $t == C ]]; then
+      for a in "${roots[@]}" "${writes[@]}" /tmp /var/tmp; do
+        if [[ $p == / || $a == "$p"/* ]]; then ok=1; break; fi
+      done
+    fi
+    if (( ok )); then cand+=("$line"); else bad+=("$line"); fi
+  done
+  for line in "${cand[@]}"; do
+    p=${line#C } found=0
+    for d in "${direct[@]}"; do
+      if [[ $p == / || $d == "$p"/* ]]; then found=1; break; fi
+    done
+    if (( ! found )); then bad+=("$line"); continue; fi
+    if [[ -z ${cseen[$p]-} ]]; then cseen[$p]=1; BODIES_C_PATHS+=("$p"); fi
+  done
+  for n in "$@"; do
+    for w in ${PL_WRITES[$n]-}; do
+      if [[ -n ${used["$n $w"]-} ]]; then BODIES_WRITES_USED+=("$n $w"); fi
+    done
+  done
+  (( ${#bad[@]} == 0 )) && return 0
+  list_capped "${bad[@]}"
+  return 1
+}
+
+# The checks of a final plugin image, run with HOST tools on the mounted image (never with the
+# image's own programs): 'podman unshare /bin/sh -c "$(image_facts_sh)" _ IMAGE_ID TOKEN...'. It
+# mounts the image (unmounted by the trap), never follows a symlink (find -P; a path with a symlink
+# in it is reported, not read - the host would resolve it against ITS root) and prints one fact per
+# line ("<tag> ...", non-printable characters and newlines in names as '?'), then "end". Every scan
+# goes through a file and checks each command's status: a failed scan prints "scanfail <what>"
+# (no pipeline hides a failure). It decides nothing: image_facts_ok (root) validates the output.
+# POSIX sh (runs under dash and bash). TOKENs, each validated by root before (image_facts_args):
+# P=<plugin>=<@path>, W=<plugin>=<@writes path>, C=<accepted "C" path>, A=<apt package>, N=<plugin>.
+# The symlink scan below /opt and below every @writes path resolves each link's target itself,
+# inside the mount (never with the host's resolution, never out of the mount: '..' stops at its
+# root, absolute targets start at it), and prints only links that resolve through /tmp, /var/tmp,
+# /home, /root, /work, /run, /dev/shm, /proc or /sys, dangle, or take more than 40 hops. Absolute
+# targets that exist only at run time are fine – exactly these strings: /dev/null, /dev/zero,
+# /dev/full, /dev/random, /dev/urandom, /dev/tty, /dev/stdin, /dev/stdout, /dev/stderr,
+# /dev/fd/<digits>, /proc/self/fd/<digits>, /proc/self/exe (anything else, incl. '.' or '..'
+# segments, is resolved like any target).
+# The text scan (hchk) lists regular files below the same places that name the discarded build
+# HOME ('/tmp/h/'); binary files are skipped (grep -I), no symlink is followed (find -P -type f), and
+# the reviewed /opt/<name>/.plugin files (hashed instead) are not scanned.
+# The script contains no line that is only "}".
+image_facts_sh() {
+  cat <<'EOF'
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+id=$1; shift
+case $id in ''|*[!0-9a-f]*) echo "missing image-id"; exit 2 ;; esac
+t=$(mktemp -d) || { echo "scanfail mktemp"; exit 3; }
+m=$(podman image mount "$id") || { rm -rf "$t"; echo "missing mount"; exit 3; }
+trap 'podman image unmount "$id" >/dev/null 2>&1; rm -rf "$t"' EXIT
+case $m in /*) ;; *) echo "missing mount"; exit 3 ;; esac
+[ -d "$m" ] && [ ! -L "$m" ] || { echo "missing mount"; exit 3; }
+# nolink REL - no component of $m/REL is a symlink
+nolink() {
+  _p=$m _r=$1
+  while [ -n "$_r" ]; do
+    _c=${_r%%/*}
+    if [ "$_c" = "$_r" ]; then _r=; else _r=${_r#*/}; fi
+    _p=$_p/$_c
+    if [ -L "$_p" ]; then return 1; fi
+  done
+  return 0; }
+isdir() { nolink "$1" && [ -d "$m/$1" ]; }
+isreg() { nolink "$1" && [ -f "$m/$1" ]; }
+incd() { ( cd "$1" && shift && exec "$@" ); }
+# scan0 TAG CMD... - CMD prints NUL-terminated names; prints "<TAG> <name>" lines (characters
+# other than printable ASCII, incl. newline and ESC, as '?') or "scanfail <TAG>"
+scan0() {
+  _tag=$1; shift
+  if "$@" > "$t/o" && tr -c '[:print:]\000' '?' < "$t/o" > "$t/r" && tr '\000' '\n' < "$t/r" > "$t/p" \
+     && awk -v t="$_tag" '{ print t, $0 }' "$t/p" > "$t/q"
+  then cat "$t/q" || echo "scanfail $_tag"; else echo "scanfail $_tag"; fi; }
+# scanl TAG CMD... - the same for CMD printing lines (non-printable characters as '?')
+scanl() {
+  _tag=$1; shift
+  if "$@" > "$t/o" && tr -c '[:print:]\n' '?' < "$t/o" > "$t/p" && awk -v t="$_tag" '{ print t, $0 }' "$t/p" > "$t/q"
+  then cat "$t/q" || echo "scanfail $_tag"; else echo "scanfail $_tag"; fi; }
+sha() {
+  if sha256sum < "$m/$1" > "$t/s" && read -r _h _x < "$t/s"; then echo "$2 $_h"; else echo "scanfail $2"; fi; }
+# grepbox FILE - the lines starting with 'box:' (no match is not an error)
+grepbox() { grep -a '^box:' "$1"; [ $? -le 1 ]; }
+dpkgst() {
+  awk -v want="$apts" 'BEGIN { RS = ""; FS = "\n" }
+    { p = v = s = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^Package: /) p = substr($i, 10)
+        else if ($i ~ /^Version: /) v = substr($i, 10)
+        else if ($i ~ /^Status: /) s = substr($i, 9) }
+      if (s ~ / ok installed$/ && index(want, " " p " ")) print p, v }' "$m/var/lib/dpkg/status"; }
+if isreg usr/local/bin/claude; then sha usr/local/bin/claude bin; else echo "missing /usr/local/bin/claude"; fi
+if isreg etc/claude-code/managed-settings.json; then sha etc/claude-code/managed-settings.json ms; fi
+if isreg etc/claude-code/CLAUDE.md; then
+  if _s=$(stat -c %s "$m/etc/claude-code/CLAUDE.md"); then echo "md $_s"; else echo "scanfail md"; fi
+fi
+if isdir etc/claude-code; then scan0 cc incd "$m" find -P etc/claude-code -printf '%y /%p\0'; else echo "missing /etc/claude-code"; fi
+if isdir etc/claude-box; then scan0 cb incd "$m" find -P etc/claude-box -printf '%y /%p\0'; else echo "missing /etc/claude-box"; fi
+if isdir opt; then scan0 suid incd "$m" find -P opt ! -type d -perm /6000 -printf '/%p\0'; else echo "missing /opt"; fi
+# lchk MOUNT LINK... (run by find -exec in MOUNT; LINK relative, below opt) - prints
+# "<out|dangling|loop> /<link> -> <target>" NUL-terminated for each bad link; exit 1 if a readlink fails
+lchk='m=$1; shift
+nl="
+"
+forbidden() {
+  case $1 in /tmp|/tmp/*|/var/tmp|/var/tmp/*|/home|/home/*|/root|/root/*|/work|/work/*|/run|/run/*) return 0 ;;
+             /dev/shm|/dev/shm/*|/proc|/proc/*|/sys|/sys/*) return 0 ;; esac
+  return 1; }
+runtime() {
+  case $1 in /dev/null|/dev/zero|/dev/full|/dev/random|/dev/urandom|/dev/tty|/dev/stdin|/dev/stdout|/dev/stderr) return 0 ;;
+             /proc/self/exe) return 0 ;;
+             /dev/fd/*) _d=${1#/dev/fd/} ;;
+             /proc/self/fd/*) _d=${1#/proc/self/fd/} ;;
+             *) return 1 ;; esac
+  case $_d in ""|*[!0-9]*) return 1 ;; esac
+  return 0; }
+rdl() { RL=$(readlink -- "$1" && echo x) || return 1; RL=${RL%x}; RL=${RL%"$nl"}; }
+for L; do
+  rdl "$L" || exit 1
+  T=$RL rest=$RL hops=0 st=ok
+  case $T in /*) cur= ;; *) cur=/${L%/*} ;; esac
+  if runtime "$T"; then rest=
+  elif forbidden "$T"; then rest= st=out; fi   # also when a parent (e.g. /dev) is missing in the image
+  while [ -n "$rest" ]; do
+    c=${rest%%/*}
+    if [ "$c" = "$rest" ]; then rest=; else rest=${rest#*/}; fi
+    case $c in ""|.) continue ;; ..) cur=${cur%/*}; continue ;; esac
+    nxt=$cur/$c
+    if forbidden "$nxt"; then st=out; break; fi
+    if [ -L "$m$nxt" ]; then
+      hops=$((hops + 1))
+      if [ "$hops" -gt 40 ]; then st=loop; break; fi
+      rdl "$m$nxt" || exit 1
+      if [ -n "$rest" ]; then rest=$RL/$rest; else rest=$RL; fi
+      case $RL in /*) cur=; if runtime "$rest"; then break; elif forbidden "$rest"; then st=out; break; fi ;; esac
+    elif [ -d "$m$nxt" ]; then cur=$nxt
+    elif [ -z "$rest" ] && [ -e "$m$nxt" ]; then cur=$nxt
+    else st=dangling; break; fi
+  done
+  if [ "$st" != ok ]; then printf "%s /%s -> %s\000" "$st" "$L" "$T"; fi
+done'
+# hchk DIR... (run by find -exec in the mount) - the regular files that contain '/tmp/h/', NUL-terminated
+hchk='grep -IlFZ -- /tmp/h/ "$@"; [ $? -le 1 ]'
+if isdir opt; then
+  scan0 lnk incd "$m" find -P opt -type l -exec /bin/sh -c "$lchk" sh "$m" {} +
+  scan0 home incd "$m" find -P opt -type f ! -regex 'opt/[^/]*/\.plugin' -exec /bin/sh -c "$hchk" sh {} +
+fi
+if isreg etc/passwd; then scanl pw grepbox "$m/etc/passwd"; else echo "missing /etc/passwd"; fi
+if isreg etc/group; then scanl gr grepbox "$m/etc/group"; else echo "missing /etc/group"; fi
+for d in usr/bin usr/sbin usr/local/bin; do
+  if isdir "$d"; then scan0 sys incd "$m/$d" find -P . -mindepth 1 -maxdepth 1 -printf '%f\0'; else echo "missing /$d"; fi
+done
+for d in bin sbin usr/local/sbin; do   # only if real folders (Debian: /bin, /sbin are symlinks into /usr)
+  if isdir "$d"; then scan0 sys incd "$m/$d" find -P . -mindepth 1 -maxdepth 1 -printf '%f\0'; fi
+done
+apts=" "
+for a; do
+  case $a in
+    P=*=/opt/*)
+      n=${a#P=}; p=${n#*=}; n=${n%%=*}; r=${p#/}
+      if ! nolink "$r"; then echo "pdir $n $p link"
+      elif [ -d "$m/$r" ]; then echo "pdir $n $p dir"; scan0 "pe $n" incd "$m/$r" find -P . -mindepth 1 -maxdepth 1 -printf '%f\0'
+      elif [ -e "$m/$r" ]; then echo "pdir $n $p notdir"
+      else echo "pdir $n $p none"; fi ;;
+    W=*=/*)
+      n=${a#W=}; p=${n#*=}; n=${n%%=*}; r=${p#/}
+      if ! nolink "$r"; then echo "wdir $n $p link"
+      elif [ -e "$m/$r" ]; then
+        echo "wdir $n $p ok"; scan0 suid incd "$m" find -P "$r" ! -type d -perm /6000 -printf '/%p\0'
+        scan0 lnk incd "$m" find -P "$r" -type l -exec /bin/sh -c "$lchk" sh "$m" {} +
+        scan0 home incd "$m" find -P "$r" -type f -exec /bin/sh -c "$hchk" sh {} +
+      else echo "wdir $n $p none"; fi ;;
+    C=/*)
+      p=${a#C=}; r=${p#/}
+      if ! isdir "$r"; then echo "cdir $p notdir"
+      elif _s=$(stat -c '%a %u %g' "$m/$r"); then echo "cdir $p dir $_s"
+      else echo "scanfail cdir"; fi ;;
+    A=*) apts="$apts${a#A=} " ;;
+    N=*)
+      n=${a#N=}; r=opt/$n/.downloads
+      if isdir "opt/$n"; then
+        if _s=$(du -sh -P "$m/opt/$n"); then echo "size $n $(printf '%s\n' "$_s" | cut -f1)"; else echo "scanfail size"; fi
+      else echo "size $n none"; fi
+      if isreg "opt/$n/.plugin"; then sha "opt/$n/.plugin" "psha $n"; else echo "psha $n none"; fi
+      if ! nolink "$r"; then echo "dlstate $n link"
+      elif [ ! -e "$m/$r" ]; then echo "dlstate $n none"
+      elif [ ! -f "$m/$r" ]; then echo "dlstate $n notfile"
+      elif ! _s=$(stat -c %s "$m/$r"); then echo "scanfail dl"
+      elif [ "$_s" -gt 1048576 ]; then echo "dlstate $n big"
+      else echo "dlstate $n ok"; scanl "dl $n" cat "$m/$r"; fi ;;
+    *) echo "missing token"; exit 2 ;;
+  esac
+done
+if [ "$apts" != " " ]; then
+  if isreg var/lib/dpkg/status; then scanl apt dpkgst; else echo "missing /var/lib/dpkg/status"; fi
+fi
+echo end
+EOF
+}
+
+# image_facts_ok PLUGIN... < output of image_facts_sh - succeeds only if the final image is what
+# step 7 expects: the Claude binary has the base build's sha256 ($FACT_BBIN), managed-settings.json
+# is the context's ($FACT_MS), /etc/claude-code is exactly the rebuilt tree with an empty CLAUDE.md,
+# /etc/claude-box holds only the empty team folder, no setuid/setgid file below /opt or a @writes
+# path, no symlink below /opt resolves into /tmp, /var/tmp, /home, … or dangles, every accepted "C"
+# path ($FACT_CPATHS) is a real folder owned by 0:0 with mode 1777 (/tmp, /var/tmp) or 755 (all
+# others), every /opt/<name>/.plugin has the snapshot's sha256 (PL_SHA), no @path or @writes path has
+# a symlink in it, box is 1000:1000 in passwd and group, no name in a @path folder is also in
+# /usr/bin, /usr/sbin, /usr/local/bin (or a real /bin, /sbin, /usr/local/sbin) – with @path appended
+# to PATH it would never run (wrapper rule) –, no name is in the @path folders of two plugins, every
+# @apt package is installed, every .downloads is readable and well-formed, and no scan failed. Prints
+# the problems (list_capped) otherwise. Sets FACT_SIZE[plugin], FACT_DL[plugin] ("<sha256> <url>"
+# lines), FACT_APT ("pkg ver").
+FACT_BBIN="" FACT_MS=""
+declare -A FACT_SIZE=() FACT_DL=()
+FACT_APT=() FACT_CPATHS=()
+image_facts_ok() {
+  local line tag rest n p st w ended=0 nbin=0 nms=0 nmd=0 nhome=0 k want
+  local -a bad=() cc=() cb=() pw=() gr=() pe=()
+  local -A sysn=() pdir=() wdir=() cdir=() size=() dls=() aptseen=() psha=() owner=()
+  local -; set -f
+  local LC_ALL=C
+  FACT_SIZE=() FACT_DL=() FACT_APT=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    if (( ended )); then bad+=("output after 'end'"); break; fi
+    if [[ $line == end ]]; then ended=1; continue; fi
+    if [[ $line != *' '* ]]; then bad+=("unexpected line: $line"); continue; fi
+    tag=${line%% *} rest=${line#* }
+    case $tag in
+      bin) nbin=$((nbin + 1))
+           [[ $rest == "$FACT_BBIN" && $rest =~ ^[0-9a-f]{64}$ ]] \
+             || bad+=("Claude binary sha256 $rest is not the base build's $FACT_BBIN") ;;
+      ms)  nms=$((nms + 1))
+           [[ $rest == "$FACT_MS" && $rest =~ ^[0-9a-f]{64}$ ]] || bad+=("managed-settings.json differs from setup's (sha256 $rest)") ;;
+      md)  nmd=$((nmd + 1)); [[ $rest == 0 ]] || bad+=("/etc/claude-code/CLAUDE.md is not empty ($rest bytes)") ;;
+      cc)  cc+=("$rest") ;;
+      cb)  cb+=("$rest") ;;
+      suid) bad+=("setuid/setgid file: $rest") ;;
+      missing) bad+=("missing or not a real folder/file: $rest") ;;
+      scanfail) bad+=("a scan failed on the mounted image: $rest") ;;
+      pw)  pw+=("$rest") ;;
+      gr)  gr+=("$rest") ;;
+      sys) sysn[$rest]=1 ;;
+      pdir) read -r n p st <<< "$rest"
+            pdir["$n $p"]=$st
+            if [[ $st == none ]]; then bad+=("@path $p of $n is missing in the final image (the build must create it)")
+            elif [[ $st != dir ]]; then bad+=("@path $p of $n is a $st (must be a real folder)"); fi ;;
+      wdir) read -r n p st <<< "$rest"
+            wdir["$n $p"]=$st
+            [[ $st == ok || $st == none ]] || bad+=("@writes $p of $n has a symlink in its path") ;;
+      cdir) read -r p st w <<< "$rest"
+            cdir[$p]=$st
+            if [[ $st != dir ]]; then bad+=("changed path $p is not a real folder (a file, or a symlink in its path)")
+            else
+              if [[ $p == /tmp || $p == /var/tmp ]]; then want='1777 0 0'; else want='755 0 0'; fi
+              [[ $w == "$want" ]] || bad+=("changed folder $p has mode/owner/group '$w', must be '$want'")
+            fi ;;
+      lnk) if [[ $rest =~ ^(out|dangling|loop)\ (/.*)$ ]]; then
+             case ${BASH_REMATCH[1]} in
+               out) bad+=("symlink resolves into /tmp, /var/tmp, /home, /root, /work, /run, /dev/shm, /proc or /sys: ${BASH_REMATCH[2]}") ;;
+               dangling) bad+=("symlink dangles (its target is not in the image): ${BASH_REMATCH[2]}") ;;
+               loop) bad+=("symlink takes more than 40 hops: ${BASH_REMATCH[2]}") ;;
+             esac
+           else bad+=("unexpected line: $line"); fi ;;
+      home) nhome=$((nhome + 1))
+            if (( nhome == 1 )); then
+              bad+=("files name the discarded build HOME /tmp/h/ (point the installer at /opt/<name> in the build body):")
+            fi
+            bad+=("  /$rest") ;;
+
+      psha) n=${rest%% *} w=${rest#* }; psha[$n]=1
+            [[ $w =~ ^[0-9a-f]{64}$ && $w == "${PL_SHA[$n]-}" ]] \
+              || bad+=("/opt/$n/.plugin is not the reviewed plugin file (sha256 $w, expected ${PL_SHA[$n]-?})") ;;
+      pe)  pe+=("$rest") ;;
+      size) n=${rest%% *}; size[$n]=1
+            if [[ $rest =~ ^[a-z0-9-]+\ ([0-9][0-9.,]*[KMGTP]?)$ ]]; then FACT_SIZE[$n]=${BASH_REMATCH[1]}
+            else bad+=("unexpected size of /opt/$n: $rest"); fi ;;
+      dlstate) n=${rest%% *} st=${rest#* }; dls[$n]=$st
+               [[ $st == ok || $st == none ]] || bad+=("/opt/$n/.downloads is $st (must be a regular file up to 1 MiB, or absent)") ;;
+      dl)  n=${rest%% *} w=${rest#* }
+           [[ $rest == *' '* ]] || w=""
+           if [[ -z $w ]]; then :
+           elif [[ $w =~ ^([0-9a-f]{64})\ \ (https?://[!-~]+)$ ]]; then FACT_DL[$n]+="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n'
+           else bad+=("/opt/$n/.downloads: not '<sha256>  <url>': $w"); fi ;;
+      apt) if [[ $rest =~ ^([a-z0-9][a-z0-9.+-]*)\ [A-Za-z0-9.+~:-]+$ ]]; then FACT_APT+=("$rest"); aptseen[${BASH_REMATCH[1]}]=1
+           else bad+=("unexpected dpkg status entry: $rest"); fi ;;
+      *) bad+=("unexpected line: $line") ;;
+    esac
+  done
+  (( ended )) || bad+=("incomplete output (no 'end')")
+  (( nbin == 1 )) || bad+=("$nbin Claude binary lines (need 1)")
+  (( nms == 1 )) || bad+=("$nms managed-settings.json lines (need 1; missing, a symlink or not a file)")
+  (( nmd == 1 )) || bad+=("$nmd CLAUDE.md lines (need 1; missing, a symlink or not a file)")
+  printf '%s\n' "${cc[@]}" | claude_code_dir_ok || bad+=("/etc/claude-code is not exactly what the Containerfile creates:" "${cc[@]}")
+  [[ $(printf '%s\n' "${cb[@]}" | LC_ALL=C sort) == $'d /etc/claude-box\nd /etc/claude-box/team' ]] \
+    || bad+=("/etc/claude-box is not just the empty folder team:" "${cb[@]}")
+  [[ ${#pw[@]} == 1 && ${pw[0]} == box:x:1000:1000:* ]] || bad+=("/etc/passwd: the box line is not 'box:x:1000:1000:...' (exactly once):" "${pw[@]}")
+  [[ ${#gr[@]} == 1 && ${gr[0]} == box:x:1000:* ]] || bad+=("/etc/group: the box line is not 'box:x:1000:...' (exactly once):" "${gr[@]}")
+  for k in "${pe[@]}"; do
+    n=${k%% *} w=${k#* }
+    [[ -z ${sysn[$w]-} ]] \
+      || bad+=("shadow: $n: '$w' is also a system program – @path comes after the system PATH, so $n's '$w' would never run (expose only own names in @path)")
+    if [[ -n ${owner[$w]-} && ${owner[$w]} != "$n" ]]; then
+      bad+=("name collision: '$w' is in the @path of both ${owner[$w]} and $n (each plugin exposes its own names)")
+    fi
+    owner[$w]=${owner[$w]-$n}
+  done
+  for p in "${FACT_CPATHS[@]}"; do [[ -n ${cdir[$p]-} ]] || bad+=("no result for the changed path $p"); done
+  for n in "$@"; do
+    for p in ${PL_PATH[$n]-}; do [[ -n ${pdir["$n $p"]-} ]] || bad+=("no result for @path $p of $n"); done
+    for p in ${PL_WRITES[$n]-}; do [[ -n ${wdir["$n $p"]-} ]] || bad+=("no result for @writes $p of $n"); done
+    [[ -n ${size[$n]-} ]] || bad+=("no size of /opt/$n")
+    [[ -n ${dls[$n]-} ]] || bad+=("no result for /opt/$n/.downloads")
+    [[ -n ${psha[$n]-} ]] || bad+=("no sha256 of /opt/$n/.plugin")
+    for w in ${PL_APT[$n]-}; do [[ -n ${aptseen[$w]-} ]] || bad+=("@apt package $w of $n is not installed"); done
+  done
+  (( ${#bad[@]} == 0 )) && return 0
+  list_capped "${bad[@]}"
+  return 1
+}
+# The arguments for image_facts_sh: the image ID and one token per @path, @writes path, accepted
+# "C" path ($FACT_CPATHS), @apt package and plugin - each validated here (fails on anything else)
+image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
+  local n p a
+  local -; set -f
+  [[ $1 =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$1"; shift
+  for p in "${FACT_CPATHS[@]}"; do
+    [[ $p == / || ( $p =~ ^(/[A-Za-z0-9._+-]+)+$ && $p/ != */./* && $p/ != */../* ) ]] || return 1
+    printf '%s\n' "C=$p"
+  done
+  for n in "$@"; do
+    [[ $n =~ $PLUGIN_NAME_RE ]] || return 1
+    for p in ${PL_PATH[$n]-}; do plugin_path_ok "$n" "$p" || return 1; printf '%s\n' "P=$n=$p"; done
+    for p in ${PL_WRITES[$n]-}; do writes_path_ok "$p" || return 1; printf '%s\n' "W=$n=$p"; done
+    for a in ${PL_APT[$n]-}; do [[ $a =~ ^[a-z0-9]([a-z0-9.+-]*[a-z0-9+])?$ ]] || return 1; printf '%s\n' "A=$a"; done
+    printf '%s\n' "N=$n"
+  done
 }
 
 # STEP 0 – is this script placed so that only root can change it?
@@ -676,9 +1252,184 @@ check_4c
 check_4d
 check_4e
 
-# Clean up temp files on abort too (error, Ctrl-C)
-tmp="" ctx="" snap="" pbuild=""
-trap 'rm -rf "$tmp" "$ctx" "$snap" "$pbuild"' EXIT
+# Image removal (step 7) works on IDs, never on names: the KEEP set is every ID in $PROJECT_IMAGES
+# (proj_image) and the base image (base_id). A cached rebuild can give a build the ID of a live
+# image – that ID is then kept. 'rmi' WITHOUT --force: podman refuses an image in use by a container
+# (measured on the host 2026-12-20, HOST-EVIDENCE-2: "image is in use by a container", rc 2), and the
+# untagged parents of a removed image go with it ("already removed" on the host). Every podman call
+# here has a time limit (CLEANUP_TIMEOUT): on_exit uses them too.
+declare -A proj_image=()
+base_id=""
+# cleanup_podman ARG… – one podman call of the cleanup, as claude, with the time limit
+cleanup_podman() { as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$CLEANUP_TIMEOUT" podman "$@"; }
+# image_layers ID – the image's RootFS layer list, one per line; fails if it cannot be read
+image_layers() {
+  local out
+  out=$(cleanup_podman image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' "$1" 2>/dev/null) || return 1
+  out=$(grep . <<< "$out") || return 1
+  printf '%s\n' "$out"
+}
+# parent_of_kept ID KEPT_ID… – true if ID's layer list is a STRICT prefix of a kept image's (ID is
+# one of its parents, e.g. the sys or bodies image of a live plugin image after a cached rebuild) –
+# and, failing closed, if any of the layer lists cannot be read. EQUAL lists are not a parent: such
+# an image differs from the kept one only in its config (ENV, LABEL, …) and is removed like any
+# other; the layers stay with the kept image (ASSUMPTION: podman's storage removes only layers no
+# other image uses – not measured). Equal IDs are kept by rmi_unless_kept before this.
+# Sets PARENT_WHY: "parent" or "unread" (true), "" (false).
+parent_of_kept() {
+  local id=$1 k l
+  local -a mine theirs
+  shift
+  PARENT_WHY=unread
+  l=$(image_layers "$id") || return 0
+  mapfile -t mine <<< "$l"
+  for k in "$@"; do
+    [[ -n $k ]] || continue
+    l=$(image_layers "$k") || return 0
+    mapfile -t theirs <<< "$l"
+    if (( ${#theirs[@]} > ${#mine[@]} )) && [[ ${theirs[*]:0:${#mine[@]}} == "${mine[*]}" ]]; then PARENT_WHY=parent; return 0; fi
+  done
+  PARENT_WHY=""
+  return 1
+}
+# rmi_unless_kept ID WHAT – remove the image ID unless it is kept or a parent of a kept image;
+# says what happened and sets RMI_RESULT: removed | gone (podman does not know the ID any more, e.g.
+# it went with its last child) | kept (a kept ID or the base) | parent | unread (layers could not
+# be read: kept) | refused (podman said no) | unknown (no base ID) | invalid
+rmi_unless_kept() {
+  local id=$1 what=$2 err k
+  RMI_RESULT=invalid
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || return 0
+  RMI_RESULT=unknown
+  if [[ -z $base_id ]]; then echo "  ! $what ${id:0:12} not removed: the base image ID is unknown"; return 0; fi
+  # An ID podman no longer knows is gone (asked before the layer check, which would fail on it).
+  # ASSUMPTION: 'image inspect' of an unknown ID prints "image not known" / "no such image".
+  if ! err=$(cleanup_podman image inspect --format '{{.Id}}' "$id" 2>&1 >/dev/null) \
+     && [[ ${err,,} == *"image not known"* || ${err,,} == *"no such image"* ]]; then
+    RMI_RESULT=gone
+    echo "  · $what ${id:0:12} already removed"
+    return 0
+  fi
+  RMI_RESULT=kept
+  [[ $id != "$base_id" ]] || return 0
+  for k in "${proj_image[@]}"; do [[ $id != "$k" ]] || return 0; done
+  if parent_of_kept "$id" "$base_id" "${proj_image[@]}"; then
+    RMI_RESULT=$PARENT_WHY
+    if [[ $PARENT_WHY == parent ]]; then echo "  · $what ${id:0:12} kept: a parent of a kept image"
+    else echo "  · $what ${id:0:12} kept: its layers or a kept image's could not be read"; fi
+    return 0
+  fi
+  if err=$(cleanup_podman rmi "$id" 2>&1 >/dev/null); then
+    RMI_RESULT=removed
+    echo "  ✓ $what ${id:0:12} removed"
+  else
+    RMI_RESULT=refused
+    echo "  ! $what ${id:0:12} not removed – podman: $(podman_err_line "$err")"
+    rmi_refused_hint "$id" "$err"
+  fi
+  return 0
+}
+# rmi_refused_hint ID ERR – what to do about a refused rmi. A container (also a stopped one, or a
+# leftover build container that only 'ps --external' shows) holds the image: name it and the
+# commands to look at and remove it – removing it is a decision (a running session uses its image).
+# An image with children goes with its last child – no manual step (wording from memory). Else:
+# try again later.
+rmi_refused_hint() {
+  local id=$1 err=${2,,} ctr="" cid="" cimg="" cn="" cs=""
+  if [[ $err == *container* ]]; then
+    if [[ $err =~ used\ by\ ([0-9a-f]{12,64}) ]]; then ctr=${BASH_REMATCH[1]}; fi
+    if [[ -n $ctr ]]; then
+      read -r cid cimg cn cs _ < <(cleanup_podman ps -a --external --no-trunc --filter "id=$ctr" \
+                                     --format '{{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 2>/dev/null) || true
+    fi
+    if [[ -n $ctr && ${cid#sha256:} == "$ctr"* ]] && ours_stale_ctr "$cn" "$cs" "$cimg"; then
+      echo "    held by a leftover build container ${ctr:0:12} ($cn, $cs) – remove it:"
+      echo "    sudo -u $U podman rm --force $ctr && sudo -u $U podman rmi $id"
+    elif [[ -n $ctr ]]; then
+      echo "    held by container ${ctr:0:12}: sudo -u $U podman ps -a --external --filter id=$ctr"
+      echo "    only if it is not a running session: sudo -u $U podman rm $ctr && sudo -u $U podman rmi $id"
+    else
+      echo "    held by a container: sudo -u $U podman ps -a --external --filter ancestor=$id"
+      echo "    only if it is not a running session: sudo -u $U podman rm <container> && sudo -u $U podman rmi $id"
+    fi
+  elif [[ $err != *child* && $err != *dependent* ]]; then
+    echo "    later: sudo -u $U podman rmi $id"
+  fi
+  return 0
+}
+# STALE_CTR_RE: the name buildah gives the working container of a plugin build (FROM a sys/bod/new
+# image: "<repo>-working-container", measured on the host 2026-12-20, with or without localhost/)
+# (buildah numbers a second one: "…-working-container-1")
+STALE_CTR_RE="^(localhost/)?${PLUGIN_IMAGE_PREFIX#localhost/}-(sys|bod|new)-[0-9a-f]{16}-working-container(-[0-9]+)?\$"
+# … and a build FROM the pinned Debian base (setup's sys and base builds): named after the image ID
+STALE_BASE_CTR_RE='^[0-9a-f]{12}-working-container(-[0-9]+)?$'
+STALE_DEB_ID="" STALE_DEB_READ=0   # the pinned base's image ID, read once (empty: unknown – class skipped)
+stale_debian_id() {
+  local i
+  if (( ! STALE_DEB_READ )); then
+    STALE_DEB_READ=1
+    i=$(cleanup_podman image inspect --format '{{.Id}}' "$DEBIAN_REF" 2>/dev/null) || i=""
+    i=${i#sha256:}
+    if [[ $i =~ ^[0-9a-f]{64}$ ]]; then STALE_DEB_ID=$i; fi
+  fi
+  return 0
+}
+# ours_stale_ctr NAME STATUS IMAGE_ID – true for a container setup treats as its own leftover: status
+# exactly "Storage" (a buildah container; never Up/Created/Exited) and either the name of a plugin
+# build's working container, or "<12hex>-working-container[-N]" on the pinned base image (fail
+# closed: unknown base ID -> no). The ONE rule for the cleanup and the rmi hint.
+ours_stale_ctr() {
+  local name=$1 st=$2 img=${3#sha256:}
+  [[ $st == Storage ]] || return 1
+  if [[ $name =~ $STALE_CTR_RE ]]; then return 0; fi
+  if [[ $name =~ $STALE_BASE_CTR_RE ]]; then
+    stale_debian_id
+    [[ -n $STALE_DEB_ID && $img == "$STALE_DEB_ID" ]] && return 0
+  fi
+  return 1
+}
+# stale_build_containers – remove leftover buildah working containers of setup's builds (an aborted
+# or killed 'podman build' leaves them, mounted, and they hold their image: rmi is refused) – only
+# those ours_stale_ctr accepts; anything odd is skipped. 'rm --force': a plain rm refuses a mounted
+# one (measured). Reads 'podman ps -a --external --no-trunc --format "{{.ID}} {{.ImageID}}
+# {{.Names}} {{.Status}}"' (Status: its first word).
+stale_build_containers() {
+  local out id img name st
+  out=$(cleanup_podman ps -a --external --no-trunc --format '{{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 2>/dev/null) \
+    || { echo "  ! could not list build containers (podman ps --external) – none removed"; return 0; }
+  while read -r id img name st _; do
+    id=${id#sha256:}
+    [[ $id =~ ^[0-9a-f]{64}$ ]] && ours_stale_ctr "$name" "$st" "$img" || continue
+    if cleanup_podman rm --force "$id" >/dev/null 2>&1; then
+      echo "  ✓ leftover build container ${id:0:12} ($name) removed"
+    else
+      echo "  ! leftover build container ${id:0:12} ($name) not removed – later: sudo -u $U podman rm --force $id"
+    fi
+  done <<< "$out"
+  return 0
+}
+# Clean up temp files on abort too (error, Ctrl-C) – and the plugin image being built (step 7):
+# the image of an interrupted facts run is unmounted, the build names are untagged, then the build
+# IDs (final, bodies, sys – children first) removed unless kept. A failed attempt leaves no tagged
+# image. It runs to the end whatever happens: no errexit, SIGPIPE ignored (a closed stdout – a
+# killed tee, an SSH hangup – would otherwise end it at its first message), messages to stderr,
+# every podman call with a time limit (cleanup_podman).
+tmp="" ctx="" snap="" pwork=""
+building_tags=()   # step 7: the new/bod/sys names of the project being built, until it went live
+building_ids=()    # … and the IDs read so far (child first)
+facts_iid=""       # step 7: the image a facts run (podman image mount) is working on, until it ended
+on_exit() {
+  local t
+  set +e; trap '' PIPE INT HUP   # no second Ctrl-C (or hangup) cuts the cleanup short
+  if [[ -n ${facts_iid:-} ]]; then cleanup_podman unshare podman image unmount "$facts_iid" >/dev/null 2>&1 || true; fi
+  # a plugin build was in progress: its leftover build containers would hold the images below
+  if (( ${#building_tags[@]} )); then stale_build_containers >&2 || true; fi
+  for t in "${building_tags[@]}"; do cleanup_podman untag "$t" "$t" >/dev/null 2>&1 || true; done
+  for t in "${building_ids[@]}"; do rmi_unless_kept "$t" "build image" >&2 || true; done
+  rm -rf "$tmp" "$ctx" "$snap" "$pwork" || true
+}
+
+trap on_exit EXIT
 
 # Plugins (step 7): read the mapping and the plugin files ONCE now – a bad file aborts before
 # anything changes, and step 7 builds exactly what was checked here.
@@ -1354,7 +2105,7 @@ EOF
 chmod 644 "$ctx"/*
 # Both images are built as :new and become the ones 'start' uses only after every check
 # below (base, version, build record) has passed.
-as_claude podman build "${build_flags[@]}" --build-arg ALPINE_REF="$ALPINE_REF" -t "$PROXY_IMAGE:new" "$ctx"
+podman_build "$PROXY_IMAGE:new" "${build_flags[@]}" --build-arg ALPINE_REF="$ALPINE_REF" -t "$PROXY_IMAGE:new" "$ctx"
 rm -rf "$ctx"
 base_ok "$PROXY_IMAGE:new" "$ALPINE_REF" \
   || abort "✗ ABORT: $PROXY_IMAGE:new does not sit on the pinned base $ALPINE_REF – not used"
@@ -1375,7 +2126,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && rm -rf /var/lib/apt/lists/*
 # Normal user in the container (UID 1000); Claude never runs as root
 # UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
-# (useradd alone would take the next free GID). Step 7 checks both for every plugin image.
+# (useradd alone would take the next free GID). Step 7 checks both (passwd, group) in every plugin image.
 RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
 # Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
 # COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
@@ -1398,8 +2149,8 @@ RUN git config --system user.name "jonolt" \
 # sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
 # EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
 # The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
-# later RUN, so a Claude bump rebuilds only from this step on (not the apt layer or the plugin
-# layers of a plugin image, which come before it). Values: PINS in claude-box-setup.
+# later RUN, so a Claude bump rebuilds only from this step on (in a plugin image: only its final
+# image – its sys and bodies images hold the lines above). Values: PINS in claude-box-setup.
 ARG CLAUDE_VERSION
 ARG INSTALL_SH_URL
 ARG INSTALL_SH_SHA256
@@ -1420,20 +2171,21 @@ RUN test -n "$CLAUDE_VERSION" \
 # on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
 # A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
 # agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
-# The rm: in a plugin image the plugin layers (run as root) come before this point and could
-# leave files here (managed-settings.d/, .claude/agents/, managed-mcp.json, …) that would apply
-# to every session in the image – the folder is rebuilt from nothing below.
-# /bin/rm by absolute path: the plugins' PATH is already set here. Step 7 checks the result.
+# The rm: a plugin image is built on its plugins' bodies image; step 7 aborts if the plugin builds
+# changed anything outside /opt/<name> and their declared @writes (never /etc/claude-code or
+# /etc/claude-box). The folder is rebuilt from nothing below anyway (defence in depth), and step 7
+# checks the result on the mounted image. rm/chmod/mkdir by absolute path: defence in depth – no
+# plugin ENV or PATH is set before the last lines of a plugin image's Containerfile.
 RUN /bin/rm -rf /etc/claude-code
 COPY managed-settings.json /etc/claude-code/managed-settings.json
 # Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
 # (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
 # the image because the system is read-only. Without a mount it stays empty and has no effect.
-RUN : > /etc/claude-code/CLAUDE.md && chmod 644 /etc/claude-code/CLAUDE.md
+RUN : > /etc/claude-code/CLAUDE.md && /bin/chmod 644 /etc/claude-code/CLAUDE.md
 # Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
 # per-session managed-settings drop-in and the team folder are mounted read-only over them.
 # Without --team they stay empty and have no effect. The label tells 'start' they exist.
-RUN mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
+RUN /bin/mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
 LABEL claude-box.team-mounts="1"
 # Cleans up the home at start, except for the login
 COPY box-entry /usr/local/bin/box-entry
@@ -1447,10 +2199,12 @@ ENV DISABLE_AUTOUPDATER=1 \
     DISABLE_ERROR_REPORTING=1
 USER box
 ENTRYPOINT ["/usr/local/bin/box-entry"]
-# By absolute path (start does the same): a plugin's @path comes first in PATH.
+# By absolute path (start does the same): defence in depth – in a plugin image the plugins' @path
+# folders are in PATH (after the system's).
 CMD ["/usr/local/bin/claude"]
 # The pins this image was built with. 'start' (T7b, not yet) compares a plugin image's label with
-# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → warning.
+# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
+# refuses to run it (rebuild it: sudo claude-box-setup).
 ARG DEBIAN_REF
 LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
 EOF
@@ -1474,16 +2228,18 @@ cat > "$ctx/box-entry" <<'EOF'
 # 0 to deliberately keep leftovers of an earlier session.
 # Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
 # MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
+# rm and find by absolute path: in a plugin image the plugins' @path folders are in PATH. PATH
+# itself is left alone – the command below (exec "$@") runs with the image's PATH.
 set -eu
 cd /home/box
 if [ "${BOX_WIPE:-0}" = 1 ]; then
   # Symlinks at these locations could point elsewhere – remove them
   for f in .claude .claude.json .claude/.credentials.json; do
-    if [ -L "$f" ]; then rm -f -- "$f"; fi
+    if [ -L "$f" ]; then /bin/rm -f -- "$f"; fi
   done
-  find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec rm -rf -- {} +
+  /usr/bin/find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec /bin/rm -rf -- {} +
   if [ -d .claude ]; then
-    find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec rm -rf -- {} +
+    /usr/bin/find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec /bin/rm -rf -- {} +
   fi
 fi
 # Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
@@ -1495,7 +2251,7 @@ EOF
 chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
 chmod 755 "$ctx/box-entry"
 if (( ! plugins_only )); then   # (not indented: unchanged base build)
-as_claude podman build "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
+podman_build "$IMAGE:new" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
   --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
   --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$IMAGE:new" "$ctx"
 base_ok "$IMAGE:new" "$DEBIAN_REF" || abort "✗ ABORT: $IMAGE:new does not sit on the pinned base $DEBIAN_REF – not used"
@@ -1521,7 +2277,13 @@ bin_sha=$(in_image "$IMAGE:new" sha256sum /usr/local/bin/claude | cut -d' ' -f1)
 # The pins fix the Claude Code VERSION; its bytes come from the release server, checked only
 # against that server's own checksum list. So: the same version must have the same bytes as at
 # the last build (trust on first use). A difference stops here – the old images stay in use.
-old_bin=$(sed -n "s/^claude binary: $CLAUDE_VERSION sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest" 2>/dev/null || true)
+# No record yet (first build) is fine; a record that cannot be read is not (it would skip this check).
+old_bin=""
+if [[ -e $CONF/build-manifest || -L $CONF/build-manifest ]]; then
+  old_bin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest") \
+    || abort "✗ ABORT: cannot read the last build record $CONF/build-manifest – not used" \
+             "check it: ls -l $CONF/build-manifest"
+fi
 [[ -z $old_bin || $old_bin == "$bin_sha" ]] \
   || abort "✗ ABORT: Claude Code $CLAUDE_VERSION has other bytes than at the last build – not used" \
            "last build: $old_bin ($CONF/build-manifest)" "now:        $bin_sha" \
@@ -1559,15 +2321,18 @@ echo "  ✓ images $PROXY_IMAGE and $IMAGE in use; build record $CONF/build-mani
 fi   # plugins_only
 
 # STEP 7 – plugin images (T7): one image per project in $PROJECT_PLUGINS, from the snapshot taken
-# before step 1. Each is verified under the conditions of a session BEFORE 'start' may use it:
-# only then is it written into $PROJECT_IMAGES. A failure aborts setup; projects not built yet
-# keep their last verified image.
-declare -A proj_image=()
+# before step 1. Each is built as three images (render_plugin_containerfiles): sys, bodies, final.
+# After the bodies build, 'podman diff' must show only allowed changes (bodies_diff_ok); the final
+# image is checked with host tools on the mounted image (image_facts_sh / image_facts_ok) and
+# verified under the conditions of a session BEFORE 'start' may use it: only then is it written
+# into $PROJECT_IMAGES. A failure aborts setup (and removes that project's build tags); projects
+# not built yet keep their last verified image.
 read_project_images() {
   local line
   [[ -e $PROJECT_IMAGES ]] || return 0
   root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write"
-  while IFS= read -r line; do
+  # '|| [[ -n $line ]]': a last line without a newline counts too
+  while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]]; then proj_image[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
   done < "$PROJECT_IMAGES"
   return 0
@@ -1585,7 +2350,8 @@ write_project_images() {  # only projects that are still mapped; file order = $P
 # The verify run: the arguments of a session ('start'), without network, with a time limit, a
 # fresh home and an empty /work (exec allowed, like a project's /work). The home is a tmpfs here
 # (in a session: the claude-box-home volume) and counts against the memory limit.
-# bash … verify: the plugin file needs no exec bit.
+# /bin/bash … verify: by absolute path (the plugins' @path folders are in PATH); the plugin file
+# needs no exec bit.
 plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
   as_claude podman run --rm --pull=never --network none --timeout "$VERIFY_TIMEOUT" \
     -e BOX_WIPE=0 \
@@ -1597,34 +2363,212 @@ plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
     --tmpfs /work:rw,nosuid,nodev,size=2g,mode=1777 \
     --tmpfs /home/box:rw,nosuid,nodev,size=2g,mode=1777 \
     -w /work \
-    "$1" bash "/opt/$2/.plugin" verify
+    "$1" /bin/bash "/opt/$2/.plugin" verify
 }
+# Unmapped projects stay in proj_image (the keep set) until every mapped project is built and
+# verified (unmap_projects, after the loop): an abort before that removes none of their images.
 read_project_images
-for p in "${!proj_image[@]}"; do [[ -n ${PROJ_PLUGINS[$p]-} ]] || unset "proj_image[$p]"; done
-[[ ! -e $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
 if (( ${#PROJECTS[@]} == 0 )); then
+
   echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
 else
   install -d -m 755 -o root -g root "$PROJECT_MANIFESTS"
 fi
+# manifest_image FILE PROJECT – "<ID> <tag>" from a build record's image line (the tag must be
+# a plugin image name of PROJECT); fails otherwise
+manifest_image() {
+  local l
+  l=$(grep -m1 '^image: ' "$1" 2>/dev/null) || return 1
+  [[ $l =~ ^image:\ ([0-9a-f]{64})\ \(([a-z0-9./-]+:[A-Za-z0-9_][A-Za-z0-9._-]*)\)$ \
+     && ${BASH_REMATCH[2]} == "$PLUGIN_IMAGE_PREFIX"-*":$2" ]] || return 1
+  echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+}
+# manifest_parents FILE – "<bodies ID> <sys ID>" from a build record's 'bodies:' and 'sys:' lines;
+# fails if either is missing (records written before these lines existed)
+manifest_parents() {
+  local l b="" s=""
+  while IFS= read -r l; do
+    if [[ $l =~ ^bodies:\ ([0-9a-f]{64})$ ]]; then b=${BASH_REMATCH[1]}; fi
+    if [[ $l =~ ^sys:\ ([0-9a-f]{64})$ ]]; then s=${BASH_REMATCH[1]}; fi
+  done < "$1" || return 1
+  [[ -n $b && -n $s ]] || return 1
+  echo "$b $s"
+}
+# Projects no longer mapped: their tag goes, their image is removed unless kept (rmi_unless_kept),
+# then its bodies and sys images from the record (child first), and the record is ARCHIVED to
+# $PROJECT_MANIFESTS/.unmapped/<project>.<UTC time> – out of the download baseline (which reads
+# only mapped projects' records), kept for reference. The record stays (and the next run tries
+# again) when the tag could not be removed or podman refused to remove the image.
+# parents_unknown ID – the notice for a record without 'bodies:'/'sys:' lines
+parents_unknown() {
+  echo "  · parents of ${1:0:12} unknown (record from an older setup) – see: sudo -u $U podman images -a"
+}
+cleanup_unmapped() {
+  local mf p oid otag cur obod osys ts held what arch=$PROJECT_MANIFESTS/.unmapped
+  [[ -d $PROJECT_MANIFESTS && ! -L $PROJECT_MANIFESTS ]] || return 0
+  for mf in "$PROJECT_MANIFESTS"/*; do
+    p=${mf##*/}
+    [[ -f $mf && ! -L $mf && $p =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && -z ${PROJ_PLUGINS[$p]-} ]] || continue
+    if read -r oid otag < <(manifest_image "$mf" "$p"); then
+      # The tag goes now – or is gone already (an earlier run removed it, or it names another image)
+      if ! cleanup_podman untag "$oid" "$otag" >/dev/null 2>&1; then
+        cur=$(cleanup_podman image inspect --format '{{.Id}}' "$otag" 2>/dev/null) || cur=""
+        if [[ ${cur#sha256:} == "$oid" ]]; then
+          echo "7 ! project '$p' is no longer mapped, but its tag $otag could not be removed – record kept ($mf)," \
+               "image $oid"
+          continue
+        fi
+      fi
+      rmi_unless_kept "$oid" "image of the unmapped project '$p'"
+      case $RMI_RESULT in
+        removed|gone|kept|parent) ;;
+        *) echo "7 ! project '$p' is no longer mapped: tag removed, but image $oid is still there – record kept ($mf);" \
+                "the next setup run tries again"
+           continue ;;
+      esac
+      if read -r obod osys < <(manifest_parents "$mf"); then
+        held=""
+        rmi_unless_kept "$obod" "bodies image of '$p'"
+        case $RMI_RESULT in removed|gone|kept|parent) ;; *) held+=" $obod" ;; esac
+        rmi_unless_kept "$osys" "sys image of '$p'"
+        case $RMI_RESULT in removed|gone|kept|parent) ;; *) held+=" $osys" ;; esac
+        if [[ -n $held ]]; then
+          echo "7 ! project '$p' is no longer mapped: tag and image removed, but not its parent image(s)$held –" \
+               "record kept ($mf); the next setup run tries again"
+          continue
+        fi
+      else
+        parents_unknown "$oid"
+      fi
+      what="tag removed"
+    else
+      what="its record has no valid image line – nothing untagged or removed (check: sudo -u $U podman images)"
+    fi
+    [[ ! -L $arch && ( ! -e $arch || -d $arch ) ]] || abort "7 ✗ ABORT: $arch is not a folder"
+    mkdir -p -m 755 -- "$arch"
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    mv -f -- "$mf" "$arch/$p.$ts"
+    echo "7 ✓ project '$p' is no longer mapped: $what, record archived to $arch/$p.$ts"
+  done
+  return 0
+}
+# unmap_projects – run after the project loop, i.e. only when every mapped project was built and
+# verified: projects no longer in $PROJECT_PLUGINS leave the keep set and $PROJECT_IMAGES, then
+# cleanup_unmapped. If $PROJECT_PLUGINS does not exist at all, nothing is unmapped (more likely a
+# mistake than "unmap all" – that is an empty file).
+unmap_projects() {
+  local p
+  if (( ! MAPPING_PRESENT )); then
+    if [[ -e $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+      echo "7 · notice: $PROJECT_PLUGINS does not exist – no project is unmapped (images and records kept);"
+      echo "    to unmap every project, leave it as an empty file"
+    fi
+    return 0
+  fi
+  for p in "${!proj_image[@]}"; do [[ -n ${PROJ_PLUGINS[$p]-} ]] || unset "proj_image[$p]"; done
+  [[ ! -e $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
+  cleanup_unmapped
+}
+# plugin_go_live – the verified image of project $proj goes live (step 7; globals: proj iid ptag pnew
+# pbod psys mf rec). Order: iid joins the keep set first (an abort from here on never removes it),
+# then it gets its name, the build names go, the record and $PROJECT_IMAGES are written – only then
+# are the build names forgotten (until then on_exit untags them). Last, the project's previous
+# image and its bodies and sys images (from the old record; child first – only when the record
+# names them) are removed unless kept. rmi WITHOUT --force: podman refuses to remove an image a
+# container uses (measured, HOST-EVIDENCE-2) – a running session's image then stays, untagged, and
+# the hint names exactly this ID and the container.
+plugin_go_live() {
+  local old oid otag oldtag="" obod="" osys="" pknown=0
+  old=${proj_image[$proj]-}
+  if read -r oid otag < <(manifest_image "$mf" "$proj") && [[ $oid == "$old" ]]; then
+    oldtag=$otag
+    if read -r obod osys < <(manifest_parents "$mf"); then pknown=1; else obod="" osys=""; fi
+  fi
+  proj_image[$proj]=$iid
+  as_claude podman tag "$iid" "$ptag"
+  as_claude podman untag "$pnew" "$pnew"
+  as_claude podman untag "$pbod" "$pbod"
+  as_claude podman untag "$psys" "$psys"
+  rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-manifest.XXXXXX")
+  printf '%s' "$rec" > "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$mf"; tmp=""
+  write_project_images
+  building_tags=() building_ids=()
+  echo "7 ✓ project '$proj': image ${iid:0:12} ($ptag) verified, in $PROJECT_IMAGES"
+  if [[ -n $old && $old != "$iid" ]]; then
+    if [[ -n $oldtag && $oldtag != "$ptag" ]]; then cleanup_podman untag "$old" "$oldtag" >/dev/null 2>&1 || true; fi
+    rmi_unless_kept "$old" "previous image"
+    if (( pknown )); then
+      rmi_unless_kept "$obod" "previous bodies image"
+      rmi_unless_kept "$osys" "previous sys image"
+    else
+      parents_unknown "$old"
+    fi
+  fi
+  return 0
+}
+# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
+# entry and not the base image: listed with the rmi command, never removed automatically (after a
+# kill -9 or power loss the previous run's sys/bodies images stay like this)
+stale_images_notice() {
+  local -a ids=()
+  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
+                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
+  (( ${#ids[@]} )) || return 0
+  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
+  list_capped "${ids[@]}" | sed 's/^/    /'
+  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+  return 0
+}
+base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
+[[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
+# Every step-7 run, mapped projects or not (before unmap_projects): leftovers of an earlier aborted
+# build (they hold images and disk), then the images nobody keeps
+stale_build_containers
+stale_images_notice
+
 store=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers   # claude's podman storage
 [[ -d $store ]] || store=$(getent passwd "$U" | cut -d: -f6)
+pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
+if (( ${#PROJECTS[@]} )); then
+  # Before any project is built: the plugin images must get the Claude Code bytes of the base build
+  # (trust on first use) – its record must exist for this version …
+  bbin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest" 2>/dev/null) || bbin=""
+  [[ $bbin =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: no base build of Claude Code $CLAUDE_VERSION in $CONF/build-manifest" \
+                                         "first: sudo claude-box-setup (without --plugins-only)"
+  # … and with --plugins-only the base image must have been built with these pins
+  if (( plugins_only )); then
+    bpins=$(as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$IMAGE" 2>/dev/null) || bpins=""
+    [[ $bpins == "$pins_str" ]] \
+      || abort "7 ✗ ABORT: the base image $IMAGE was built with other pins than this script's" \
+               "image: ${bpins@Q}" "pins:  $pins_str" "run setup without --plugins-only"
+  fi
+  ms_sha=$(sha256sum < "$ctx/managed-settings.json") || ms_sha=""
+  ms_sha=${ms_sha:0:64}
+  [[ $ms_sha =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot hash $ctx/managed-settings.json"
+fi
 for proj in "${PROJECTS[@]}"; do
   read -ra plist <<< "${PROJ_PLUGINS[$proj]}"
   echo "7 … project '$proj': plugins ${plist[*]}"
-  # Build context: the base image's files + the snapshot of the plugin files (never $PLUGIN_DIR)
-  rm -rf -- "$pbuild"; pbuild=$(mktemp -d); chmod 755 "$pbuild"
+  # Work folder, root's, mode 711: claude (podman build) can pass through it to ctx/ but cannot list
+  # it. ctx/ = the build context – the base image's files, the snapshot of the plugin files (never
+  # $PLUGIN_DIR) and the three Containerfiles; the rest is setup's scratch.
+  rm -rf -- "$pwork"; pwork=$(mktemp -d); chmod 711 "$pwork"
+  pbuild=$pwork/ctx
+  mkdir -m 755 "$pbuild"
   cp -a -- "$ctx"/. "$pbuild"/
+  rm -f -- "$pbuild/Containerfile"
   mkdir -m 755 "$pbuild/plugins"
   for n in "${plist[@]}"; do install -m 644 -- "$snap/plugins/$n.plugin" "$pbuild/plugins/$n.plugin"; done
-  render_plugin_containerfile "$ctx/Containerfile" "${plist[@]}" > "$pbuild/Containerfile"
-  # Name = hash of the LOCAL build inputs (rendered Containerfile, context files, pins) + the
-  # project as tag. NOT hashed: what the build downloads (apt, plugin downloads, the Claude
-  # installer's payload) – the same name can hold other bytes after a rebuild (--update).
-  phash=$( { cat "$pbuild/Containerfile"
-             ( cd "$pbuild" && find . -type f ! -name Containerfile -print0 | LC_ALL=C sort -z | xargs -0 sha256sum )
-             echo "$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"; } | sha256sum | cut -c1-16)
+  # Name = hash of the LOCAL build inputs (the three Containerfiles – rendered with placeholders for
+  # the FROM names, which contain the hash –, the context files, the pins) + the project as tag.
+  # NOT hashed: what the builds download (apt, plugin downloads, the Claude installer's payload) –
+  # the same name can hold other bytes after a rebuild (--update).
+  render_plugin_containerfiles "$ctx/Containerfile" "$pbuild" "@SYS@" "@BODIES@" "${plist[@]}"
+  phash=$(plugin_input_hash "$pbuild" "$pins_str") || abort "7 ✗ ABORT: project '$proj': cannot hash the build inputs"
   ptag=$(plugin_image_ref "$phash" "$proj") pnew=$(plugin_build_ref "$phash" "$proj")
+  psys=$(plugin_sys_ref "$phash" "$proj") pbod=$(plugin_bod_ref "$phash" "$proj")
+  render_plugin_containerfiles "$ctx/Containerfile" "$pbuild" "$psys" "$pbod" "${plist[@]}"
+  chmod 644 "$pbuild"/Containerfile.*
   # Disk: twice the size of the project's current image (old and new exist side by side), at
   # least 2 GB. (Size = the whole image incl. the shared base – an upper estimate.)
   need=2000000000
@@ -1632,121 +2576,137 @@ for proj in "${PROJECTS[@]}"; do
      && [[ $osize =~ ^[0-9]+$ ]] && (( osize * 2 > need )); then
     need=$(( osize * 2 ))
   fi
-  avail=$(df -B1 --output=avail "$store" | tail -1 | tr -d ' ')
+  avail=$(df -B1 --output=avail "$store" | tail -1 | tr -d ' ') || avail=""
+  [[ $avail =~ ^[0-9]+$ ]] || abort "7 ✗ ABORT: cannot read the free space in $store"
   if (( avail < need )); then
     # Only images in no project's mapping and not the base image – never a bare 'prune': it
     # would also take a verified image that lost its tag.
-    base_id=$(inspect_id "$IMAGE" 2>/dev/null || true)
     mapfile -t stale < <(as_claude podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
                          | stale_plugin_ids "$base_id" "${proj_image[@]}")
+    # … and the images of projects no longer mapped (kept until the end of a successful run)
+    gone_proj=()
+    for p in "${!proj_image[@]}"; do
+      [[ -n ${PROJ_PLUGINS[$p]-} ]] || gone_proj+=("${proj_image[$p]} ('$p' no longer mapped – removed after a successful run; remove now with: sudo -u $U podman rmi ${proj_image[$p]})")
+    done
     abort "7 ✗ ABORT: project '$proj': only $(( avail / 1000000000 )) GB free in $store, need about $(( need / 1000000000 + 1 )) GB" \
           "images in no project's entry of $PROJECT_IMAGES (plugin or untagged; not the base image):" \
           "${stale[@]:-(none found)}" \
+          "${gone_proj[@]}" \
           "remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+
   fi
-  as_claude podman build "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
+  # From here until it goes live, an abort untags these names and removes the IDs read (on_exit)
+  building_tags=("$pnew" "$pbod" "$psys") building_ids=()
+  # 1. sys: base + @apt
+  podman_build "$psys" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
+    -f "$pbuild/Containerfile.sys" -t "$psys" "$pbuild"
+  sys_id=$(inspect_id "$psys") && [[ $sys_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $psys"
+  building_ids=("$sys_id")
+  base_ok "$sys_id" "$DEBIAN_REF" || abort "7 ✗ ABORT: $psys does not sit on the pinned base $DEBIAN_REF – not used"
+  # 2. bodies: the plugin builds – then only allowed changes (podman diff, not the image's tools)
+  podman_build "$pbod" --pull=never "${build_flags[@]}" -f "$pbuild/Containerfile.bodies" -t "$pbod" "$pbuild"
+  bod_id=$(inspect_id "$pbod") && [[ $bod_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pbod"
+  building_ids=("$bod_id" "$sys_id")
+  base_ok "$bod_id" "$sys_id" || abort "7 ✗ ABORT: $pbod does not sit on $psys – not used"
+  # 'podman diff BODIES SYS': what BODIES has relative to SYS (measured on the host, HOST-EVIDENCE)
+  # No --foreground for this and the facts run (only podman_build has it): plain timeout signals
+  # its whole process group on the time limit, so no child (podman's sh/find) outlives it holding the
+  # mount (group kill measured on the host for a sh child, HOST-EVIDENCE-2; not for podman unshare).
+  # Ctrl-C: under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and
+  # setup aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap (on_signal) covers runs
+  # without sudo's pty: there a Ctrl-C may not reach these two checks, and setup aborts with 130
+  # when they end, at most CHECK_TIMEOUT / FACTS_TIMEOUT s later.
+  bdiff=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$CHECK_TIMEOUT" podman diff "$bod_id" "$sys_id") \
+    || abort "7 ✗ ABORT: project '$proj': 'podman diff' of the bodies ($pbod against $psys) failed or timed out – not used"
+  [[ -n $bdiff ]] || abort "7 ✗ ABORT: project '$proj': 'podman diff' of the bodies is empty (expected at least /opt/<name>) – not used"
+  if ! bodies_diff_ok "${plist[@]}" <<< "$bdiff" > "$pwork/offenders"; then
+    mapfile -t off < "$pwork/offenders"
+    abort "7 ✗ ABORT: project '$proj': the plugin builds made changes that are not allowed – not used" \
+          "the offending lines of 'podman diff $pbod $psys', sanitised (non-printables as ?), max 40:" \
+          "${off[@]}" \
+          "allowed: anything below /opt/<name>; NEW paths at a declared '# @writes: /etc/<x>|/usr/share/<x>|/var/lib/<x>|/opt/<x>';" \
+          "C on the folders above those and on /tmp, /var/tmp. Anything else belongs in /opt/<name> (wrappers in /opt/<name>/bin)"
+  fi
+  # (the diff is of all bodies together: a change is attributed to the declaring plugin, not to the writer)
+  for w in "${BODIES_WRITES_USED[@]}"; do echo "  ! notice: changes below @writes ${w#* } (declared by ${w%% *})"; done
+  # 3. final: Claude Code, the fixed rules, the plugins' env last, their @path appended to PATH
+  podman_build "$pnew" --pull=never "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
-    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$pnew" "$pbuild"
+    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -f "$pbuild/Containerfile.final" -t "$pnew" "$pbuild"
   iid=$(inspect_id "$pnew") && [[ $iid =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pnew"
+  building_ids=("$iid" "$bod_id" "$sys_id")
   base_ok "$iid" "$DEBIAN_REF" || abort "7 ✗ ABORT: $pnew does not sit on the pinned base $DEBIAN_REF – not used"
-  # Programs are called by absolute path from here on: a plugin's @path comes first in PATH.
-  pversion=$(in_image "$iid" /usr/local/bin/claude --version)
+  base_ok "$iid" "$bod_id" || abort "7 ✗ ABORT: $pnew does not sit on the checked bodies image ${bod_id:0:12} – not used"
+  # The checks on the mounted image, with host tools (image_facts_sh), validated here as root – before
+  # anything of the image runs. facts_iid: an abort meanwhile (Ctrl-C) makes on_exit unmount it.
+  FACT_CPATHS=("${BODIES_C_PATHS[@]}")
+  fa=$(image_facts_args "$iid" "${plist[@]}") || abort "7 ✗ ABORT: project '$proj': invalid arguments for the image checks (a changed path with unexpected characters?)"
+  mapfile -t fargs <<< "$fa"
+  facts_iid=$iid
+  facts=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$FACTS_TIMEOUT" podman unshare /bin/sh -c "$(image_facts_sh)" _ "${fargs[@]}") \
+    || { cleanup_podman unshare podman image unmount "$iid" >/dev/null 2>&1 || true   # a killed run skips its trap
+         facts_iid=""
+         mapfile -t flines <<< "${facts:-(no output)}"
+         mapfile -t off < <(list_capped "${flines[@]}")
+         abort "7 ✗ ABORT: project '$proj': the checks on the mounted image $pnew were interrupted, failed or timed out – not used" "${off[@]}"; }
+  facts_iid=""
+  FACT_BBIN=$bbin FACT_MS=$ms_sha
+  if ! image_facts_ok "${plist[@]}" <<< "$facts" > "$pwork/problems"; then
+    mapfile -t off < "$pwork/problems"
+    abort "7 ✗ ABORT: project '$proj': $pnew fails the image checks – not used" "${off[@]}"
+  fi
+  # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited
+  pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version) || pversion=""
   [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
-  # As the session user with the image's ENV (incl. the plugins' PATH): 'claude' must still be
-  # /usr/local/bin/claude (start and CMD use the absolute path; this catches a shadowing plugin
-  # program for anything that calls 'claude' by name), and the user must be 1000:1000 (keep-id).
-  pcmd=$(in_image "$iid" /bin/sh -c 'command -v claude') || pcmd=""
-  [[ $pcmd == /usr/local/bin/claude ]] \
-    || abort "7 ✗ ABORT: project '$proj': 'command -v claude' in $pnew is ${pcmd@Q}, not /usr/local/bin/claude – a plugin shadows it; not used"
-  puid=$(in_image "$iid" /usr/bin/id -u) || puid=""
-  pgid=$(in_image "$iid" /usr/bin/id -g) || pgid=""
-  [[ $puid == 1000 && $pgid == 1000 ]] \
-    || abort "7 ✗ ABORT: project '$proj': the session user in $pnew is uid ${puid@Q} gid ${pgid@Q}, not 1000:1000 – not used"
-  # Nothing a plugin layer left in /etc/claude-code survived the rm in the Containerfile
-  pcc=$(in_image_root "$iid" /usr/bin/find /etc/claude-code) || pcc=""
-  claude_code_dir_ok <<< "$pcc" \
-    || abort "7 ✗ ABORT: project '$proj': /etc/claude-code in $pnew is not exactly what the Containerfile creates – not used" \
-             "${pcc@Q}"
-  # The plugin image downloads Claude Code itself: it must have the bytes of the base build
-  # (trust on first use; the base build of this version must exist – run setup without
-  # --plugins-only after a pin bump).
-  pbin=$(in_image "$iid" /usr/bin/sha256sum /usr/local/bin/claude | cut -d' ' -f1)
-  [[ $pbin =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the Claude binary's sha256 in $pnew"
-  bbin=$(sed -n "s/^claude binary: $CLAUDE_VERSION sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest" 2>/dev/null || true)
-  [[ -n $bbin ]] || abort "7 ✗ ABORT: no base build of Claude Code $CLAUDE_VERSION in $CONF/build-manifest" \
-                          "first: sudo claude-box-setup (without --plugins-only)"
-  [[ $bbin == "$pbin" ]] \
-    || abort "7 ✗ ABORT: Claude Code $CLAUDE_VERSION in $pnew has other bytes than in the base build – not used" \
-             "base: $bbin ($CONF/build-manifest)" "here: $pbin"
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
                                        "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})}"
     echo "  ✓ verify $n"
   done
   # Build record; downloads a body listed in /opt/<name>/.downloads ("<sha256>  <url>") must have
-  # the same hash as at the last build of the same plugin version (trust on first use).
+  # the same hash as at the last build of the same plugin version (trust on first use). All values
+  # come from image_facts_ok (validated line by line).
   mf=$PROJECT_MANIFESTS/$proj
   rec="# claude-box plugin image record – written by claude-box-setup; do not edit
 built: $(date -u +%Y-%m-%dT%H:%M:%SZ)${build_flags[*]:+ (${build_flags[*]})}
 project: $proj
 image: $iid ($ptag)
 pins: $DEBIAN_REF claude $CLAUDE_VERSION
-claude binary: $CLAUDE_VERSION sha256 $pbin
+claude binary: $CLAUDE_VERSION sha256 $bbin
+bodies: $bod_id
+sys: $sys_id
 "
+  for w in "${BODIES_WRITES_USED[@]}"; do rec+="writes: ${w#* } (declared by ${w%% *})"$'\n'; done
   for n in "${plist[@]}"; do
-    # Output from the image goes into a root-owned file only after a strict check, line by line
-    sz=$(in_image_root "$iid" /usr/bin/du -sh "/opt/$n") || abort "7 ✗ ABORT: cannot read the size of /opt/$n"
-    sz=${sz%%[[:space:]]*}
-    [[ $sz =~ ^[0-9][0-9.,]*[KMGTP]?$ ]] || abort "7 ✗ ABORT: unexpected size of /opt/$n: ${sz@Q}"
-    rec+="plugin: $n ${PL_VERSION[$n]} sha256 ${PL_SHA[$n]}"$'\n'"size: $n $sz"$'\n'
-    if [[ -n ${PL_APT[$n]} ]]; then
-      read -ra apts <<< "${PL_APT[$n]}"
-      aptv=$(in_image "$iid" /usr/bin/dpkg-query -W -f "\${Package} \${Version}\n" "${apts[@]}") \
-        || abort "7 ✗ ABORT: cannot read the versions of $n's apt packages"
-      while IFS= read -r line; do
-        [[ $line =~ ^[a-z0-9][a-z0-9.+-]*\ [A-Za-z0-9.+~:-]+$ ]] || abort "7 ✗ ABORT: unexpected dpkg-query line: ${line@Q}"
-        rec+="apt: $n $line"$'\n'
-      done <<< "$aptv"
-    fi
-    # Root in the container (a root-only .downloads must not switch the check off); a missing
-    # file means "no downloads", an unreadable one fails.
-    dl=$(in_image_root "$iid" /bin/sh -c '[ ! -e "/opt/$1/.downloads" ] || cat "/opt/$1/.downloads"' sh "$n") \
-      || abort "7 ✗ ABORT: cannot read /opt/$n/.downloads"
+    rec+="plugin: $n ${PL_VERSION[$n]} sha256 ${PL_SHA[$n]}"$'\n'"size: $n ${FACT_SIZE[$n]}"$'\n'
+    for a in ${PL_APT[$n]}; do
+      for line in "${FACT_APT[@]}"; do
+        if [[ ${line%% *} == "$a" ]]; then rec+="apt: $n $line"$'\n'; fi
+      done
+    done
     while IFS= read -r line; do
-      [[ -z $line ]] && continue
-      [[ $line =~ ^([0-9a-f]{64})\ \ (https?://[!-~]+)$ ]] \
-        || abort "7 ✗ ABORT: project '$proj': /opt/$n/.downloads has a line that is not '<sha256>  <url>' – not used" "${line@Q}"
-      rec+="download: $n ${PL_VERSION[$n]} ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"$'\n'
-    done <<< "$dl"
+      if [[ -n $line ]]; then rec+="download: $n ${PL_VERSION[$n]} $line"$'\n'; fi
+    done <<< "${FACT_DL[$n]-}"
   done
-  # Baseline: every project's record – the same plugin version must download the same bytes
-  # in all of them
-  mapfile -t records < <(find "$PROJECT_MANIFESTS" -maxdepth 1 -type f ! -name '.*' | LC_ALL=C sort)
+  # Baseline: the records of the MAPPED projects – the same plugin version must download the same
+  # bytes in all of them
+  records=()
+  for p in "${PROJECTS[@]}"; do
+    if [[ -f $PROJECT_MANIFESTS/$p && ! -L $PROJECT_MANIFESTS/$p ]]; then records+=("$PROJECT_MANIFESTS/$p"); fi
+  done
   if (( ${#records[@]} )); then
-    printf '%s' "$rec" > "$pbuild/record.new"
-    changed=$(awk -v new="$pbuild/record.new" '
+    printf '%s' "$rec" > "$pwork/record.new"
+    changed=$(awk -v new="$pwork/record.new" '
       FILENAME != new { if ($1 == "download:") old[$2" "$3" "$5] = $4 " (" FILENAME ")"; next }
       $1 == "download:" && ($2" "$3" "$5) in old && substr(old[$2" "$3" "$5], 1, 64) != $4 { print $2, $3, $5, "was", old[$2" "$3" "$5] }' \
-      "${records[@]}" "$pbuild/record.new")
+      "${records[@]}" "$pwork/record.new")
     [[ -z $changed ]] || abort "7 ✗ ABORT: project '$proj': a download has another sha256 than at an earlier build of the same plugin version – not used" \
                                "$changed" "find out why; to accept: move that record away and run setup again"
   fi
-  # Go live: tag (input hash : project), record, then the mapping 'start' reads
-  as_claude podman tag "$iid" "$ptag"
-  as_claude podman untag "$pnew" "$pnew"
-  rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-manifest.XXXXXX")
-  printf '%s' "$rec" > "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$mf"; tmp=""
-  old=${proj_image[$proj]-}
-  proj_image[$proj]=$iid
-  write_project_images
-  echo "7 ✓ project '$proj': image ${iid:0:12} ($ptag) verified, in $PROJECT_IMAGES"
-  # The project's previous image: remove it unless another project still uses it (then it
-  # keeps that project's tag). Untag first, then rmi WITHOUT --force – a running session keeps
-  # it (left untagged; the hint names exactly this ID, which is in no entry of $PROJECT_IMAGES).
-  if [[ -n $old && $old != "$iid" && " ${proj_image[*]} " != *" $old "* ]]; then
-    as_claude podman untag "$old" 2>/dev/null || true
-    as_claude podman rmi "$old" >/dev/null 2>&1 && echo "  ✓ previous image ${old:0:12} removed" \
-      || echo "  ! previous image ${old:0:12} still in use – left untagged; later: sudo -u $U podman rmi $old"
-  fi
+  # Go live (tag, record, $PROJECT_IMAGES), then the previous image and its parents go unless kept
+  plugin_go_live
 done
+# Only now – every mapped project is built and verified – unmapped projects lose their images
+unmap_projects
 echo "Start with: claude-box-start"
+

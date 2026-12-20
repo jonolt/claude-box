@@ -160,30 +160,161 @@ session ends.
 
 ## Image plugins (per project, optional)
 
-A project can get toolchains prebuilt into its own image. `/etc/claude-box/project-plugins` (root)
-maps a project to plugins, one line each – `myproject: hello` – in build order. Each plugin is
-one file `/etc/claude-box/plugins/<name>.plugin`: a header of `# @key: value` lines (`name`,
-`version`, `depends`, `apt`, `env`, `path`, `git-safe`) that setup **parses but never runs**, and
-a bash body with `build` (runs in the image build, writes only below `/opt/<name>`) and `verify`
-(runs like a session: user `box`, read-only system, no network). `sudo claude-box-setup
-[--plugins-only]` reads the mapping and the files once before it changes anything, builds one
-image per project – the plugin layers before the Claude Code install, their env and PATH after
-it – verifies every plugin in it, and only then records the image ID in
-`/etc/claude-box/project-images`, with a build record in `/etc/claude-box/project-manifests/`.
-Plugin builds use the host network (like `apt-get` in the base build); review every plugin file.
+A project can get toolchains prebuilt into its own image (e.g. nRF Connect SDK and ESP-IDF side
+by side). `/etc/claude-box/project-plugins` (root) maps a project to plugins, one line each –
+`myproject: hello` – in build order. Each plugin is one file `/etc/claude-box/plugins/<name>.plugin`:
+a header of `# @key: value` lines (`name`, `version`, `depends`, `apt`, `env`, `path`, `git-safe`,
+`writes`) that setup **parses but never runs**, and a bash body with `build` (runs in the image
+build as root; writes below `/opt/<name>` and adds only the entries its `@writes` declares) and `verify`
+(runs like a session: user `box`, read-only system, no network).
+
+**Plugin builds are trusted.** A plugin's `build` runs as root in the build container with the
+host network (like `apt-get` in the base build), and its `@apt` packages are installed like the
+base image's. Review a plugin file and what it downloads as you would review root code, and
+install it only from your reviewed copy.
+
+`sudo claude-box-setup [--plugins-only]` reads the mapping and the files once before it changes
+anything, then builds three images per project:
+
+1. **sys** – the base image's lines up to the Claude Code install, plus one `apt-get install`
+   layer per plugin with `@apt`;
+2. **bodies** – on top of sys, each plugin's file and its `build` run (`/tmp` and `/var/tmp`
+   are emptied after each);
+3. **final** – on top of bodies, the Claude Code install, the plugins' `safe.directory` entries
+   (emitted just before the fixed rules), the fixed rules (as in the base image), and the plugins'
+   `ENV` and `PATH` as the very last lines – no build step runs with a plugin's environment or
+   PATH. The `@path` folders are **appended** to the system PATH (`ENV PATH=$PATH:<paths>`, in
+   line order): a system program always wins over a plugin's name.
+
+Between 2 and 3, `podman diff BODIES SYS` of the two image IDs (what bodies has relative to sys;
+podman, not the image's programs) must show only allowed changes:
+
+- anything at or below `/opt/<name>` of a plugin on the project's line;
+- **new** paths at a path a plugin declares with `# @writes: …` (single spaces). A declared path
+  is exactly one entry directly in `/etc`, `/usr/share`, `/var/lib` or `/opt` – e.g.
+  `/usr/share/hello` – never another plugin's `/opt/<name>` on the same line, and never on, below
+  or above a protected path (`/etc/claude-code`, `/etc/claude-box`, `/etc/passwd`, `/etc/sudoers`,
+  `/etc/ld.so.*`, `/etc/netrc*`, `/etc/ssl`, `/etc/alternatives`, `/etc/python3*`, `/etc/apt`,
+  `/usr/local`, `/usr/lib*`, `/usr/share/perl*`, `/usr/share/git-core`, `/var/lib/dpkg`, …).
+  Only additions count: changing or deleting an existing file there (`C`/`D`) stops the build;
+- `C` on `/tmp`, `/var/tmp`, and `C` on a folder above an allowed path – only when the same diff
+  has an allowed change below that folder.
+
+Anything else stops the build with the offending diff lines listed (sanitised: non-printable
+characters as `?`, at most 40 lines). A new
+folder shows up as its top folder only, which is why a declared path is the top entry a plugin
+creates. Declared paths a build actually used are printed and recorded (`writes: <path> (declared
+by <plugin>)` – the diff covers all bodies together, so a change is attributed to the plugin that
+declared the path, not to the one that wrote it). Libraries,
+environment and configuration a toolchain needs go into its wrapper scripts in `/opt/<name>/bin`,
+not into the system.
+
+The final image is then checked with host tools on the mounted image (every scan's status is
+checked; a failed scan stops the build): the Claude binary has the base build's bytes,
+`/etc/claude-code` and `/etc/claude-box` are exactly what the Containerfile creates, every changed
+folder outside `/opt/<name>` is still a real folder owned by root with mode 755 (`/tmp`, `/var/tmp`:
+1777), each `/opt/<name>/.plugin` is the reviewed plugin file (its sha256), no setuid/setgid file
+below `/opt` or a `@writes` path, no symlink below `/opt` or a `@writes` path resolves (inside the
+image) into `/tmp`, `/var/tmp`, `/home`, `/root`, `/work`, `/run`, `/dev/shm`, `/proc` or `/sys` or
+dangles (targets that exist only at run time are fine – exactly `/dev/null`, `/dev/zero`,
+`/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/std{in,out,err}`, `/dev/fd/<digits>`,
+`/proc/self/fd/<digits>` and `/proc/self/exe` as absolute targets; anything else, e.g.
+`/proc/self/root/…` or a path with `..`, is resolved like any target), no
+text file there names the discarded build HOME `/tmp/h/` (binary files and the `.plugin` files are
+not scanned), every `@path` folder exists, user and
+group `box` are 1000, no name in a plugin's `@path` folder is also in `/usr/bin`, `/usr/sbin` or
+`/usr/local/bin` (or in `/bin`, `/sbin`, `/usr/local/sbin` when those are real folders, not
+symlinks) – with `@path` appended it would be a dead wrapper that never runs –, and no name is in
+the `@path` folders of two plugins on the line. **Wrapper rule:** a plugin exposes only its own names
+in `@path` (small wrapper scripts in `/opt/<name>/bin`, e.g. `west-ncs`, `idf`) – never `git`,
+`python3`, `cmake` or `claude`, and never a name another plugin exposes. A name the system does not
+have yet (e.g. `cmake` without the `cmake` package) is not caught by the system check – it is still
+against the rule. Then the image's `claude --version` (time-limited) and every plugin's `verify`
+run, and only then is the image ID
+recorded in `/etc/claude-box/project-images`, with a build record in
+`/etc/claude-box/project-manifests/` (incl. the IDs of its sys and bodies images). When a project
+is no longer mapped – checked only after every mapped project was built and verified – its image
+name is removed, its image and its sys/bodies images are removed unless still used, and its record
+is archived to `/etc/claude-box/project-manifests/.unmapped/<project>.<UTC time>` (out of the
+download baseline). If the tag cannot be removed or podman refuses to remove the image, the
+record stays (the image ID is printed) and the next run tries again. A missing
+`/etc/claude-box/project-plugins` unmaps nothing (a notice); to unmap every project, leave it empty.
+When a project's image is replaced, the previous image and its sys/bodies images go the same way.
+If podman refuses because a container uses the image (also a stopped or leftover build container),
+setup names the container and prints `sudo -u claude podman ps -a --external --filter id=<ctr>` and
+`sudo -u claude podman rm <ctr>` – run the latter only if it is not a running session.
+The sys/bodies images are removed only when the record names them: a record written by an older
+setup has no `bodies:`/`sys:` lines – then setup prints "parents of <id> unknown" and leaves them
+(find them with `sudo -u claude podman images -a`). A low-disk abort also lists the images of
+projects no longer mapped (they are removed only at the end of a successful run).
+
+The diff and the mounted-image checks have time limits (`CHECK_TIMEOUT`, 900 s, and
+`FACTS_TIMEOUT`, 3600 s) that stop their whole process group. Under sudo a Ctrl-C reaches the
+running podman command at once; it fails and setup aborts with its cleanup (measured 2026-12-20).
+The INT/TERM/HUP trap covers runs without sudo's pty: there a Ctrl-C during these two checks may
+not reach them, and setup aborts (exit 130, with its cleanup) when they end – at most the time
+limit later. A second Ctrl-C during the cleanup is ignored. Leftover build containers of an aborted
+build (buildah "…-working-container" in state `Storage`, only `podman ps -a --external` shows
+them; they hold their image) are removed with `podman rm --force` at the start of every step-7 run
+and in the cleanup – only working containers of plugin builds, or `<12hex>-working-container` on
+the pinned Debian base image (setup's sys and base builds), never a podman container. A buildah
+container you create yourself as `claude` from a plugin build tag or from that base image is
+treated as such a leftover and removed. Untagged images in no project's entry are listed on every
+run (with the `podman rmi` command), not removed.
+
+**Writing a toolchain plugin** (e.g. NCS, ESP-IDF):
+
+- `HOME=/tmp/h` is **discarded** after the build (`/tmp` and `/var/tmp` are emptied). Point every
+  installer at `/opt/<name>` inside the build body – e.g. `IDF_TOOLS_PATH`, `UV_PYTHON_INSTALL_DIR`,
+  `CARGO_HOME` – or links into the home resolve into `/tmp` and the image checks stop the build.
+- Download into a temp folder that is not the HOME (e.g. `/tmp/dl`), not into `/tmp/h`: installers
+  record where a file came from (pip's `direct_url.json` names `file:///tmp/h/x.whl`), and any text
+  file naming `/tmp/h/` below `/opt/<name>` or a `@writes` path stops the build.
+- `@depends` only orders the builds: a later plugin's build does not get an earlier plugin's
+  `@path` or `@env` (those are the image's last lines). Call its tools by absolute path
+  (`/opt/<other>/bin/…`).
+- Wrappers in `/opt/<name>/bin` set their own environment (the `@env` deny list keeps loader,
+  interpreter, git, TLS and package-manager variables out of the image's env).
+- If the build body runs the system's python, set `PYTHONDONTWRITEBYTECODE=1` in it: a
+  `__pycache__` under `/usr/lib` is a change outside the allowlist and stops the build.
+- `verify` must run each exposed tool once (it runs like a session: user `box`, read-only system,
+  no network).
+
+The diff check is based on podman's diff of the layers (paths and change kinds), not on a content
+hash: it **catches accidental and undeclared writes**; it is **not a malware scan**. Because the
+diff is podman's (paths and change kinds), an edit that keeps a file's size and modification time
+may not show up – the check catches accidents, not concealment. What a
+plugin puts below `/opt/<name>` (or at a declared `@writes` path) is not inspected, and `@apt`
+packages are trusted like the base image's.
 
 **Not used by sessions yet:** `claude-box-start` does not read `project-images` so far – every
 session still runs the base image. Running a project in its plugin image is the next step (T7b);
-see Known gaps for the test status.
+see Known gaps for the test status. T7b must:
+
+- read `project-images` with the same root-owned-file check setup uses (`root_policy`);
+- run the project's image by ID, and fail hard when the ID is missing (no silent fallback to the
+  base image);
+- **refuse** a plugin image whose `claude-box.pins` label differs from the base image's (not
+  rebuilt since a pin bump: run `sudo claude-box-setup`);
+- decide whether projects keep sharing the one `claude-box-home` volume – and re-gate M2 (plugin
+  trust) with that decision.
 
 ## Known gaps
 
 - CPU and persistent-disk quotas are not yet enforced.
 - Egress is hostname-allowlisted at the proxy; network-layer (nftables) enforcement is planned.
 - No runtime/adversarial integration test suite yet.
-- Image plugins (T7a): fixed after review, but NOT tested on a host yet (build, verify, tags,
-  cleanup); sessions do not use plugin images yet (T7b). Only the podman-free parts are covered
-  by `tests/plugin-mock.sh`.
+- Image plugins (T7a): host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended
+  PATH, all image checks without false abort on hello, allowlist/link/text/collision aborts, cached
+  re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
+  unmap/archive, a real Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT
+  exercised: a timed-out facts run, the `--foreground` build kill, a real toolchain plugin.
+  Sessions do not use plugin images yet (T7b).
+  The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
+  heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
+  (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
+  start-side checks (T7b); podman's tag move and `untag` without names are unmeasured.
+
 
 ## Reviewing this repo
 

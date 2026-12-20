@@ -1072,8 +1072,8 @@ esac
 #                                managed memory, facts about THIS session. Read-only, one file.
 #   "$image_id"                  the image by ID (read in the checks above), not by name: the
 #                                self-test ran exactly this image and the session file names it.
-#   /usr/local/bin/claude        by absolute path, not 'claude' via PATH: in a plugin image a
-#                                plugin's @path comes first in PATH (box-entry: exec "$@").
+#   /usr/local/bin/claude        by absolute path, not 'claude' via PATH: in a plugin image the
+#                                plugins' @path folders are in PATH (appended; box-entry: exec "$@").
 #
 # Deliberately NOT included: arbitrary -v for your folders, your home, any --device other than the
 # one USB node with --usb and the enabled boards' ttys with --serial (never all of /dev/bus/usb or /dev/tty*),
