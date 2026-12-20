@@ -305,6 +305,9 @@ see Known gaps for the test status. T7b must:
 
 ## Known gaps
 
+Open follow-up work (install path for new users, remaining image-plugin items, T7b) is listed in
+[docs/followup.md](docs/followup.md).
+
 - CPU and persistent-disk quotas are not yet enforced.
 - Egress is hostname-allowlisted at the proxy; network-layer (nftables) enforcement is planned.
 - No runtime/adversarial integration test suite yet.
