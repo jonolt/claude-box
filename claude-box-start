@@ -1029,6 +1029,8 @@ esac
 #
 #   --rm                         delete the container after it exits
 #   --pull=never                 never fetch from the internet, only the local image
+#   --tz=local                   the host's time zone (the image itself is UTC): times in
+#                                logs, file listings and commits match the host clock
 #   --userns=keep-id:uid=1000…   container user "box" (1000) = host user "claude".
 #                                That way box may write to the volume, and an escape
 #                                lands as claude on the host, not as someone else.
@@ -1280,7 +1282,7 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
-as_claude podman run --rm -it --pull=never \
+as_claude podman run --rm -it --pull=never --tz=local \
   --network "$NET" \
   "${term_env[@]}" \
   -e HTTPS_PROXY="http://$PROXY_IP:8888" -e HTTP_PROXY="http://$PROXY_IP:8888" \

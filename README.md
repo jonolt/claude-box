@@ -158,6 +158,10 @@ validated or read from root-owned config go in – no device descriptor strings,
 sandbox controls. The file lives in `claude`'s `/run/user` directory and is removed when the
 session ends.
 
+The box runs in the host's time zone (`podman run --tz=local`; the image itself is UTC), so
+times in logs, file listings and commits match the host clock. The plugin verify run uses the
+same option.
+
 ## Image plugins (per project, optional)
 
 A project can get toolchains prebuilt into its own image (e.g. nRF Connect SDK and ESP-IDF side
