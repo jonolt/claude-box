@@ -249,9 +249,18 @@ setup has no `bodies:`/`sys:` lines – then setup prints "parents of <id> unkno
 projects no longer mapped (they are removed only at the end of a successful run).
 
 The diff and the mounted-image checks have time limits (`CHECK_TIMEOUT`, 900 s, and
-`FACTS_TIMEOUT`, 3600 s) that stop their whole process group. A Ctrl-C during these two checks does
-not reach them: setup aborts (exit 130, with its cleanup) when they end – at most the time limit
-later. A Ctrl-C anywhere else aborts the same way; a second Ctrl-C during the cleanup is ignored.
+`FACTS_TIMEOUT`, 3600 s) that stop their whole process group. Under sudo a Ctrl-C reaches the
+running podman command at once; it fails and setup aborts with its cleanup (measured 2026-12-20).
+The INT/TERM/HUP trap covers runs without sudo's pty: there a Ctrl-C during these two checks may
+not reach them, and setup aborts (exit 130, with its cleanup) when they end – at most the time
+limit later. A second Ctrl-C during the cleanup is ignored. Leftover build containers of an aborted
+build (buildah "…-working-container" in state `Storage`, only `podman ps -a --external` shows
+them; they hold their image) are removed with `podman rm --force` at the start of every step-7 run
+and in the cleanup – only working containers of plugin builds, or `<12hex>-working-container` on
+the pinned Debian base image (setup's sys and base builds), never a podman container. A buildah
+container you create yourself as `claude` from a plugin build tag or from that base image is
+treated as such a leftover and removed. Untagged images in no project's entry are listed on every
+run (with the `podman rmi` command), not removed.
 
 **Writing a toolchain plugin** (e.g. NCS, ESP-IDF):
 
@@ -298,8 +307,9 @@ see Known gaps for the test status. T7b must:
 - Image plugins (T7a): host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended
   PATH, all image checks without false abort on hello, allowlist/link/text/collision aborts, cached
   re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
-  unmap/archive); NOT exercised: Ctrl-C during the checks, a timed-out facts run, the
-  `--foreground` build kill, a real toolchain plugin. Sessions do not use plugin images yet (T7b).
+  unmap/archive, a real Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT
+  exercised: a timed-out facts run, the `--foreground` build kill, a real toolchain plugin.
+  Sessions do not use plugin images yet (T7b).
   The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
   heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
   (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;

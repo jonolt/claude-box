@@ -64,7 +64,8 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              podman_build image_layers parent_of_kept rmi_unless_kept on_exit manifest_image cleanup_unmapped
              plugin_image_ref plugin_build_ref plugin_sys_ref plugin_bod_ref stale_plugin_ids claude_code_dir_ok
              cleanup_podman manifest_parents unmap_projects plugin_go_live write_project_images in_image
-             parents_unknown rmi_refused_hint on_signal)
+             parents_unknown rmi_refused_hint on_signal stale_build_containers
+             stale_debian_id ours_stale_ctr stale_images_notice)
 : >"$TMP/setup.sh"
 missing=()
 for f in "${SETUP_FUNCS[@]}"; do
@@ -72,7 +73,7 @@ for f in "${SETUP_FUNCS[@]}"; do
   cat "$TMP/fn" >>"$TMP/setup.sh"
 done
 for v in PLUGIN_NAME_RE PLUGIN_IMAGE_PREFIX WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB \
-         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT FACTS_TIMEOUT; do
+         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT FACTS_TIMEOUT STALE_CTR_RE STALE_BASE_CTR_RE STALE_DEB_ID; do
   var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v")
 done
 # The base Containerfile: setup's heredoc written to $ctx/Containerfile that starts with
@@ -669,7 +670,7 @@ oe() {
 }
 run "$TMP/oe" oe
 check "on_exit: untag names, then rmi IDs child-first; kept ID skipped; podman's refusal reported" "$TMP/oe" eval \
-  "[[ \$rc == 0 && \$(sed -n '/^--\$/,\$p' '$TMP/oe' | tail -n +2) == \$(printf '%s\n' 'podman untag N:p N:p' 'podman untag B:p B:p' 'podman untag S:p S:p' \"podman rmi $I5\" \"podman rmi $I7\") ]] \
+  "[[ \$rc == 0 && \$(sed -n '/^--\$/,\$p' '$TMP/oe' | tail -n +2) == \$(printf '%s\n' 'podman ps -a --external --no-trunc --format {{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 'podman untag N:p N:p' 'podman untag B:p B:p' 'podman untag S:p S:p' \"podman rmi $I5\" \"podman rmi $I7\") ]] \
    && has '$TMP/oe' 'build image 777777777777 not removed' && has '$TMP/oe' 'later: sudo -u claude podman rmi $I7'"
 oe2() { stub; AS_LAYERS=("${LAYERS[@]}"); tmp="" ctx="" snap="" pwork=""; building_tags=(N:p) building_ids=("$I5" "$IB"); proj_image=() base_id=$IB
         on_exit; echo "--"; cat "$TMP/aslog"; }
@@ -705,7 +706,7 @@ I9=$(printf '9%.0s' {1..64})
 LAYERS+=("$I9=L0 L7 L9")
 run "$TMP/oeclosed" oeclosed
 check "on_exit (FC): closed stdout/stderr – unmount first, all untags and rmi still run" "$TMP/oeclosed" eval \
-  "[[ \$(awk '/^--\$/ { n++; next } n == 1' '$TMP/oeclosed') == \$(printf '%s\n' \"podman unshare podman image unmount $I5\" 'podman untag N:p N:p' 'podman untag B:p B:p' \"podman rmi $I5\" \"podman rmi $I7\" \"podman rmi $I9\" after) ]]"
+  "[[ \$(awk '/^--\$/ { n++; next } n == 1' '$TMP/oeclosed') == \$(printf '%s\n' \"podman unshare podman image unmount $I5\" 'podman ps -a --external --no-trunc --format {{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 'podman untag N:p N:p' 'podman untag B:p B:p' \"podman rmi $I5\" \"podman rmi $I7\" \"podman rmi $I9\" after) ]]"
 check "on_exit (FC): every podman call of the cleanup (unmount, untag, inspect, rmi) has the time limit" "$TMP/oeclosed.raw" eval \
   "[[ -s '$TMP/oeclosed.raw' ]] && ! grep -v '^timeout --kill-after=30 120 podman ' '$TMP/oeclosed.raw' && grep -q ' podman image inspect ' '$TMP/oeclosed.raw'"
 check "on_exit (FC): set +e and trap '' PIPE first, messages to stderr" - eval \
@@ -747,13 +748,100 @@ check "rmi: podman's error line shown; no hint for an image with children; a con
    && has '$TMP/oe6' 'held by a container: sudo -u claude podman ps -a --external --filter ancestor=$I7'"
 # GF-3 item 4: podman's real wording (HOST-EVIDENCE-2) names the container -> its ID and the commands
 CTR=$(printf 'c%.0s' {1..64})
-rhint() { T; U=claude; rmi_refused_hint "$I7" "Error: image used by $CTR: image is in use by a container: consider listing external containers and force-removing image"
+rhint() { stub; rmi_refused_hint "$I7" "Error: image used by $CTR: image is in use by a container: consider listing external containers and force-removing image"
           echo "--"; rmi_refused_hint "$I5" "Error: something else"; }
 run "$TMP/rhint" rhint
 check "rmi (GF-3): refused by a container -> container ID, ps --external and rm commands, no bare 'later' hint" "$TMP/rhint" eval \
   "[[ \$rc == 0 ]] && has '$TMP/rhint' 'held by container cccccccccccc: sudo -u claude podman ps -a --external --filter id=$CTR' \
    && has '$TMP/rhint' 'only if it is not a running session: sudo -u claude podman rm $CTR && sudo -u claude podman rmi $I7' \
    && ! has '$TMP/rhint' 'later: sudo -u claude podman rmi $I7' && has '$TMP/rhint' 'later: sudo -u claude podman rmi $I5'"
+# GF-4 item 2 / GF-4b item 3: the hint uses the cleanup's own rule (ours_stale_ctr)
+PSF='{{.ID}} {{.ImageID}} {{.Names}} {{.Status}}'
+DEBREF=docker.io/library/debian@sha256:$(printf 'd%.0s' {1..64}) DEBID=$(printf 'e%.0s' {1..64}) OTHERID=$(printf 'f%.0s' {1..64})
+rhintx() { stub; DEBIAN_REF=$DEBREF; AS_OUT=("podman ps -a --external --no-trunc --filter id?${CTR:0:12} --format *=$1\n" "podman image inspect --format {{.Id}} $DEBREF=$DEBID\n")
+           rmi_refused_hint "$I7" "Error: image used by ${CTR:0:12}: image is in use by a container"; }
+run "$TMP/rhint2" rhintx "$CTR $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Storage"
+check "rmi (GF-4): held by a leftover build container (Storage) -> 'rm --force' hint" "$TMP/rhint2" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/rhint2' 'held by a leftover build container cccccccccccc (claude-box-p-sys-14aac56ebea3dd09-working-container, Storage)' \
+   && has '$TMP/rhint2' 'sudo -u claude podman rm --force cccccccccccc && sudo -u claude podman rmi $I7' && ! has '$TMP/rhint2' 'only if it is not a running session'"
+run "$TMP/rhint3" rhintx "$CTR $I7 box-session-1 Up 3 minutes"
+check "rmi (GF-4): held by a running podman container -> no --force, the careful hint" "$TMP/rhint3" eval \
+  "[[ \$rc == 0 ]] && ! has '$TMP/rhint3' 'rm --force' && has '$TMP/rhint3' 'only if it is not a running session: sudo -u claude podman rm cccccccccccc'"
+run "$TMP/rhint4" rhintx "$CTR $I7 my-own-working-container Storage"
+check "rmi (GF-4b): a Storage container setup would not remove -> careful hint, no --force" "$TMP/rhint4" eval \
+  "[[ \$rc == 0 ]] && ! has '$TMP/rhint4' 'rm --force' && has '$TMP/rhint4' 'only if it is not a running session'"
+run "$TMP/rhint5" rhintx "$CTR $DEBID 14aac56ebea3-working-container-2 Storage"
+check "rmi (GF-4b): a numbered base-image working container -> 'rm --force' hint" "$TMP/rhint5" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/rhint5' 'held by a leftover build container' && has '$TMP/rhint5' 'rm --force'"
+run "$TMP/rhint6" rhintx "$CTR $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Storagex"
+check "rmi (GF-4b): status must be exactly 'Storage'" "$TMP/rhint6" eval "[[ \$rc == 0 ]] && ! has '$TMP/rhint6' 'rm --force'"
+# GF-4 item 1 / GF-4b 1, 4: stale_build_containers – only containers ours_stale_ctr accepts, odd lines skipped
+C1=$(printf '1%.0s' {1..64}) C2=$(printf '2%.0s' {1..64}) C3=$(printf '3%.0s' {1..64}) C4=$(printf '4%.0s' {1..64}) C5=$(printf '5%.0s' {1..64})
+C6=$(printf '6%.0s' {1..64}) C7=$(printf '7%.0s' {1..64}) C8=$(printf '8%.0s' {1..64}) C9=$(printf '9%.0s' {1..64})
+SBC_LINES=$(printf '%s\n' \
+    "$C1 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Storage" \
+    "sha256:$C2 sha256:$I7 localhost/claude-box-p-bod-0123456789abcdef-working-container Storage" \
+    "$C3 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Up 2 minutes" \
+    "$C4 $DEBID debian-working-container Storage" \
+    "$C5 $I7 claude-box-p-new-0123456789abcdef-working-container Exited (0) 1 hour ago" \
+    "zzzz $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Storage" \
+    "$C1 $I7 claude-box-p-sys-14aac56ebea3dd0-working-container Storage" \
+    "$C1 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container-x Storage" \
+    "$C6 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container-3 Storage" \
+    "$C7 $DEBID 14aac56ebea3-working-container Storage" \
+    "$C8 $OTHERID 14aac56ebea3-working-container-1 Storage" \
+    "$C9 $DEBID 14aac56ebea3-working-container Created" \
+    "$C1 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container StorageX" \
+    "" \
+    "$C4 $I7 x;rm -rf / Storage")
+sbc() {
+  stub; DEBIAN_REF=$DEBREF
+  AS_OUT=("podman ps -a --external --no-trunc --format $PSF=$SBC_LINES\n")
+  if [[ ${1-} != nodeb ]]; then AS_OUT+=("podman image inspect --format {{.Id}} $DEBREF=$DEBID\n"); else AS_RC=("podman image inspect --format {{.Id}} $DEBREF=125"); fi
+  AS_RC+=("podman rm --force $C2=1")
+  stale_build_containers; echo "--"; cat "$TMP/aslog"
+}
+run "$TMP/sbc" sbc
+check "stale (GF-4/4b): plugin-build and base-image Storage working containers (also numbered) removed, nothing else" "$TMP/sbc" eval \
+  "[[ \$rc == 0 && \$(grep '^podman rm' '$TMP/sbc') == \$(printf '%s\n' \"podman rm --force $C1\" \"podman rm --force $C2\" \"podman rm --force $C6\" \"podman rm --force $C7\") ]] \
+   && has '$TMP/sbc' 'leftover build container 111111111111 (claude-box-p-sys-14aac56ebea3dd09-working-container) removed' \
+   && has '$TMP/sbc' 'leftover build container 222222222222 (localhost/claude-box-p-bod-0123456789abcdef-working-container) not removed – later: sudo -u claude podman rm --force $C2'"
+run "$TMP/sbc-nodeb" sbc nodeb
+check "stale (GF-4b): base image ID unreadable -> the <12hex> class is skipped, plugin-build ones still go" "$TMP/sbc-nodeb" eval \
+  "[[ \$rc == 0 && \$(grep '^podman rm' '$TMP/sbc-nodeb') == \$(printf '%s\n' \"podman rm --force $C1\" \"podman rm --force $C2\" \"podman rm --force $C6\") ]]"
+sbcfail() { stub; AS_RC=("podman ps *=125"); stale_build_containers; echo "--"; cat "$TMP/aslog"; }
+run "$TMP/sbcfail" sbcfail
+check "stale (GF-4): podman ps fails -> nothing removed, said so" "$TMP/sbcfail" eval \
+  "[[ \$rc == 0 ]] && ! grep -q '^podman rm' '$TMP/sbcfail' && has '$TMP/sbcfail' 'could not list build containers'"
+oesbc() { stub; AS_LAYERS=("${LAYERS[@]}"); tmp="" ctx="" snap="" pwork=""; building_tags=(N:p) building_ids=("$I5"); proj_image=() base_id=$IB facts_iid=""
+          AS_OUT=("podman ps -a --external --no-trunc --format $PSF=$C1 $I7 claude-box-p-sys-14aac56ebea3dd09-working-container Storage\n")
+          on_exit; echo "--"; cat "$TMP/aslog"; }
+run "$TMP/oesbc" oesbc
+check "on_exit (GF-4): during a plugin build, leftover build containers go before the untag and rmi" "$TMP/oesbc" eval \
+  "[[ \$(awk '/^--\$/ { n++; next } n == 1' '$TMP/oesbc') == \$(printf '%s\n' \"podman ps -a --external --no-trunc --format $PSF\" \"podman rm --force $C1\" 'podman untag N:p N:p' \"podman rmi $I5\") ]]"
+oenob() { stub; tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=(); proj_image=() base_id=$IB facts_iid=""; on_exit; cat "$TMP/aslog"; }
+run "$TMP/oenob" oenob
+check "on_exit (GF-4): no plugin build in progress -> no podman ps at all" "$TMP/oenob" eval "! grep -q 'podman ps' '$TMP/oenob'"
+# GF-4b item 2: every step-7 run (mapped projects or not), before the project loop and unmap_projects
+sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP" >"$TMP/s7-gf4"
+check "step7 (GF-4b): stale containers and the stale-image notice run on every step-7 run, outside the 'projects mapped' block" "$TMP/s7-gf4" eval \
+  "l0=\$(grep -nx 'stale_build_containers' '$TMP/s7-gf4' | head -1 | cut -d: -f1); l0b=\$(grep -nx 'stale_images_notice' '$TMP/s7-gf4' | head -1 | cut -d: -f1); \
+   l1=\$(grep -nF 'if (( \${#PROJECTS[@]} )); then' '$TMP/s7-gf4' | head -1 | cut -d: -f1); \
+   l3=\$(grep -nF 'for proj in \"\${PROJECTS[@]}\"; do' '$TMP/s7-gf4' | head -1 | cut -d: -f1); l4=\$(grep -nx 'unmap_projects' '$TMP/s7-gf4' | cut -d: -f1); \
+   [[ -n \$l0 && -n \$l0b && -n \$l1 && -n \$l3 && -n \$l4 ]] && (( l0 < l0b && l0b < l1 && l1 < l3 && l3 < l4 )) \
+   && ! grep -qx '  stale_build_containers' '$TMP/s7-gf4'"
+# GF-4b item 5: the stale-image notice (count, capped IDs, rmi command; nothing removed)
+sin() { stub; base_id=$IB proj_image=([live]=$I6)
+        AS_OUT=("podman images --no-trunc --format {{.ID}} {{.Repository}}=$(printf '%s\n' "sha256:$I5 localhost/claude-box-p-sys-0123456789abcdef" "$I6 localhost/claude-box-p-0123456789abcdef" "$IB localhost/claude-box" "$I7 <none>")\n")
+        stale_images_notice; echo "--"; cat "$TMP/aslog"; }
+run "$TMP/sin" sin
+check "stale images (GF-4b): notice with count, the IDs and the rmi command; kept and base not listed; no rmi" "$TMP/sin" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/sin' '7 · notice: 2 image(s) in no project' && grep -qx \"    $I5\" '$TMP/sin' && grep -qx \"    $I7\" '$TMP/sin' \
+   && ! grep -q \"    $I6\" '$TMP/sin' && has '$TMP/sin' 'remove one with: sudo -u claude podman rmi <ID>' && ! grep -q '^podman rmi' '$TMP/sin'"
+sin0() { stub; base_id=$IB proj_image=([live]=$I6); AS_OUT=("podman images --no-trunc --format {{.ID}} {{.Repository}}=$I6 localhost/claude-box-p-0123456789abcdef\n")
+         stale_images_notice; echo "END"; }
+run "$TMP/sin0" sin0
+check "stale images (GF-4b): nothing stale -> no notice" "$TMP/sin0" eval "[[ \$rc == 0 && \$(cat '$TMP/sin0') == END ]]"
 # unmapped projects: untag by ID and name, rmi unless kept, record archived (not deleted)
 um() {
   stub; PROJECT_MANIFESTS=$TMP/pm; mkdir -p "$PROJECT_MANIFESTS"
@@ -876,8 +964,8 @@ check "in_image (FK): --timeout goes to podman run; without it none" "$TMP/ini" 
 # GF-2 item 1: --foreground only for podman_build; diff and facts run with a plain timeout
 check "GF-2: --foreground only in podman_build, not on the diff or the facts run" - eval \
   "[[ \$(grep -c 'timeout --foreground' '$SETUP') == 1 ]] && grep -qF 'as_claude timeout --foreground --kill-after=\"\$BUILD_KILL_AFTER\"' '$SETUP' \
-   && grep -qF 'a Ctrl-C during these two checks does not reach them – setup aborts (on_signal, 130)' '$SETUP' \
-   && grep -qF 'not reach them: setup aborts (exit 130, with its cleanup) when they end' '$HERE/../README.md'"
+   && grep -qF 'under sudo (use_pty) a Ctrl-C reaches the running podman command at once' '$SETUP' \
+   && grep -qF 'The INT/TERM/HUP trap covers runs without sudo' '$HERE/../README.md'"
 # GF-2 item 6: an old record without bodies:/sys: -> notice, no parent rmi
 run "$TMP/gl-old" golive old
 check "go-live (GF-2): record from an older setup -> 'parents unknown' notice, only the old final removed" "$TMP/gl-old" eval \
@@ -966,7 +1054,7 @@ check "step7: unmapped projects leave the download baseline" "$S7" eval \
   "grep -qF 'is no longer mapped' '$S7' && grep -qF 'records+=(\"\$PROJECT_MANIFESTS/\$p\")' '$S7' && ! grep -qF 'find \"\$PROJECT_MANIFESTS\"' '$S7'"
 check "step7: a failed or killed facts run unmounts the image before the abort" "$S7" eval \
   "l1=\$(lineof '$S7' 'cleanup_podman unshare podman image unmount \"\$iid\" >/dev/null 2>&1 || true'); \
-   l2=\$(lineof '$S7' 'the checks on the mounted image \$pnew did not run or timed out'); l0=\$(lineof '$S7' 'facts=\$(as_claude timeout'); \
+   l2=\$(lineof '$S7' 'the checks on the mounted image \$pnew were interrupted, failed or timed out'); l0=\$(lineof '$S7' 'facts=\$(as_claude timeout'); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 ))"
 check "step7: the input hash is a checked function" "$S7" grep -qF 'phash=$(plugin_input_hash "$pbuild" "$pins_str") || abort' "$S7"
 # box-entry: rm and find by absolute path, PATH untouched

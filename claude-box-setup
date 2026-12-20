@@ -45,9 +45,10 @@
 #  Plugin builds are trusted like root code: review a plugin and what it downloads. (Step 7 was
 #  host-tested 2026-12-19/20: 612649b and 3acd83e – three-image build, appended PATH, all image checks
 #  without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update with
-#  parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive; NOT
-#  exercised: Ctrl-C during the checks, a timed-out facts run, the --foreground build kill, a real
-#  toolchain plugin; sessions do not use plugin images yet, T7b):
+#  parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive, a real
+#  Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s); NOT exercised: a timed-out
+#  facts run, the --foreground build kill, a real toolchain plugin; sessions do not use plugin
+#  images yet, T7b):
 #    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
 #    cmp <(git show HEAD:plugins/<name>.plugin) /etc/claude-box/plugins/<name>.plugin
 #  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
@@ -318,6 +319,8 @@ in_image() {
 }
 # 'podman build' as claude with a time limit; a failure or timeout aborts with a clear message.
 # --foreground: Ctrl-C still reaches the build as before (timeout stays in the terminal's group).
+# Under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and setup
+# aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap covers runs without sudo's pty.
 podman_build() {  # podman_build WHAT BUILD-ARG…
   local what=$1 rc=0
   shift
@@ -360,9 +363,10 @@ podman_build() {  # podman_build WHAT BUILD-ARG…
 # and undeclared writes; it is not a malware scan – the content of /opt is not inspected.
 # STATUS: host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended PATH, all image
 # checks without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update
-# with parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive); NOT
-# exercised: Ctrl-C during the checks, a timed-out facts run, the --foreground build kill, a real
-# toolchain plugin. The podman-free parts are covered by tests/plugin-mock.sh.
+# with parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive, a real
+# Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT exercised: a timed-out facts
+# run, the --foreground build kill, a real toolchain plugin. The podman-free parts are covered by
+# tests/plugin-mock.sh.
 # Same check as 'start' (byte-identical copy): a root-owned file/folder nobody else can write,
 # no symlink.
 root_policy() {
@@ -1331,10 +1335,17 @@ rmi_unless_kept() {
 # An image with children goes with its last child – no manual step (wording from memory). Else:
 # try again later.
 rmi_refused_hint() {
-  local id=$1 err=${2,,} ctr=""
+  local id=$1 err=${2,,} ctr="" cid="" cimg="" cn="" cs=""
   if [[ $err == *container* ]]; then
     if [[ $err =~ used\ by\ ([0-9a-f]{12,64}) ]]; then ctr=${BASH_REMATCH[1]}; fi
     if [[ -n $ctr ]]; then
+      read -r cid cimg cn cs _ < <(cleanup_podman ps -a --external --no-trunc --filter "id=$ctr" \
+                                     --format '{{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 2>/dev/null) || true
+    fi
+    if [[ -n $ctr && ${cid#sha256:} == "$ctr"* ]] && ours_stale_ctr "$cn" "$cs" "$cimg"; then
+      echo "    held by a leftover build container ${ctr:0:12} ($cn, $cs) – remove it:"
+      echo "    sudo -u $U podman rm --force $ctr && sudo -u $U podman rmi $id"
+    elif [[ -n $ctr ]]; then
       echo "    held by container ${ctr:0:12}: sudo -u $U podman ps -a --external --filter id=$ctr"
       echo "    only if it is not a running session: sudo -u $U podman rm $ctr && sudo -u $U podman rmi $id"
     else
@@ -1344,6 +1355,57 @@ rmi_refused_hint() {
   elif [[ $err != *child* && $err != *dependent* ]]; then
     echo "    later: sudo -u $U podman rmi $id"
   fi
+  return 0
+}
+# STALE_CTR_RE: the name buildah gives the working container of a plugin build (FROM a sys/bod/new
+# image: "<repo>-working-container", measured on the host 2026-12-20, with or without localhost/)
+# (buildah numbers a second one: "…-working-container-1")
+STALE_CTR_RE="^(localhost/)?${PLUGIN_IMAGE_PREFIX#localhost/}-(sys|bod|new)-[0-9a-f]{16}-working-container(-[0-9]+)?\$"
+# … and a build FROM the pinned Debian base (setup's sys and base builds): named after the image ID
+STALE_BASE_CTR_RE='^[0-9a-f]{12}-working-container(-[0-9]+)?$'
+STALE_DEB_ID="" STALE_DEB_READ=0   # the pinned base's image ID, read once (empty: unknown – class skipped)
+stale_debian_id() {
+  local i
+  if (( ! STALE_DEB_READ )); then
+    STALE_DEB_READ=1
+    i=$(cleanup_podman image inspect --format '{{.Id}}' "$DEBIAN_REF" 2>/dev/null) || i=""
+    i=${i#sha256:}
+    if [[ $i =~ ^[0-9a-f]{64}$ ]]; then STALE_DEB_ID=$i; fi
+  fi
+  return 0
+}
+# ours_stale_ctr NAME STATUS IMAGE_ID – true for a container setup treats as its own leftover: status
+# exactly "Storage" (a buildah container; never Up/Created/Exited) and either the name of a plugin
+# build's working container, or "<12hex>-working-container[-N]" on the pinned base image (fail
+# closed: unknown base ID -> no). The ONE rule for the cleanup and the rmi hint.
+ours_stale_ctr() {
+  local name=$1 st=$2 img=${3#sha256:}
+  [[ $st == Storage ]] || return 1
+  if [[ $name =~ $STALE_CTR_RE ]]; then return 0; fi
+  if [[ $name =~ $STALE_BASE_CTR_RE ]]; then
+    stale_debian_id
+    [[ -n $STALE_DEB_ID && $img == "$STALE_DEB_ID" ]] && return 0
+  fi
+  return 1
+}
+# stale_build_containers – remove leftover buildah working containers of setup's builds (an aborted
+# or killed 'podman build' leaves them, mounted, and they hold their image: rmi is refused) – only
+# those ours_stale_ctr accepts; anything odd is skipped. 'rm --force': a plain rm refuses a mounted
+# one (measured). Reads 'podman ps -a --external --no-trunc --format "{{.ID}} {{.ImageID}}
+# {{.Names}} {{.Status}}"' (Status: its first word).
+stale_build_containers() {
+  local out id img name st
+  out=$(cleanup_podman ps -a --external --no-trunc --format '{{.ID}} {{.ImageID}} {{.Names}} {{.Status}}' 2>/dev/null) \
+    || { echo "  ! could not list build containers (podman ps --external) – none removed"; return 0; }
+  while read -r id img name st _; do
+    id=${id#sha256:}
+    [[ $id =~ ^[0-9a-f]{64}$ ]] && ours_stale_ctr "$name" "$st" "$img" || continue
+    if cleanup_podman rm --force "$id" >/dev/null 2>&1; then
+      echo "  ✓ leftover build container ${id:0:12} ($name) removed"
+    else
+      echo "  ! leftover build container ${id:0:12} ($name) not removed – later: sudo -u $U podman rm --force $id"
+    fi
+  done <<< "$out"
   return 0
 }
 # Clean up temp files on abort too (error, Ctrl-C) – and the plugin image being built (step 7):
@@ -1360,6 +1422,8 @@ on_exit() {
   local t
   set +e; trap '' PIPE INT HUP   # no second Ctrl-C (or hangup) cuts the cleanup short
   if [[ -n ${facts_iid:-} ]]; then cleanup_podman unshare podman image unmount "$facts_iid" >/dev/null 2>&1 || true; fi
+  # a plugin build was in progress: its leftover build containers would hold the images below
+  if (( ${#building_tags[@]} )); then stale_build_containers >&2 || true; fi
   for t in "${building_tags[@]}"; do cleanup_podman untag "$t" "$t" >/dev/null 2>&1 || true; done
   for t in "${building_ids[@]}"; do rmi_unless_kept "$t" "build image" >&2 || true; done
   rm -rf "$tmp" "$ctx" "$snap" "$pwork" || true
@@ -2442,8 +2506,25 @@ plugin_go_live() {
   fi
   return 0
 }
+# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
+# entry and not the base image: listed with the rmi command, never removed automatically (after a
+# kill -9 or power loss the previous run's sys/bodies images stay like this)
+stale_images_notice() {
+  local -a ids=()
+  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
+                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
+  (( ${#ids[@]} )) || return 0
+  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
+  list_capped "${ids[@]}" | sed 's/^/    /'
+  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+  return 0
+}
 base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
 [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
+# Every step-7 run, mapped projects or not (before unmap_projects): leftovers of an earlier aborted
+# build (they hold images and disk), then the images nobody keeps
+stale_build_containers
+stale_images_notice
 
 store=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers   # claude's podman storage
 [[ -d $store ]] || store=$(getent passwd "$U" | cut -d: -f6)
@@ -2531,7 +2612,9 @@ for proj in "${PROJECTS[@]}"; do
   # No --foreground for this and the facts run (only podman_build has it): plain timeout signals
   # its whole process group on the time limit, so no child (podman's sh/find) outlives it holding the
   # mount (group kill measured on the host for a sh child, HOST-EVIDENCE-2; not for podman unshare).
-  # The price: a Ctrl-C during these two checks does not reach them – setup aborts (on_signal, 130)
+  # Ctrl-C: under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and
+  # setup aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap (on_signal) covers runs
+  # without sudo's pty: there a Ctrl-C may not reach these two checks, and setup aborts with 130
   # when they end, at most CHECK_TIMEOUT / FACTS_TIMEOUT s later.
   bdiff=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$CHECK_TIMEOUT" podman diff "$bod_id" "$sys_id") \
     || abort "7 ✗ ABORT: project '$proj': 'podman diff' of the bodies ($pbod against $psys) failed or timed out – not used"
@@ -2565,7 +2648,7 @@ for proj in "${PROJECTS[@]}"; do
          facts_iid=""
          mapfile -t flines <<< "${facts:-(no output)}"
          mapfile -t off < <(list_capped "${flines[@]}")
-         abort "7 ✗ ABORT: project '$proj': the checks on the mounted image $pnew did not run or timed out – not used" "${off[@]}"; }
+         abort "7 ✗ ABORT: project '$proj': the checks on the mounted image $pnew were interrupted, failed or timed out – not used" "${off[@]}"; }
   facts_iid=""
   FACT_BBIN=$bbin FACT_MS=$ms_sha
   if ! image_facts_ok "${plist[@]}" <<< "$facts" > "$pwork/problems"; then
