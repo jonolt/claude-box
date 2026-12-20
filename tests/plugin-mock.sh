@@ -64,7 +64,7 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              podman_build image_layers parent_of_kept rmi_unless_kept on_exit manifest_image cleanup_unmapped
              plugin_image_ref plugin_build_ref plugin_sys_ref plugin_bod_ref stale_plugin_ids claude_code_dir_ok
              cleanup_podman manifest_parents unmap_projects plugin_go_live write_project_images in_image
-             parents_unknown)
+             parents_unknown rmi_refused_hint on_signal)
 : >"$TMP/setup.sh"
 missing=()
 for f in "${SETUP_FUNCS[@]}"; do
@@ -72,7 +72,7 @@ for f in "${SETUP_FUNCS[@]}"; do
   cat "$TMP/fn" >>"$TMP/setup.sh"
 done
 for v in PLUGIN_NAME_RE PLUGIN_IMAGE_PREFIX WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB \
-         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT; do
+         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT FACTS_TIMEOUT; do
   var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v")
 done
 # The base Containerfile: setup's heredoc written to $ctx/Containerfile that starts with
@@ -484,6 +484,13 @@ okvariant link-odd-name "ln -s /usr/bin/git \"opt/hello/\$(printf 'a\\nb')\"" \
 # GF-2 item 2: run-time-only targets are fine, directly or after a hop; /run, /dev/shm stay forbidden
 okvariant link-runtime  'for t in /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/stdin /dev/stdout /dev/stderr /dev/fd/3 /proc/self/exe /proc/self/fd/1; do ln -s "$t" "opt/hello/rt-${t//\//_}"; done; ln -s rt-_dev_null opt/hello/hop-null' \
   "! grep -q '^lnk ' \"\$TMP/f-link-runtime-\${FSH##*/}.out\""
+# GF-3 item 2: only the exact run-time strings; '.'/'..' or other /proc/self paths are resolved normally
+variant link-pself-root 'ln -s /proc/self/root/tmp/h/x opt/hello/pr'          "$OUTMSG: /opt/hello/pr -> /proc/self/root/tmp/h/x"
+variant link-pself-up   'ln -s /proc/self/../../tmp/h/x opt/hello/pu'         "$OUTMSG: /opt/hello/pu -> /proc/self/../../tmp/h/x"
+variant link-pself-cwd  'ln -s /proc/self/cwd opt/hello/pc'                   "$OUTMSG: /opt/hello/pc -> /proc/self/cwd"
+variant link-devfd-up   'ln -s /dev/fd/../../tmp/x opt/hello/fu'              'symlink dangles (its target is not in the image): /opt/hello/fu -> /dev/fd/../../tmp/x'
+variant link-devfd-name 'ln -s /dev/fd/1x opt/hello/fx'                       'symlink dangles (its target is not in the image): /opt/hello/fx -> /dev/fd/1x'
+variant link-pself-fdx  'ln -s /proc/self/fd/ opt/hello/pf'                   "$OUTMSG: /opt/hello/pf -> /proc/self/fd/"
 variant link-devshm     'ln -s /dev/shm/x opt/hello/shm'                      "$OUTMSG: /opt/hello/shm -> /dev/shm/x"
 variant link-run        'ln -s /run/user/1000/x opt/hello/run'                "$OUTMSG: /opt/hello/run -> /run/user/1000/x"
 variant link-proc-other 'ln -s /proc/1/root opt/hello/p1'                     "$OUTMSG: /opt/hello/p1 -> /proc/1/root"
@@ -702,7 +709,28 @@ check "on_exit (FC): closed stdout/stderr – unmount first, all untags and rmi 
 check "on_exit (FC): every podman call of the cleanup (unmount, untag, inspect, rmi) has the time limit" "$TMP/oeclosed.raw" eval \
   "[[ -s '$TMP/oeclosed.raw' ]] && ! grep -v '^timeout --kill-after=30 120 podman ' '$TMP/oeclosed.raw' && grep -q ' podman image inspect ' '$TMP/oeclosed.raw'"
 check "on_exit (FC): set +e and trap '' PIPE first, messages to stderr" - eval \
-  "extract '$SETUP' on_exit | sed -n 3p | grep -qxF \"  set +e; trap '' PIPE\" && extract '$SETUP' on_exit | grep -qF 'rmi_unless_kept \"\$t\" \"build image\" >&2 || true'"
+  "extract '$SETUP' on_exit | sed -n 3p | grep -qF \"  set +e; trap '' PIPE INT HUP\" && extract '$SETUP' on_exit | grep -qF 'rmi_unless_kept \"\$t\" \"build image\" >&2 || true'"
+# GF-3 item 1: Ctrl-C while setup waits for a child that ignores it and exits 0 (bash's cooperative
+# exit would carry on): on_signal aborts with 130 once the child ended, on_exit runs; a second
+# Ctrl-C during on_exit does not cut it short.
+sigt() {
+  stub; AS_LAYERS=("${LAYERS[@]}"); tmp="" ctx="" snap="" pwork=""; building_tags=(N:p) building_ids=("$I5" "$I7"); proj_image=() base_id=$IB facts_iid=""
+  AS_OUT=("podman rmi $I5=")
+  as_claude_orig=$(declare -f as_claude)
+  eval "${as_claude_orig/as_claude/as_claude_real}"
+  as_claude() { if [[ "$*" == *"podman rmi $I5" ]]; then kill -INT "$BASHPID"; fi; as_claude_real "$@"; }
+  trap on_exit EXIT; trap on_signal INT TERM HUP
+  bash -c 'trap "" INT; kill -INT "$1"; sleep 0.3; exit 0' _ "$BASHPID"
+  echo "CONTINUED"
+}
+run "$TMP/sig" sigt
+check "Ctrl-C (GF-3): child ignores it and exits 0 -> setup still aborts with 130, no CONTINUED, on_exit ran fully" "$TMP/sig" eval \
+  "[[ \$rc == 130 ]] && has '$TMP/sig' '✗ interrupted' && ! has '$TMP/sig' CONTINUED \
+   && grep -qxF 'podman untag N:p N:p' '$TMP/aslog' && grep -qxF 'podman rmi $I5' '$TMP/aslog' && grep -qxF 'podman rmi $I7' '$TMP/aslog'"
+check "Ctrl-C (GF-3): the trap is set right after 'set -euo pipefail', before any other command" - eval \
+  "l1=\$(grep -nx 'set -euo pipefail   # abort immediately on any error instead of carrying on' '$SETUP' | cut -d: -f1); \
+   l2=\$(grep -nx 'trap on_signal INT TERM HUP' '$SETUP' | cut -d: -f1); \
+   [[ -n \$l1 && -n \$l2 ]] && (( l2 > l1 && l2 - l1 < 12 )) && ! sed -n \"\$((l1 + 1)),\$((l2 - 1))p\" '$SETUP' | grep -v '^#' | grep -qv '^on_signal() {'"
 # FD: EQUAL layer lists are not a parent (only a strict prefix is)
 oeeq() { stub; AS_LAYERS=("${LAYERS[@]}" "$I4=L0 L1 L2"); tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=("$I4")
          proj_image=([live]=$I6) base_id=$IB; on_exit; echo "--"; cat "$TMP/aslog"; }
@@ -713,9 +741,19 @@ oe6() { stub; AS_LAYERS=("${LAYERS[@]}"); AS_RC=("podman rmi $I5=1" "podman rmi 
         AS_ERR=("podman rmi $I5=Error: image has dependent child images\n" "podman rmi $I7=Error: image is in use by a container\n")
         tmp="" ctx="" snap="" pwork=""; building_tags=() building_ids=("$I5" "$I7"); proj_image=() base_id=$IB; on_exit; }
 run "$TMP/oe6" oe6
-check "rmi: podman's error line shown; no 'later' hint for an image with children, one for an image in use" "$TMP/oe6" eval \
+check "rmi: podman's error line shown; no hint for an image with children; a container hint for one in use" "$TMP/oe6" eval \
   "has '$TMP/oe6' 'podman: Error: image has dependent child images' && ! has '$TMP/oe6' 'later: sudo -u claude podman rmi $I5' \
-   && has '$TMP/oe6' 'podman: Error: image is in use by a container' && has '$TMP/oe6' 'later: sudo -u claude podman rmi $I7'"
+   && has '$TMP/oe6' 'podman: Error: image is in use by a container' && ! has '$TMP/oe6' 'later: sudo -u claude podman rmi $I7' \
+   && has '$TMP/oe6' 'held by a container: sudo -u claude podman ps -a --external --filter ancestor=$I7'"
+# GF-3 item 4: podman's real wording (HOST-EVIDENCE-2) names the container -> its ID and the commands
+CTR=$(printf 'c%.0s' {1..64})
+rhint() { T; U=claude; rmi_refused_hint "$I7" "Error: image used by $CTR: image is in use by a container: consider listing external containers and force-removing image"
+          echo "--"; rmi_refused_hint "$I5" "Error: something else"; }
+run "$TMP/rhint" rhint
+check "rmi (GF-3): refused by a container -> container ID, ps --external and rm commands, no bare 'later' hint" "$TMP/rhint" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/rhint' 'held by container cccccccccccc: sudo -u claude podman ps -a --external --filter id=$CTR' \
+   && has '$TMP/rhint' 'only if it is not a running session: sudo -u claude podman rm $CTR && sudo -u claude podman rmi $I7' \
+   && ! has '$TMP/rhint' 'later: sudo -u claude podman rmi $I7' && has '$TMP/rhint' 'later: sudo -u claude podman rmi $I5'"
 # unmapped projects: untag by ID and name, rmi unless kept, record archived (not deleted)
 um() {
   stub; PROJECT_MANIFESTS=$TMP/pm; mkdir -p "$PROJECT_MANIFESTS"
@@ -838,7 +876,8 @@ check "in_image (FK): --timeout goes to podman run; without it none" "$TMP/ini" 
 # GF-2 item 1: --foreground only for podman_build; diff and facts run with a plain timeout
 check "GF-2: --foreground only in podman_build, not on the diff or the facts run" - eval \
   "[[ \$(grep -c 'timeout --foreground' '$SETUP') == 1 ]] && grep -qF 'as_claude timeout --foreground --kill-after=\"\$BUILD_KILL_AFTER\"' '$SETUP' \
-   && grep -qF 'Ctrl-C during these two checks takes effect when they end' '$SETUP' && grep -qF 'Ctrl-C during these two checks takes effect when they end' '$HERE/../README.md'"
+   && grep -qF 'a Ctrl-C during these two checks does not reach them – setup aborts (on_signal, 130)' '$SETUP' \
+   && grep -qF 'not reach them: setup aborts (exit 130, with its cleanup) when they end' '$HERE/../README.md'"
 # GF-2 item 6: an old record without bodies:/sys: -> notice, no parent rmi
 run "$TMP/gl-old" golive old
 check "go-live (GF-2): record from an older setup -> 'parents unknown' notice, only the old final removed" "$TMP/gl-old" eval \
@@ -899,7 +938,7 @@ check "step7: podman diff (by ID, with a time limit) -> bodies_diff_ok before th
   "l1=\$(lineof '$S7' 'as_claude timeout --kill-after=\"\$CHECK_KILL_AFTER\" \"\$CHECK_TIMEOUT\" podman diff \"\$bod_id\" \"\$sys_id\"'); l2=\$(lineof '$S7' 'bodies_diff_ok \"\${plist[@]}\"'); \
    l3=\$(lineof '$S7' 'podman_build \"\$pnew\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
 check "step7: mounted-image checks via podman unshare, validated by image_facts_ok" "$S7" eval \
-  "grep -qF 'as_claude timeout --kill-after=\"\$CHECK_KILL_AFTER\" \"\$CHECK_TIMEOUT\" podman unshare /bin/sh -c \"\$(image_facts_sh)\" _ \"\${fargs[@]}\"' '$S7' \
+  "grep -qF 'as_claude timeout --kill-after=\"\$CHECK_KILL_AFTER\" \"\$FACTS_TIMEOUT\" podman unshare /bin/sh -c \"\$(image_facts_sh)\" _ \"\${fargs[@]}\"' '$S7' \
    && grep -qF 'image_facts_ok \"\${plist[@]}\"' '$S7' && grep -qF 'FACT_CPATHS=(\"\${BODIES_C_PATHS[@]}\")' '$S7'"
 check "step7: in_image only for claude --version (no in_image_root left)" - eval \
   "! grep -q 'in_image_root' '$SETUP' && [[ \$(grep -c 'in_image .*\"\$iid\"' '$S7') == 1 ]] \

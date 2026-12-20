@@ -43,11 +43,11 @@
 #    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
 #  Image plugins (step 7) the same way, from the reviewed copy's plugins/ – only those you use.
 #  Plugin builds are trusted like root code: review a plugin and what it downloads. (Step 7 was
-#  host-tested 2026-12-19 on 612649b, before the gate fixes – three-image build, allowlist abort,
-#  cached re-run, unmapped cleanup; the gate fixes (appended PATH, collision/link/mode/.plugin checks,
-#  unmap after the loop, go-live order, on_exit) are mock-tested only; NOT exercised: rmi of an image
-#  in use, parent removal, unmount after a timeout, a real toolchain plugin; sessions do not use
-#  plugin images yet, T7b):
+#  host-tested 2026-12-19/20: 612649b and 3acd83e – three-image build, appended PATH, all image checks
+#  without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update with
+#  parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive; NOT
+#  exercised: Ctrl-C during the checks, a timed-out facts run, the --foreground build kill, a real
+#  toolchain plugin; sessions do not use plugin images yet, T7b):
 #    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
 #    cmp <(git show HEAD:plugins/<name>.plugin) /etc/claude-box/plugins/<name>.plugin
 #  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
@@ -88,6 +88,13 @@
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
 # =============================================================================
 set -euo pipefail   # abort immediately on any error instead of carrying on
+# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit, set further down) then cleans up.
+# Without this, bash's cooperative exit lets setup CONTINUE after a Ctrl-C whenever the child it
+# waits for was not killed by the signal itself (e.g. 'timeout' without --foreground, which keeps
+# its own process group, or a command that catches SIGINT and exits 0). With the trap, bash runs
+# on_signal as soon as that child has ended.
+on_signal() { trap '' INT; echo "✗ interrupted" >&2 || true; exit 130; }
+trap on_signal INT TERM HUP
 
 # Setup runs as root. Enforce a fixed, root-only-writable search path
 # BEFORE the first command is called (step 0 also uses find/stat/dirname).
@@ -117,7 +124,8 @@ PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (plugin_image_ref)
 VERIFY_TIMEOUT=1800                   # seconds one plugin's verify run may take
 BUILD_TIMEOUT=7200                    # seconds one 'podman build' may take (each of them)
-CHECK_TIMEOUT=900                     # seconds 'podman diff' and the mounted-image checks may take
+CHECK_TIMEOUT=900                     # seconds 'podman diff' of the bodies may take
+FACTS_TIMEOUT=3600                    # seconds the checks on the mounted final image may take (they read every file below /opt)
 CLEANUP_TIMEOUT=120                   # seconds one podman call of the cleanup (untag, inspect, rmi, unmount) may take
 BUILD_KILL_AFTER=60                   # grace (s) after the build's time limit before timeout sends SIGKILL
 CHECK_KILL_AFTER=30                   # the same for the diff, the mounted-image checks and the cleanup calls
@@ -350,11 +358,11 @@ podman_build() {  # podman_build WHAT BUILD-ARG…
 # with the system (dead wrappers: the system's comes first) and names two plugins' @path share. The
 # diff is podman's (layer metadata: paths, change kinds), not a content hash: it catches accidental
 # and undeclared writes; it is not a malware scan – the content of /opt is not inspected.
-# STATUS: host-tested 2026-12-19 on 612649b, before the gate fixes (three-image build, allowlist
-# abort, cached re-run, unmapped cleanup); the gate fixes (appended PATH, collision/link/mode/.plugin
-# checks, unmap after the loop, go-live order, on_exit) are mock-tested only; NOT exercised: rmi of
-# an image in use, parent removal, unmount after a timeout, a real toolchain plugin. The podman-free
-# parts are covered by tests/plugin-mock.sh.
+# STATUS: host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended PATH, all image
+# checks without false abort on hello, allowlist/link/text/collision aborts, cached re-run, --update
+# with parent removal, rmi refusal of an image in use, plain-timeout group kill, unmap/archive); NOT
+# exercised: Ctrl-C during the checks, a timed-out facts run, the --foreground build kill, a real
+# toolchain plugin. The podman-free parts are covered by tests/plugin-mock.sh.
 # Same check as 'start' (byte-identical copy): a root-owned file/folder nobody else can write,
 # no symlink.
 root_policy() {
@@ -779,8 +787,10 @@ bodies_diff_ok() {
 # inside the mount (never with the host's resolution, never out of the mount: '..' stops at its
 # root, absolute targets start at it), and prints only links that resolve through /tmp, /var/tmp,
 # /home, /root, /work, /run, /dev/shm, /proc or /sys, dangle, or take more than 40 hops. Absolute
-# targets that exist only at run time are fine: /dev/null, /dev/zero, /dev/full, /dev/random,
-# /dev/urandom, /dev/tty, /dev/stdin, /dev/stdout, /dev/stderr, /dev/fd/*, /proc/self/*.
+# targets that exist only at run time are fine – exactly these strings: /dev/null, /dev/zero,
+# /dev/full, /dev/random, /dev/urandom, /dev/tty, /dev/stdin, /dev/stdout, /dev/stderr,
+# /dev/fd/<digits>, /proc/self/fd/<digits>, /proc/self/exe (anything else, incl. '.' or '..'
+# segments, is resolved like any target).
 # The text scan (hchk) lists regular files below the same places that name the discarded build
 # HOME ('/tmp/h/'); binary files are skipped (grep -I), no symlink is followed (find -P -type f), and
 # the reviewed /opt/<name>/.plugin files (hashed instead) are not scanned.
@@ -852,8 +862,12 @@ forbidden() {
   return 1; }
 runtime() {
   case $1 in /dev/null|/dev/zero|/dev/full|/dev/random|/dev/urandom|/dev/tty|/dev/stdin|/dev/stdout|/dev/stderr) return 0 ;;
-             /dev/fd/*|/proc/self/*) return 0 ;; esac
-  return 1; }
+             /proc/self/exe) return 0 ;;
+             /dev/fd/*) _d=${1#/dev/fd/} ;;
+             /proc/self/fd/*) _d=${1#/proc/self/fd/} ;;
+             *) return 1 ;; esac
+  case $_d in ""|*[!0-9]*) return 1 ;; esac
+  return 0; }
 rdl() { RL=$(readlink -- "$1" && echo x) || return 1; RL=${RL%x}; RL=${RL%"$nl"}; }
 for L; do
   rdl "$L" || exit 1
@@ -1236,8 +1250,10 @@ check_4e
 
 # Image removal (step 7) works on IDs, never on names: the KEEP set is every ID in $PROJECT_IMAGES
 # (proj_image) and the base image (base_id). A cached rebuild can give a build the ID of a live
-# image – that ID is then kept. 'rmi' WITHOUT --force: podman refuses an image in use (ASSUMPTION,
-# not measured). Every podman call here has a time limit (CLEANUP_TIMEOUT): on_exit uses them too.
+# image – that ID is then kept. 'rmi' WITHOUT --force: podman refuses an image in use by a container
+# (measured on the host 2026-12-20, HOST-EVIDENCE-2: "image is in use by a container", rc 2), and the
+# untagged parents of a removed image go with it ("already removed" on the host). Every podman call
+# here has a time limit (CLEANUP_TIMEOUT): on_exit uses them too.
 declare -A proj_image=()
 base_id=""
 # cleanup_podman ARG… – one podman call of the cleanup, as claude, with the time limit
@@ -1305,8 +1321,28 @@ rmi_unless_kept() {
   else
     RMI_RESULT=refused
     echo "  ! $what ${id:0:12} not removed – podman: $(podman_err_line "$err")"
-    # an image with children goes with its last child – no manual step (ASSUMPTION, not measured)
-    if [[ ${err,,} != *child* && ${err,,} != *dependent* ]]; then echo "    later: sudo -u $U podman rmi $id"; fi
+    rmi_refused_hint "$id" "$err"
+  fi
+  return 0
+}
+# rmi_refused_hint ID ERR – what to do about a refused rmi. A container (also a stopped one, or a
+# leftover build container that only 'ps --external' shows) holds the image: name it and the
+# commands to look at and remove it – removing it is a decision (a running session uses its image).
+# An image with children goes with its last child – no manual step (wording from memory). Else:
+# try again later.
+rmi_refused_hint() {
+  local id=$1 err=${2,,} ctr=""
+  if [[ $err == *container* ]]; then
+    if [[ $err =~ used\ by\ ([0-9a-f]{12,64}) ]]; then ctr=${BASH_REMATCH[1]}; fi
+    if [[ -n $ctr ]]; then
+      echo "    held by container ${ctr:0:12}: sudo -u $U podman ps -a --external --filter id=$ctr"
+      echo "    only if it is not a running session: sudo -u $U podman rm $ctr && sudo -u $U podman rmi $id"
+    else
+      echo "    held by a container: sudo -u $U podman ps -a --external --filter ancestor=$id"
+      echo "    only if it is not a running session: sudo -u $U podman rm <container> && sudo -u $U podman rmi $id"
+    fi
+  elif [[ $err != *child* && $err != *dependent* ]]; then
+    echo "    later: sudo -u $U podman rmi $id"
   fi
   return 0
 }
@@ -1322,7 +1358,7 @@ building_ids=()    # … and the IDs read so far (child first)
 facts_iid=""       # step 7: the image a facts run (podman image mount) is working on, until it ended
 on_exit() {
   local t
-  set +e; trap '' PIPE
+  set +e; trap '' PIPE INT HUP   # no second Ctrl-C (or hangup) cuts the cleanup short
   if [[ -n ${facts_iid:-} ]]; then cleanup_podman unshare podman image unmount "$facts_iid" >/dev/null 2>&1 || true; fi
   for t in "${building_tags[@]}"; do cleanup_podman untag "$t" "$t" >/dev/null 2>&1 || true; done
   for t in "${building_ids[@]}"; do rmi_unless_kept "$t" "build image" >&2 || true; done
@@ -2374,9 +2410,9 @@ unmap_projects() {
 # then it gets its name, the build names go, the record and $PROJECT_IMAGES are written – only then
 # are the build names forgotten (until then on_exit untags them). Last, the project's previous
 # image and its bodies and sys images (from the old record; child first – only when the record
-# names them) are removed unless kept. rmi WITHOUT --force; ASSUMPTION (not measured): podman
-# refuses to remove an image a running session uses – it then stays, untagged, and the hint names
-# exactly this ID.
+# names them) are removed unless kept. rmi WITHOUT --force: podman refuses to remove an image a
+# container uses (measured, HOST-EVIDENCE-2) – a running session's image then stays, untagged, and
+# the hint names exactly this ID and the container.
 plugin_go_live() {
   local old oid otag oldtag="" obod="" osys="" pknown=0
   old=${proj_image[$proj]-}
@@ -2494,8 +2530,9 @@ for proj in "${PROJECTS[@]}"; do
   # 'podman diff BODIES SYS': what BODIES has relative to SYS (measured on the host, HOST-EVIDENCE)
   # No --foreground for this and the facts run (only podman_build has it): plain timeout signals
   # its whole process group on the time limit, so no child (podman's sh/find) outlives it holding the
-  # mount. The price: Ctrl-C during these two checks takes effect when they end (at most
-  # CHECK_TIMEOUT s). (ASSUMPTION: coreutils timeout semantics from memory, not measured.)
+  # mount (group kill measured on the host for a sh child, HOST-EVIDENCE-2; not for podman unshare).
+  # The price: a Ctrl-C during these two checks does not reach them – setup aborts (on_signal, 130)
+  # when they end, at most CHECK_TIMEOUT / FACTS_TIMEOUT s later.
   bdiff=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$CHECK_TIMEOUT" podman diff "$bod_id" "$sys_id") \
     || abort "7 ✗ ABORT: project '$proj': 'podman diff' of the bodies ($pbod against $psys) failed or timed out – not used"
   [[ -n $bdiff ]] || abort "7 ✗ ABORT: project '$proj': 'podman diff' of the bodies is empty (expected at least /opt/<name>) – not used"
@@ -2523,7 +2560,7 @@ for proj in "${PROJECTS[@]}"; do
   fa=$(image_facts_args "$iid" "${plist[@]}") || abort "7 ✗ ABORT: project '$proj': invalid arguments for the image checks (a changed path with unexpected characters?)"
   mapfile -t fargs <<< "$fa"
   facts_iid=$iid
-  facts=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$CHECK_TIMEOUT" podman unshare /bin/sh -c "$(image_facts_sh)" _ "${fargs[@]}") \
+  facts=$(as_claude timeout --kill-after="$CHECK_KILL_AFTER" "$FACTS_TIMEOUT" podman unshare /bin/sh -c "$(image_facts_sh)" _ "${fargs[@]}") \
     || { cleanup_podman unshare podman image unmount "$iid" >/dev/null 2>&1 || true   # a killed run skips its trap
          facts_iid=""
          mapfile -t flines <<< "${facts:-(no output)}"

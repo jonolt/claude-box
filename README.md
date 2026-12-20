@@ -216,8 +216,10 @@ folder outside `/opt/<name>` is still a real folder owned by root with mode 755 
 1777), each `/opt/<name>/.plugin` is the reviewed plugin file (its sha256), no setuid/setgid file
 below `/opt` or a `@writes` path, no symlink below `/opt` or a `@writes` path resolves (inside the
 image) into `/tmp`, `/var/tmp`, `/home`, `/root`, `/work`, `/run`, `/dev/shm`, `/proc` or `/sys` or
-dangles (targets that exist only at run time are fine: `/dev/null`, `/dev/zero`, `/dev/full`,
-`/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/std{in,out,err}`, `/dev/fd/*`, `/proc/self/*`), no
+dangles (targets that exist only at run time are fine – exactly `/dev/null`, `/dev/zero`,
+`/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/std{in,out,err}`, `/dev/fd/<digits>`,
+`/proc/self/fd/<digits>` and `/proc/self/exe` as absolute targets; anything else, e.g.
+`/proc/self/root/…` or a path with `..`, is resolved like any target), no
 text file there names the discarded build HOME `/tmp/h/` (binary files and the `.plugin` files are
 not scanned), every `@path` folder exists, user and
 group `box` are 1000, no name in a plugin's `@path` folder is also in `/usr/bin`, `/usr/sbin` or
@@ -238,19 +240,27 @@ download baseline). If the tag cannot be removed or podman refuses to remove the
 record stays (the image ID is printed) and the next run tries again. A missing
 `/etc/claude-box/project-plugins` unmaps nothing (a notice); to unmap every project, leave it empty.
 When a project's image is replaced, the previous image and its sys/bodies images go the same way.
+If podman refuses because a container uses the image (also a stopped or leftover build container),
+setup names the container and prints `sudo -u claude podman ps -a --external --filter id=<ctr>` and
+`sudo -u claude podman rm <ctr>` – run the latter only if it is not a running session.
 The sys/bodies images are removed only when the record names them: a record written by an older
 setup has no `bodies:`/`sys:` lines – then setup prints "parents of <id> unknown" and leaves them
 (find them with `sudo -u claude podman images -a`). A low-disk abort also lists the images of
 projects no longer mapped (they are removed only at the end of a successful run).
 
-The diff and the mounted-image checks have a time limit (`CHECK_TIMEOUT`, 900 s) that stops their
-whole process group; Ctrl-C during these two checks takes effect when they end.
+The diff and the mounted-image checks have time limits (`CHECK_TIMEOUT`, 900 s, and
+`FACTS_TIMEOUT`, 3600 s) that stop their whole process group. A Ctrl-C during these two checks does
+not reach them: setup aborts (exit 130, with its cleanup) when they end – at most the time limit
+later. A Ctrl-C anywhere else aborts the same way; a second Ctrl-C during the cleanup is ignored.
 
 **Writing a toolchain plugin** (e.g. NCS, ESP-IDF):
 
 - `HOME=/tmp/h` is **discarded** after the build (`/tmp` and `/var/tmp` are emptied). Point every
   installer at `/opt/<name>` inside the build body – e.g. `IDF_TOOLS_PATH`, `UV_PYTHON_INSTALL_DIR`,
-  `CARGO_HOME` – or links into the home dangle and the image checks stop the build.
+  `CARGO_HOME` – or links into the home resolve into `/tmp` and the image checks stop the build.
+- Download into a temp folder that is not the HOME (e.g. `/tmp/dl`), not into `/tmp/h`: installers
+  record where a file came from (pip's `direct_url.json` names `file:///tmp/h/x.whl`), and any text
+  file naming `/tmp/h/` below `/opt/<name>` or a `@writes` path stops the build.
 - `@depends` only orders the builds: a later plugin's build does not get an earlier plugin's
   `@path` or `@env` (those are the image's last lines). Call its tools by absolute path
   (`/opt/<other>/bin/…`).
@@ -285,14 +295,15 @@ see Known gaps for the test status. T7b must:
 - CPU and persistent-disk quotas are not yet enforced.
 - Egress is hostname-allowlisted at the proxy; network-layer (nftables) enforcement is planned.
 - No runtime/adversarial integration test suite yet.
-- Image plugins (T7a): host-tested 2026-12-19 on 612649b, before the gate fixes (three-image
-  build, allowlist abort, cached re-run, unmapped cleanup); the gate fixes (appended PATH,
-  collision/link/mode/`.plugin` checks, unmap after the loop, go-live order, on_exit) are
-  mock-tested only; NOT exercised: rmi of an image in use, parent removal, unmount after a
-  timeout, a real toolchain plugin. Sessions do not use plugin images yet (T7b). The podman-free
-  parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a heuristic; Ctrl-C
-  during a verify run; whether projects share `claude-box-home`; start-side checks (T7b); podman's
-  tag semantics (tag move, `untag` without names, `rmi` of an image in use) are unmeasured.
+- Image plugins (T7a): host-tested 2026-12-19/20: 612649b and 3acd83e (three-image build, appended
+  PATH, all image checks without false abort on hello, allowlist/link/text/collision aborts, cached
+  re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
+  unmap/archive); NOT exercised: Ctrl-C during the checks, a timed-out facts run, the
+  `--foreground` build kill, a real toolchain plugin. Sessions do not use plugin images yet (T7b).
+  The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
+  heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
+  (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
+  start-side checks (T7b); podman's tag move and `untag` without names are unmeasured.
 
 
 ## Reviewing this repo
