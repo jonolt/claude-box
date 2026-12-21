@@ -427,7 +427,7 @@ echo "== (f) skipped entries: notice once, listed in the session file"
 f1() { S; trusted; conf f1 "$NRF" "$ESP"; load_serial_ids "$CONF/usb-serial"
        match_serial "$MB"; echo "SKIPPED ${serial_skipped[*]}"; match_serial "$MB" quiet; echo "SKIPPED2 ${serial_skipped[*]}"
        # session_md with the values start would have; only the serial part is checked
-       box_wipe=1 recover=0 first=1 PROXY_IP=10.89.99.2 image_id=0123456789abcdef IMAGE=localhost/claude-box
+       box_wipe=1 recover=0 first=1 PROXY_IP=10.89.99.2 image_id=0123456789abcdef IMAGE=localhost/claude-box image_name=localhost/claude-box
        MEMORY=4g PIDS=512 project= WORK_SIZE=2g inbox_mount=() forwards=() team= usb=0 serial=1
        serial_nodes=(/dev/ttyACM0)
        session_md >"$TMP/f1.md"; }

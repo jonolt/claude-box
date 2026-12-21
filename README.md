@@ -291,17 +291,24 @@ may not show up – the check catches accidents, not concealment. What a
 plugin puts below `/opt/<name>` (or at a declared `@writes` path) is not inspected, and `@apt`
 packages are trusted like the base image's.
 
-**Not used by sessions yet:** `claude-box-start` does not read `project-images` so far – every
-session still runs the base image. Running a project in its plugin image is the next step (T7b);
-see Known gaps for the test status. T7b must:
+**Sessions in the plugin image (T7b):** `claude-box-start PROJECT` runs a project listed in
+`project-images` in exactly that image, by ID:
 
-- read `project-images` with the same root-owned-file check setup uses (`root_policy`);
-- run the project's image by ID, and fail hard when the ID is missing (no silent fallback to the
-  base image);
-- **refuse** a plugin image whose `claude-box.pins` label differs from the base image's (not
-  rebuilt since a pin bump: run `sudo claude-box-setup`);
-- decide whether projects keep sharing the one `claude-box-home` volume – and re-gate M2 (plugin
-  trust) with that decision.
+- `project-images` and `project-plugins` are read only if root alone can change them
+  (`root_policy`, as in setup); otherwise start aborts;
+- a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
+  built yet, or its last build/verify failed) does **not** start – no silent fallback to the base
+  image. Build it (`sudo claude-box-setup --plugins-only`) or remove its line;
+- the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
+- a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
+  pin bump) is **refused** – run `sudo claude-box-setup --plugins-only`;
+- a project with no line in either file, and a session without a project, run the base image;
+- start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
+  facts name it.
+
+Open: projects still share the one `claude-box-home` volume (wiped at every start except the
+login, as before); whether plugin projects get their own home – and re-gating M2 (plugin trust)
+with that decision – is not decided yet.
 
 ## Known gaps
 
@@ -313,11 +320,11 @@ see Known gaps for the test status. T7b must:
   re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
   unmap/archive, a real Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT
   exercised: a timed-out facts run, the `--foreground` build kill, a real toolchain plugin.
-  Sessions do not use plugin images yet (T7b).
+  T7b (sessions in the plugin image) is covered by the mock test only, not host-tested.
   The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
   heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
   (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
-  start-side checks (T7b); podman's tag move and `untag` without names are unmeasured.
+  start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
 
 
 ## Reviewing this repo

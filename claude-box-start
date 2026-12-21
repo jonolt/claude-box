@@ -92,6 +92,8 @@ IMAGE=localhost/claude-box            # name of the container image
 PROXY_IMAGE=localhost/claude-box-proxy  # image for the network filter (proxy)
 PROXY=claude-box-proxy                # name of the proxy container
 CONF=/etc/claude-box                  # proxy settings (only root may change them)
+PROJECT_PLUGINS=$CONF/project-plugins # project → plugins (root edits it; setup step 7)
+PROJECT_IMAGES=$CONF/project-images   # project → verified plugin image ID (setup step 7 writes it)
 WORK_ROOT=/srv/claude-work            # shared working directory (setup step 4b)
 INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (setup step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name (only for the notice below)
@@ -134,6 +136,44 @@ root_policy() {
   local kind=$1 p=$2
   [[ ! -L $p && -r $p && $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
     && { [[ $kind == f && -f $p ]] || [[ $kind == d && -d $p ]]; }
+}
+
+# T7b: which image a project runs in. Setup step 7 writes $PROJECT_IMAGES ("project: <64 hex>",
+# only after the image passed its checks and every plugin's verify) from the mapping
+# $PROJECT_PLUGINS ("project: plugin …", root edits it). Both are used only if root alone can
+# change them (root_policy, as in setup's read_project_images / plugins_snapshot).
+# project_image_entry PROJECT – sets proj_iid to the project's verified image ID, or empty = the
+# base image. (Sets a variable instead of printing: abort must not run in a $(…) subshell.)
+# Aborts (never a silent fallback to the base image) when a file fails root_policy, or when
+# the project is mapped to plugins but has no verified image (not built yet, or its build failed).
+project_image_entry() {
+  local proj=$1 line id=""
+  proj_iid=""
+  [[ -n $proj ]] || return 0
+  if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]]; then
+    root_policy f "$PROJECT_IMAGES" \
+      || abort "✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink)" \
+               "nothing started – check it, then: sudo claude-box-setup --plugins-only"
+    # '|| [[ -n $line ]]': a last line without a newline counts too; the first entry wins (setup writes one)
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ && ${BASH_REMATCH[1]} == "$proj" ]]; then
+        id=${BASH_REMATCH[2]}; break
+      fi
+    done < "$PROJECT_IMAGES"
+  fi
+  if [[ -z $id && ( -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ) ]]; then
+    root_policy f "$PROJECT_PLUGINS" \
+      || abort "✗ ABORT: $PROJECT_PLUGINS is not a root-owned file nobody else can write (or a symlink)" \
+               "nothing started – check it, then: sudo claude-box-setup --plugins-only"
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+      [[ ${line%%:*} == "$proj" && $line == *:* ]] \
+        && abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
+                 "in $PROJECT_IMAGES (not built yet, or its last build or verify failed) – nothing started" \
+                 "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)"
+    done < "$PROJECT_PLUGINS"
+  fi
+  proj_iid=$id
 }
 
 # Lines of a settings file without comments and blank lines (empty is not an error)
@@ -628,6 +668,26 @@ as_claude podman image exists "$IMAGE" || setup_missing "Image $IMAGE is missing
 # exactly the same image, and the session file names it – a rebuild in between cannot swap it.
 image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id =~ ^[0-9a-f]{64}$ ]] \
   || abort "✗ ABORT: cannot read the ID of image $IMAGE"
+# T7b: a project with plugins runs in its verified plugin image, by the ID setup recorded – never
+# by name, never the base image instead. It must still exist under exactly that ID and carry the
+# base image's pins (Debian, Claude Code version, installer): an image built before a pin bump
+# (setup --update) is refused until setup rebuilt it.
+image_name=$IMAGE
+project_image_entry "$project"
+if [[ -n $proj_iid ]]; then
+  base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id" 2>/dev/null) \
+    && [[ -n $base_pins ]] || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label – rebuild it: sudo claude-box-setup"
+  piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid" 2>/dev/null) && [[ $piid == "$proj_iid" ]] \
+    || abort "✗ ABORT: project '$project': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing" \
+             "nothing started (no fallback to the base image) – rebuild it: sudo claude-box-setup --plugins-only"
+  ppins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$proj_iid" 2>/dev/null) || ppins=""
+  [[ $ppins == "$base_pins" ]] \
+    || abort "✗ ABORT: project '$project': its plugin image ${proj_iid:0:12} was built with other pins than the base image" \
+             "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
+             "nothing started – rebuild it: sudo claude-box-setup --plugins-only"
+  image_id=$proj_iid image_name="plugin image of project $project"
+  echo "Image: ${image_id:0:12} ($image_name, verified by setup)"
+fi
 # --team needs the image's empty mountpoints (the system in the container is read-only)
 if [[ -n $team ]]; then
   [[ $(as_claude podman image inspect -f '{{index .Config.Labels "claude-box.team-mounts"}}' "$image_id" 2>/dev/null) == 1 ]] \
@@ -1195,7 +1255,7 @@ session_md() {
     "" \
     "- You run in a rootless Podman container (claude-box): no capabilities, read-only system," \
     "  network only through the filtering proxy http://$PROXY_IP:8888 (allowed domains only)." \
-    "- Started: $(date '+%Y-%m-%d %H:%M %z') · image ${image_id:0:12} ($IMAGE)" \
+    "- Started: $(date '+%Y-%m-%d %H:%M %z') · image ${image_id:0:12} ($image_name)" \
     "- Memory limit $MEMORY, at most $PIDS processes."
   if [[ -n $project ]]; then
     printf '%s\n' "- Project: $project – /work is the host folder $WORK_ROOT/$project, shared with the" \

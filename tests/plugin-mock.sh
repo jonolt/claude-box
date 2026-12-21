@@ -1068,6 +1068,73 @@ check "start: podman run ends in \"\$image_id\" /usr/local/bin/claude" "$TMP/run
   "[[ -s '$TMP/run' && \$(tail -1 '$TMP/run') == '  \"\$image_id\" /usr/local/bin/claude' ]]"
 check "start: no session run of bare 'claude'" - eval "! grep -qE '\"\\\$image_id\" claude\$' '$START'"
 
+# ---- 10. T7b: start picks the project's verified plugin image (project_image_entry)
+# root_policy is stubbed (the test cannot create root-owned files): RP_BAD names the one path that fails it
+extract "$START" project_image_entry >"$TMP/pie.sh"
+[[ -s $TMP/pie.sh ]] || { echo "FAIL extract: not found: start:project_image_entry"; exit 1; }
+PIE=$TMP/pie; mkdir -p "$PIE"
+ID1=$(printf 'a%.0s' {1..64}) ID2=$(printf 'b%.0s' {1..64})
+pie() {  # pie PROJECT – runs project_image_entry in a subshell; prints "id=<proj_iid>" or the abort text, sets rc
+  local out
+  out=$( PROJECT_IMAGES=$PIE/images PROJECT_PLUGINS=$PIE/plugins
+         abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+         root_policy() { [[ $2 != "${RP_BAD-}" && -f $2 ]]; }
+         source "$TMP/pie.sh"; project_image_entry "$1"; echo "id=$proj_iid" ) 2>&1
+  rc=$?; printf '%s\n' "$out" >"$PIE/out"
+}
+rm -f "$PIE/images" "$PIE/plugins"; RP_BAD=""
+pie snapdevice
+check "T7b: no files, project -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie ""
+check "T7b: no project -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf '# Generated\nother: %s\nsnapdevice: %s' "$ID1" "$ID2" >"$PIE/images"   # last line without newline
+printf 'other: hello\nsnapdevice: esp-idf\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: mapped project gets its ID (last line without newline)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID2' '$PIE/out'"
+pie other
+check "T7b: the other project gets its own ID" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+pie unmapped
+check "T7b: a project in neither file -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie snap
+check "T7b: no prefix match (snap vs snapdevice)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie 'snapdevic.'
+check "T7b: the name is not a regex (snapdevic. does not match snapdevice)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf 'other: %s\n' "$ID1" >"$PIE/images"
+pie snapdevice
+check "T7b: mapped but no verified image -> abort, no fallback" "$PIE/out" eval \
+  "(( rc == 1 )) && grep -qF 'is mapped to plugins' '$PIE/out' && ! grep -q '^id=' '$PIE/out'"
+printf '# snapdevice: esp-idf\n\n   \nother: hello\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: comment and blank lines in the mapping do not map" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf 'snapdevice: %s\nsnapdevice: %s\n' "$ID1" "$ID2" >"$PIE/images"
+pie snapdevice
+check "T7b: the first entry wins" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+printf 'snapdevice: %s \nsnapdevice: %s\n' "$ID1" "${ID2:0:63}" >"$PIE/images"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: malformed entries (trailing space, short ID) are not used -> abort" "$PIE/out" eval "(( rc == 1 )) && grep -qF 'no verified image' '$PIE/out'"
+printf 'snapdevice: %s\n' "$ID2" >"$PIE/images"; RP_BAD=$PIE/images
+pie snapdevice
+check "T7b: project-images failing root_policy -> abort" "$PIE/out" eval "(( rc == 1 )) && grep -qF 'project-images is not a root-owned file' '$PIE/out' || grep -qF 'images is not a root-owned file' '$PIE/out'"
+rm -f "$PIE/images"; RP_BAD=$PIE/plugins
+pie snapdevice
+check "T7b: project-plugins failing root_policy -> abort" "$PIE/out" eval "(( rc == 1 )) && grep -qF 'plugins is not a root-owned file' '$PIE/out'"
+ln -s "$PIE/plugins" "$PIE/images"; RP_BAD=""
+root_policy_real=$(extract "$START" root_policy)
+( eval "$root_policy_real"; root_policy f "$PIE/images" ) && rp=0 || rp=1
+check "T7b: start's root_policy refuses a symlinked project-images" - eval "(( rp == 1 ))"
+rm -f "$PIE/images"
+# wiring (grep level: podman)
+check "T7b: start checks the plugin image by ID and pins, no fallback" - eval \
+  "grep -qF 'project_image_entry \"\$project\"' '$START' \
+   && grep -qF \"piid=\\\$(as_claude podman image inspect -f '{{.Id}}' \\\"\\\$proj_iid\\\" 2>/dev/null) && [[ \\\$piid == \\\"\\\$proj_iid\\\" ]]\" '$START' \
+   && grep -qF '[[ \$ppins == \"\$base_pins\" ]]' '$START' && grep -qF 'image_id=\$proj_iid' '$START'"
+check "T7b: the plugin image is chosen before the team check and the self-test" - eval \
+  "l1=\$(lineof '$START' 'project_image_entry \"\$project\"'); l2=\$(lineof '$START' '--team: image'); \
+   l3=\$(lineof '$START' '--entrypoint /bin/sh \"\$image_id\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
+check "T7b: setup and start read the same files" - eval \
+  "grep -qx 'PROJECT_IMAGES=\$CONF/project-images.*' '$START' && grep -q '^PROJECT_IMAGES=\$CONF/project-images' '$SETUP' \
+   && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$START' && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$SETUP'"
+
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
