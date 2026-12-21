@@ -1,0 +1,147 @@
+#!/bin/bash
+# @name: esp-idf
+# @version: 1
+# @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
+# @path: /opt/esp-idf/bin
+# @git-safe: /opt/esp-idf/idf
+# @git-safe: /opt/esp-idf/idf/*
+# ---- body ----
+# ESP-IDF for the ESP32-S3 only, with an offline mirror of the USB audio (UAC) components.
+#
+# Layout (everything below /opt/esp-idf, read-only in the image):
+#   idf/       ESP-IDF checkout at $IDF_TAG, submodules included (git-safe: IDF runs git describe)
+#   tools/     IDF_TOOLS_PATH: xtensa-esp-elf GCC/gdb, esp-rom-elfs, the IDF Python venv
+#              (esptool, esp-idf-monitor, idf-component-manager, …); download cache removed
+#   mirror/    partial ESP Component Registry mirror: exactly what selftest/ resolves to
+#              (espressif/usb_device_uac, esp_tinyusb, tinyusb + their dependencies)
+#   selftest/  minimal esp32s3 project depending on usb_device_uac; verify builds it offline
+#   bin/idf          wrapper: the IDF env, then idf.py "$@"   (the only names on PATH: idf, idf-esptool)
+#   bin/idf-esptool  wrapper: the IDF env, then esptool "$@"  (e.g. merge-bin, image-info)
+#   BUILD-INFO       IDF tag + commit, component versions – what this image was built from
+#
+# Run time: the box has no network. idf.py resolves registry dependencies from mirror/ only
+# (IDF_COMPONENT_LOCAL_STORAGE_URL); a dependency that is not in the mirror fails to resolve –
+# add it to SELFTEST_DEPS below and rebuild the image. Caches go to the session home (ccache,
+# component manager cache). Builds write only to the project folder in /work.
+#
+# Trust: build downloads ESP-IDF from github.com (tag pinned below; the commit is recorded in
+# BUILD-INFO – pin it in IDF_COMMIT once you have reviewed it), the toolchains from
+# dl.espressif.com (idf_tools.py checks their sha256 against idf/tools/tools.json), Python packages
+# from PyPI (IDF's constraints file) and components from components.espressif.com.
+
+set -euo pipefail
+P=/opt/esp-idf
+IDF_TAG=v6.1.1
+IDF_COMMIT=""          # empty: take the tag as it is (recorded in BUILD-INFO); set it to pin
+TARGET=esp32s3
+# Registry components to mirror. Ranges are resolved at build time against IDF_TAG.
+SELFTEST_DEPS=(
+  'espressif/usb_device_uac: "*"'
+)
+
+idf_env() {  # the run-time environment, shared by the wrappers' template and verify
+  cat <<'EOF'
+export IDF_PATH=/opt/esp-idf/idf
+export IDF_TOOLS_PATH=/opt/esp-idf/tools
+export IDF_COMPONENT_LOCAL_STORAGE_URL=file:///opt/esp-idf/mirror
+export IDF_COMPONENT_CACHE_PATH="$HOME/.cache/esp-idf-components"
+export CCACHE_DIR="$HOME/.cache/ccache"
+export IDF_CCACHE_ENABLE=1
+export PYTHONDONTWRITEBYTECODE=1
+# shellcheck disable=SC1091
+. /opt/esp-idf/idf/export.sh >/dev/null 2>&1 || { echo "esp-idf: export.sh failed – run: . /opt/esp-idf/idf/export.sh" >&2; exit 1; }
+# export.sh may set its own local storage (EIM); keep only ours
+export IDF_COMPONENT_LOCAL_STORAGE_URL=file:///opt/esp-idf/mirror
+EOF
+}
+
+build() {
+  export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+  export IDF_TOOLS_PATH=$P/tools IDF_PATH=$P/idf
+  # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
+  export IDF_COMPONENT_CACHE_PATH=/tmp/dl/components CCACHE_DISABLE=1
+  mkdir -p "$P/bin" /tmp/dl
+
+  git clone --branch "$IDF_TAG" --depth 1 --recurse-submodules --shallow-submodules \
+    https://github.com/espressif/esp-idf.git "$IDF_PATH"
+  if [ -n "$IDF_COMMIT" ]; then
+    [ "$(git -C "$IDF_PATH" rev-parse HEAD)" = "$IDF_COMMIT" ] \
+      || { echo "esp-idf: $IDF_TAG is not commit $IDF_COMMIT" >&2; exit 1; }
+  fi
+
+  "$IDF_PATH/install.sh" "$TARGET"
+  rm -rf "$IDF_TOOLS_PATH/dist"          # the downloaded archives, unpacked already
+
+  # selftest project: hello world + usb_device_uac, resolved online once, then mirrored
+  local st=$P/selftest
+  mkdir -p "$st/main"
+  cat > "$st/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(selftest)
+EOF
+  cat > "$st/main/CMakeLists.txt" <<'EOF'
+idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")
+EOF
+  {
+    echo "dependencies:"
+    local d; for d in "${SELFTEST_DEPS[@]}"; do echo "  $d"; done
+  } > "$st/main/idf_component.yml"
+  cat > "$st/main/main.c" <<'EOF'
+#include <stdio.h>
+#include "usb_device_uac.h"
+static esp_err_t out_cb(uint8_t *buf, size_t len, void *ctx) { (void)buf; (void)len; (void)ctx; return ESP_OK; }
+void app_main(void) {
+    uac_device_config_t cfg = { .output_cb = out_cb };
+    printf("selftest: uac_device_init -> %d\n", (int)uac_device_init(&cfg));
+}
+EOF
+
+  # Resolve against the real registry (writes dependencies.lock), then mirror what it resolved.
+  # Done in a scratch copy: the selftest tree in the image stays source-only.
+  cp -r "$st" /tmp/dl/st
+  ( . "$IDF_PATH/export.sh" >/dev/null
+    cd /tmp/dl/st
+    idf.py set-target "$TARGET"
+    idf.py reconfigure
+    compote registry sync --project-dir /tmp/dl/st "$P/mirror"
+    cp dependencies.lock "$st/dependencies.lock"
+    {
+      echo "esp-idf $IDF_TAG $(git -C "$IDF_PATH" rev-parse HEAD)"
+      echo "target $TARGET"
+      echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      echo "--- dependencies.lock"
+      cat dependencies.lock
+    } > "$P/BUILD-INFO"
+  )
+  # the lock file may name the scratch path; keep it out of the image text
+  sed -i 's#/tmp/dl/st#/opt/esp-idf/selftest#g' "$st/dependencies.lock" "$P/BUILD-INFO"
+
+  # wrappers
+  { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec idf.py "$@"'; } > "$P/bin/idf"
+  { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec esptool.py "$@"'; } > "$P/bin/idf-esptool"
+  chmod 755 "$P/bin/idf" "$P/bin/idf-esptool"
+}
+
+verify() {
+  # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
+  idf --version
+  idf-esptool version
+  command -v picocom >/dev/null
+  sox --version
+  python3 -c 'import numpy, serial'
+  if touch "$P/x" 2>/dev/null; then echo "/opt/esp-idf is writable" >&2; exit 1; fi
+  # offline build of the selftest project: toolchain + mirrored UAC components
+  cp -r "$P/selftest" /work/selftest
+  cd /work/selftest
+  idf set-target "$TARGET"
+  idf build
+  [ -f build/selftest.bin ]
+  # flash_args names files relative to build/; esptool 5 spells it merge-bin, 4 merge_bin
+  ( cd build && { idf-esptool --chip "$TARGET" merge-bin -o /work/merged.bin @flash_args \
+                  || idf-esptool --chip "$TARGET" merge_bin -o /work/merged.bin @flash_args; } )
+  [ -s /work/merged.bin ]
+  idf monitor --help >/dev/null
+}
+
+case "${1-}" in build|verify) "$1" ;; *) exit 2 ;; esac
