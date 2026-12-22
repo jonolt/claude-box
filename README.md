@@ -294,21 +294,29 @@ packages are trusted like the base image's.
 **Sessions in the plugin image (T7b):** `claude-box-start PROJECT` runs a project listed in
 `project-images` in exactly that image, by ID:
 
-- `project-images` and `project-plugins` are read only if root alone can change them
-  (`root_policy`, as in setup); otherwise start aborts;
+- when a project is given, each of `project-images` and `project-plugins` that exists must be
+  readable by you and changeable by root alone (`root_policy`, as in setup) – else start aborts;
+- every non-comment line of `project-plugins` must be in setup's exact form (`project: plugin …`,
+  no leading blanks, single spaces, one line per project) – else start aborts, as setup would;
+  two `project-images` entries for the project abort too;
 - a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
-  built yet, or its last build/verify failed) does **not** start – no silent fallback to the base
-  image. Build it (`sudo claude-box-setup --plugins-only`) or remove its line;
+  built yet, or no build of it has passed yet – a failed **re**build keeps the last verified image)
+  does **not** start – no silent fallback to the base image. Build it
+  (`sudo claude-box-setup --plugins-only`) or remove its line to use the base image;
+- a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
+  setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
+  the entry (a missing `project-plugins` unmaps nothing – leave it empty instead);
 - the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
   pin bump) is **refused** – run `sudo claude-box-setup --plugins-only`;
-- a project with no line in either file, and a session without a project, run the base image;
+- a project in neither file, and a session without a project, run the base image;
 - start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
   facts name it.
 
-Open: projects still share the one `claude-box-home` volume (wiped at every start except the
-login, as before); whether plugin projects get their own home – and re-gating M2 (plugin trust)
-with that decision – is not decided yet.
+Open: all projects, plugin or not, share the one `claude-box-home` volume. It is wiped only by the
+first session of a batch and never with `--recover`, so overlapping plugin and base sessions share
+one live home. Whether plugin projects get their own home – and re-gating M2 (plugin trust) with
+that decision – is not decided yet.
 
 ## Known gaps
 
@@ -325,6 +333,15 @@ with that decision – is not decided yet.
   heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
   (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
   start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
+- T7b freshness: the `claude-box.pins` label is the only check that a plugin image matches the
+  base. A base change without a pin bump (Containerfile, managed settings, `box-entry`, the package
+  refresh of `--update`) is not detected for a project whose rebuild failed – it keeps running its
+  last verified image.
+- T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
+  old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
+  unmap the failing project, then run setup again.
+- T7b race: a setup run during a start can remove the checked plugin image before `podman run`;
+  start then fails closed with podman's error.
 
 
 ## Reviewing this repo

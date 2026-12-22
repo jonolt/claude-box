@@ -140,40 +140,93 @@ root_policy() {
 
 # T7b: which image a project runs in. Setup step 7 writes $PROJECT_IMAGES ("project: <64 hex>",
 # only after the image passed its checks and every plugin's verify) from the mapping
-# $PROJECT_PLUGINS ("project: plugin …", root edits it). Both are used only if root alone can
-# change them (root_policy, as in setup's read_project_images / plugins_snapshot).
+# $PROJECT_PLUGINS ("project: plugin …", root edits it). Each is used only if root alone can
+# change it and you can read it (root_policy, as in setup's read_project_images / plugins_snapshot);
+# when a project is given, each file that exists is checked, used or not.
 # project_image_entry PROJECT – sets proj_iid to the project's verified image ID, or empty = the
 # base image. (Sets a variable instead of printing: abort must not run in a $(…) subshell.)
-# Aborts (never a silent fallback to the base image) when a file fails root_policy, or when
-# the project is mapped to plugins but has no verified image (not built yet, or its build failed).
+# Aborts (never a silent fallback to the base image) when a file fails root_policy; when a mapping
+# line is not in setup's exact form (re_map in plugins_snapshot – setup rejects the file too) or a
+# project has two lines; when the project has two entries in $PROJECT_IMAGES; when it is mapped
+# but has no verified image (no build of it has passed yet – a failed REBUILD keeps the last
+# verified entry); and when it has an entry but no mapping line (unmapped by hand, setup not re-run).
 project_image_entry() {
-  local proj=$1 line id=""
+  local proj=$1 line n=0 id="" mapped=0 p
+  local -A seen=()
+  local LC_ALL=C   # the ranges in re_map as in setup
+  local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
   proj_iid=""
   [[ -n $proj ]] || return 0
   if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]]; then
     root_policy f "$PROJECT_IMAGES" \
-      || abort "✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink)" \
+      || abort "✗ ABORT: $PROJECT_IMAGES is not readable by you, or not a root-owned file nobody else can write (or a symlink)" \
                "nothing started – check it, then: sudo claude-box-setup --plugins-only"
-    # '|| [[ -n $line ]]': a last line without a newline counts too; the first entry wins (setup writes one)
+    # '|| [[ -n $line ]]': a last line without a newline counts too. Setup writes one entry per
+    # project; two would be read differently (setup's read_project_images keeps the last) – abort.
     while IFS= read -r line || [[ -n $line ]]; do
       if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ && ${BASH_REMATCH[1]} == "$proj" ]]; then
-        id=${BASH_REMATCH[2]}; break
+        [[ -z $id ]] || abort "✗ ABORT: project '$proj' has two entries in $PROJECT_IMAGES (setup writes one) – nothing started" \
+                              "check the file, then: sudo claude-box-setup --plugins-only"
+        id=${BASH_REMATCH[2]}
       fi
     done < "$PROJECT_IMAGES"
   fi
-  if [[ -z $id && ( -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ) ]]; then
+  if [[ -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ]]; then
     root_policy f "$PROJECT_PLUGINS" \
-      || abort "✗ ABORT: $PROJECT_PLUGINS is not a root-owned file nobody else can write (or a symlink)" \
+      || abort "✗ ABORT: $PROJECT_PLUGINS is not readable by you, or not a root-owned file nobody else can write (or a symlink)" \
                "nothing started – check it, then: sudo claude-box-setup --plugins-only"
+    # Every line as setup's plugins_snapshot reads it: comments and blank lines skipped, the rest
+    # exactly re_map, a name of at most 64 characters without '..', one line per project.
     while IFS= read -r line || [[ -n $line ]]; do
+      n=$((n + 1))
       [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
-      [[ ${line%%:*} == "$proj" && $line == *:* ]] \
-        && abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
-                 "in $PROJECT_IMAGES (not built yet, or its last build or verify failed) – nothing started" \
-                 "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)"
+      [[ $line =~ $re_map && ${#BASH_REMATCH[1]} -le 64 && ${BASH_REMATCH[1]} != *..* ]] \
+        || abort "✗ ABORT: $PROJECT_PLUGINS line $n is malformed – setup would reject it too: ${line@Q}" \
+                 "needed: 'project: plugin …' (no leading blanks, single spaces, valid names) – nothing started"
+      p=${BASH_REMATCH[1]}
+      [[ -z ${seen[$p]-} ]] \
+        || abort "✗ ABORT: $PROJECT_PLUGINS line $n is malformed – setup would reject it too: project '$p' has two lines" \
+                 "nothing started"
+      seen[$p]=1
+      [[ $p == "$proj" ]] && mapped=1
     done < "$PROJECT_PLUGINS"
   fi
+  if (( mapped )) && [[ -z $id ]]; then
+    abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
+          "in $PROJECT_IMAGES (not built yet, or no build of it has passed yet – a failed rebuild keeps" \
+          "the last verified image) – nothing started" \
+          "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)"
+  fi
+  if (( ! mapped )) && [[ -n $id ]]; then
+    abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES but no line in $PROJECT_PLUGINS" \
+          "(unmapped by hand, setup not re-run) – nothing started (neither image is chosen silently)" \
+          "run: sudo claude-box-setup --plugins-only   (it drops the entry; a MISSING $PROJECT_PLUGINS" \
+          "unmaps nothing – to unmap every project, leave it as an empty file)"
+  fi
   proj_iid=$id
+}
+
+# plugin_image_use PROJECT – the podman side of T7b, after project_image_entry set proj_iid
+# (non-empty): the base image ($image_id) must carry a claude-box.pins label, the recorded ID must
+# still exist under exactly that ID, and its pins label must equal the base image's. Only then do
+# image_id and image_name switch to the plugin image; any failure aborts (no fallback). podman's
+# own error goes to the terminal (not hidden).
+plugin_image_use() {
+  local proj=$1 base_pins piid ppins
+  base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id") \
+    && [[ -n $base_pins ]] \
+    || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label, or podman cannot read it (message above)" \
+             "nothing started – rebuild it: sudo claude-box-setup"
+  piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid") && [[ $piid == "$proj_iid" ]] \
+    || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing or unreadable" \
+             "(podman's message above) – nothing started (no fallback to the base image)" \
+             "rebuild it: sudo claude-box-setup --plugins-only"
+  ppins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$proj_iid") || ppins=""
+  [[ $ppins == "$base_pins" ]] \
+    || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} was built with other pins than the base image" \
+             "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
+             "nothing started – rebuild it: sudo claude-box-setup --plugins-only"
+  image_id=$proj_iid image_name="plugin image of project $proj"
 }
 
 # Lines of a settings file without comments and blank lines (empty is not an error)
@@ -670,28 +723,19 @@ image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id
   || abort "✗ ABORT: cannot read the ID of image $IMAGE"
 # T7b: a project with plugins runs in its verified plugin image, by the ID setup recorded – never
 # by name, never the base image instead. It must still exist under exactly that ID and carry the
-# base image's pins (Debian, Claude Code version, installer): an image built before a pin bump
-# (setup --update) is refused until setup rebuilt it.
+# base image's pins (Debian, Claude Code version, installer): an image built before a pin bump (an
+# edit of setup's PINS, applied with setup --update) is refused until setup rebuilt it. The pins
+# label is the only freshness check: a base change without a pin bump is not seen (README).
 image_name=$IMAGE
 project_image_entry "$project"
 if [[ -n $proj_iid ]]; then
-  base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id" 2>/dev/null) \
-    && [[ -n $base_pins ]] || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label – rebuild it: sudo claude-box-setup"
-  piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid" 2>/dev/null) && [[ $piid == "$proj_iid" ]] \
-    || abort "✗ ABORT: project '$project': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing" \
-             "nothing started (no fallback to the base image) – rebuild it: sudo claude-box-setup --plugins-only"
-  ppins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$proj_iid" 2>/dev/null) || ppins=""
-  [[ $ppins == "$base_pins" ]] \
-    || abort "✗ ABORT: project '$project': its plugin image ${proj_iid:0:12} was built with other pins than the base image" \
-             "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
-             "nothing started – rebuild it: sudo claude-box-setup --plugins-only"
-  image_id=$proj_iid image_name="plugin image of project $project"
+  plugin_image_use "$project"
   echo "Image: ${image_id:0:12} ($image_name, verified by setup)"
 fi
 # --team needs the image's empty mountpoints (the system in the container is read-only)
 if [[ -n $team ]]; then
   [[ $(as_claude podman image inspect -f '{{index .Config.Labels "claude-box.team-mounts"}}' "$image_id" 2>/dev/null) == 1 ]] \
-    || setup_missing "--team: image $IMAGE is older than --team (no team mountpoints) – rebuild it"
+    || setup_missing "--team: image ${image_id:0:12} ($image_name) is older than --team (no team mountpoints) – rebuild it"
 fi
 as_claude podman image exists "$PROXY_IMAGE" || setup_missing "Image $PROXY_IMAGE is missing"
 as_claude podman network exists "$NET" || setup_missing "Network $NET is missing"
