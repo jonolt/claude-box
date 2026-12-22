@@ -130,6 +130,22 @@ as_claude() {
 # Abort with message
 abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
 setup_missing() { abort "$1 – first: sudo claude-box-setup"; }
+# Warn: every start line that begins with '! ' goes through warn (its lines as given, the first
+# one starting with '! ') and is counted – warn_pause (before the device re-check) then waits for
+# Enter, because Claude's screen would clear the warnings at once (tests/warn-mock.sh).
+warnings=0
+warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
+# warn_pause – no warning: returns at once (reads nothing). Otherwise a summary, then Enter
+# starts Claude; end of input or a read error aborts (fail closed); Ctrl-C ends the script
+# through the EXIT trap. No timeout.
+warn_pause() {
+  local reply
+  (( warnings )) || return 0
+  echo
+  echo "$warnings warning(s) above (lines starting with '!') – read them now: Claude clears the screen when it starts."
+  printf '%s' "Enter: start Claude · Ctrl-C: abort "
+  IFS= read -r reply || { echo; abort "✗ ABORT: no confirmation (end of input) – Claude not started"; }
+}
 
 # Use policy files (and $CONF itself) only if root alone can change them: owner
 # root, NOT writable for group/others (same rule as setup step 0), no symlink,
@@ -727,7 +743,7 @@ if [[ -n $team ]]; then
   as_claude test -r "$team_dir/preamble.md" -a -x "$team_dir/agents" \
     || setup_missing "--team: $team_dir is not readable for '$U' (setup step 4e sets the ACL)"
   echo "Team: $team (spec $team_version, sha256 ${team_sha:0:12}…, ${#team_agents[@]} agents) – verified"
-  [[ -n $project ]] || echo "! --team without a project name: /work is ephemeral – the team's decision log (/work/.team/) is lost at the end."
+  [[ -n $project ]] || warn "! --team without a project name: /work is ephemeral – the team's decision log (/work/.team/) is lost at the end."
 fi
 
 # Clearly mark the terminal window as a sandbox (OSC 0 = window/tab title). Shell-independent;
@@ -1140,8 +1156,8 @@ else
      || [[ $(as_claude podman inspect -f '{{range .HostConfig.Dns}}{{.}}{{end}}' "$PROXY") != "$dns" ]] \
      || [[ $(as_claude podman inspect -f '{{.Image}}' "$PROXY") != \
            "$(as_claude podman image inspect -f '{{.Id}}' "$PROXY_IMAGE")" ]]; then
-    echo "! Note: the running proxy no longer matches $CONF/, the DNS server ($dns) or the proxy image."
-    echo "  Changes only take effect once all Claude sessions have ended and it is started again."
+    warn "! Note: the running proxy no longer matches $CONF/, the DNS server ($dns) or the proxy image." \
+         "  Changes only take effect once all Claude sessions have ended and it is started again."
   fi
 fi
 # Proxy is running – other sessions may start now (our shared lock keeps it alive)
@@ -1327,25 +1343,53 @@ fi
 inbox_mount=()
 if as_claude test -d "$INBOX_ROOT"; then
   if ! as_claude test -r "$INBOX_ROOT"; then
-    echo "! Note: $INBOX_ROOT is not readable for '$U' – /inbox will not be mounted (sudo claude-box-setup)."
+    warn "! Note: $INBOX_ROOT is not readable for '$U' – /inbox will not be mounted (sudo claude-box-setup)."
   elif ! as_claude test -x "$INBOX_ROOT"; then
-    echo "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
+    warn "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
   else
     inbox_mount=(-v "$INBOX_ROOT:/inbox:ro,nosuid,nodev,noexec")
     echo "Inbox: $INBOX_ROOT (host) → /inbox (container, read-only)"
   fi
 elif [[ -e $INBOX_ROOT || -L $INBOX_ROOT ]] || as_claude test -e "$INBOX_ROOT" || as_claude test -L "$INBOX_ROOT"; then
-  echo "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
+  warn "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
 elif [[ -d $OLD_INBOX_ROOT ]]; then
   # only when the new name exists for neither of you (setup refuses to rename onto an existing one)
-  echo "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
+  warn "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
 else
-  echo "! Note: $INBOX_ROOT does not exist or cannot be reached by '$U' – /inbox will not be mounted (sudo claude-box-setup)."
+  warn "! Note: $INBOX_ROOT does not exist or cannot be reached by '$U' – /inbox will not be mounted (sudo claude-box-setup)."
 fi
 if (( recover )); then
-  echo "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly"
-  echo "  hijacked) session remain in effect – e.g. CLAUDE.md, .bashrc, skills/,"
-  echo "  commands/, agents/. Hooks, MCP servers and permissions are still locked by managed-settings."
+  warn "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly" \
+       "  hijacked) session remain in effect – e.g. CLAUDE.md, .bashrc, skills/," \
+       "  commands/, agents/. Hooks, MCP servers and permissions are still locked by managed-settings."
+fi
+# The passthrough notices name the nodes of the first search (above); the re-check after the
+# pause aborts if any of them changed, so they name exactly what is passed through.
+if (( usb )); then
+  warn "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it." \
+       "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
+fi
+if (( serial )); then
+  for i in "${!serial_nodes[@]}"; do
+    # A native-USB port (the chip's own ttyACM) that re-enumerates leaves the box only the dead old
+    # node (observed with an nRF board after a reset, 2026-12-14) – say so where it matters.
+    acm_note=""
+    [[ ${serial_nodes[i]} != /dev/ttyACM* ]] \
+      || acm_note="  If ${serial_nodes[i]} is the chip's own (native) USB port: a reset re-enumerated an nRF board and the port was lost (observed 2026-12-14); expected also for flashing or bootloader entry from the box (ESP32 USB-Serial-JTAG not tested) – then restart the session."
+    warn "! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container – Claude can flash the chip behind it." \
+         ${acm_note:+"$acm_note"}
+  done
+fi
+# Any warning above: wait for Enter (warn_pause). It sits BEFORE every re-check below – the device
+# re-checks, the project folder re-check and the team re-verification all run after it, so a
+# human pause never lies between a check and the podman run that relies on it.
+warn_pause
+# The project folder again (see 'Protection against redirection' above): the pause can be long.
+if [[ -n $project ]]; then
+  real=$(realpath -e -- "$path" 2>/dev/null) \
+    || abort "✗ ABORT: $path could not be resolved – nothing mounted"
+  [[ ! -L $path && $real == "$WORK_ROOT/$project" ]] \
+    || abort "✗ ABORT: $path is redirected (symlink or different path) – nothing mounted"
 fi
 if (( usb )); then
   # Check again: if the device has re-enumerated since above, it would have a different
@@ -1355,8 +1399,6 @@ if (( usb )); then
   [[ $usb_node == "$usb_prev" ]] \
     || abort "✗ ABORT: --usb: $usb_id has re-enumerated ($usb_prev → $usb_node) – please start again"
   usb_dev=(--device "$usb_node:$usb_node:rw")
-  echo "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it."
-  echo "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
 fi
 if (( serial )); then
   serial_prev="${serial_found[*]} = ${serial_nodes[*]}"
@@ -1366,11 +1408,6 @@ if (( serial )); then
                "(re-enumerated, plugged in or unplugged) – please start again"
   for i in "${!serial_nodes[@]}"; do
     serial_dev+=(--device "${serial_nodes[i]}:${serial_nodes[i]}:rw")
-    echo "! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container – Claude can flash the chip behind it."
-    # A native-USB port (the chip's own ttyACM) that re-enumerates leaves the box only the dead old
-    # node (observed with an nRF board after a reset, 2026-12-14) – say so where it matters.
-    [[ ${serial_nodes[i]} != /dev/ttyACM* ]] \
-      || echo "  If ${serial_nodes[i]} is the chip's own (native) USB port: a reset re-enumerated an nRF board and the port was lost (observed 2026-12-14); expected also for flashing or bootloader entry from the box (ESP32 USB-Serial-JTAG not tested) – then restart the session."
   done
 fi
 # Terminal: Podman's -it default is TERM=xterm without COLORTERM – Claude Code then uses a

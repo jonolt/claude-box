@@ -150,6 +150,12 @@ Test the serial-port list and match logic without hardware or root: `bash tests/
 Test the notes start prints when `/inbox` is not mounted: `bash tests/inbox-mock.sh` (stubbed
 `as_claude`; real ACLs need the host).
 
+**Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
+`/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
+passthrough notices), it says how many and waits for Enter before Claude starts and clears the
+screen; Ctrl-C or end of input aborts without starting the container. The device, project-folder
+and team re-checks run after that pause, right before `podman run`. Test: `bash tests/warn-mock.sh`.
+
 ## Session file
 
 Each session gets a generated `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory,

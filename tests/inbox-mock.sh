@@ -26,7 +26,9 @@ check() { local n=$1 f=$2; shift 2; if "$@"; then pass "$n"; else fail "$n" "${f
 has()    { grep -qF -- "$2" "$1"; }        # has FILE TEXT
 # ---- inbox note: which note when /inbox is not mounted (the block from 'inbox_mount=()' to its 'fi').
 # as_claude is stubbed: CL_SEES=1 – '$U' can reach the path (runs the test), 0 – '$U' cannot (fails)
-awk '/^inbox_mount=\(\)$/ { on = 1 } on { print } on && /^fi$/ { exit }' "$START" >"$TMP/inbox.sh"
+# The notes go through warn (tests/warn-mock.sh): its counter and one-line definition come first.
+{ grep -xF 'warnings=0' "$START"; grep -E '^warn\(\) \{.*\}$' "$START"
+  awk '/^inbox_mount=\(\)$/ { on = 1 } on { print } on && /^fi$/ { exit }' "$START"; } >"$TMP/inbox.sh"
 inbox() {  # inbox DIR – runs the block with INBOX_ROOT=DIR/inbox; output in $TMP/inbox.out
   ( U=claude INBOX_ROOT=$1/inbox OLD_INBOX_ROOT=$1/old
     as_claude() { (( CL_SEES )) && "$@"; }
