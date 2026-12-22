@@ -2204,7 +2204,7 @@ ENTRYPOINT ["/usr/local/bin/box-entry"]
 CMD ["/usr/local/bin/claude"]
 # The pins this image was built with. 'start' (T7b) compares a plugin image's label with
 # the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
-# refuses to run it (rebuild it: sudo claude-box-setup).
+# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
 ARG DEBIAN_REF
 LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
 EOF
@@ -2461,7 +2461,8 @@ unmap_projects() {
   if (( ! MAPPING_PRESENT )); then
     if [[ -e $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
       echo "7 · notice: $PROJECT_PLUGINS does not exist – no project is unmapped (images and records kept);"
-      echo "    to unmap every project, leave it as an empty file"
+      echo "    put it back; to unmap one project, remove just its line; an EMPTY file unmaps every project (setup then"
+      echo "    removes all plugin images – mapping them again means full rebuilds)"
     fi
     return 0
   fi
@@ -2660,7 +2661,10 @@ for proj in "${PROJECTS[@]}"; do
   [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
-                                       "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})}"
+                                       "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})} only while its" \
+                                       "pins equal the base image's and its mapping line is unchanged – else start refuses it" \
+                                       "setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped" \
+                                       "projects not removed) – fix '$proj' or remove its line in $PROJECT_PLUGINS, then run setup again"
     echo "  ✓ verify $n"
   done
   # Build record; downloads a body listed in /opt/<name>/.downloads ("<sha256>  <url>") must have

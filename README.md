@@ -295,20 +295,30 @@ packages are trusted like the base image's.
 `project-images` in exactly that image, by ID:
 
 - when a project is given, each of `project-images` and `project-plugins` that exists must be
-  readable by you and changeable by root alone (`root_policy`, as in setup) – else start aborts;
-- every non-comment line of `project-plugins` must be in setup's exact form (`project: plugin …`,
-  no leading blanks, single spaces, one line per project) – else start aborts, as setup would;
-  two `project-images` entries for the project abort too;
+  readable by you and changeable by root alone (`root_policy`, as in setup) – else start aborts.
+  Setup (root) does not repair the mode: make it a regular root file, e.g.
+  `sudo chown root:root /etc/claude-box/project-plugins && sudo chmod 644 /etc/claude-box/project-plugins`;
+- every non-comment line of `project-plugins` must be in setup's grammar (`project: plugin …`,
+  no leading blanks, single spaces, valid names, one line per project) – else start aborts. Setup
+  checks more (each plugin file, a plugin twice on a line, dependency order), so a line start
+  accepts can still make setup abort; two `project-images` entries for the project abort too;
 - a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
   built yet, or no build of it has passed yet – a failed **re**build keeps the last verified image)
   does **not** start – no silent fallback to the base image. Build it
   (`sudo claude-box-setup --plugins-only`) or remove its line to use the base image;
 - a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
   setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
-  the entry (a missing `project-plugins` unmaps nothing – leave it empty instead);
+  the entry once every mapped project builds (setup stops at the first one that fails – fix it or
+  remove its line first). A missing `project-plugins` unmaps nothing: put it back without that
+  project's line. An empty file unmaps every project, and setup then removes all plugin images
+  (mapping them again means full rebuilds);
+- the project's build record `project-manifests/<p>` (written by setup with the entry) must name the
+  same image and list exactly the plugins of its mapping line now, in order – else start aborts
+  (the line changed, e.g. a plugin removed, and no setup run has rebuilt the project since);
 - the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
-  pin bump) is **refused** – run `sudo claude-box-setup --plugins-only`;
+  pin bump) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
+  another mapped project, this one was not rebuilt: fix or unmap that one first);
 - a project in neither file, and a session without a project, run the base image;
 - start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
   facts name it.
@@ -341,7 +351,14 @@ that decision – is not decided yet.
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.
 - T7b race: a setup run during a start can remove the checked plugin image before `podman run`;
-  start then fails closed with podman's error.
+  start then fails closed. Removed before or during the self-test, start shows only
+  `self-test could not be run (exit code …)` – the self-test hides podman's output, so this looks
+  like a network fault; removed after it, the session's `podman run` fails with podman's error.
+- T7b plugin changes: start compares a project's mapping line with its build record, not the plugin
+  files – an edited `.plugin` file on an unchanged line is not seen until setup rebuilds the project.
+- T7b label rendering: on the host (Podman 5.7.0, 2026-12-22) a missing label reads as empty and
+  `.Labels` equals `.Config.Labels`; start also treats `<no value>` as missing, in case another
+  podman version renders a missing label so.
 
 
 ## Reviewing this repo
