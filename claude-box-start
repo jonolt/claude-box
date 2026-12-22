@@ -307,7 +307,8 @@ project_image_entry() {
         h=${h%% *}
       fi
       if [[ -z $h || $h != "${rsha[i]-}" ]]; then
-        # The remedies are pasted into a root shell, so they must be safe as printed:
+        # The remedies are pasted as the login user (not in a root shell); each command uses sudo where
+        # it needs root – still they must be safe as printed:
         # - Mode fix: this abort also fires when $PLUGIN_DIR is group/other-writable, so $pf may be a
         #   planted symlink (or hardlink) – chown follows symlinks and GNU chmod always does. Hence:
         #   inspect first; the guard requires a real folder and a regular file, both root's, the file
@@ -336,8 +337,8 @@ project_image_entry() {
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
               "if either is a symlink or not root's file: remove it and reinstall (see 'Removed by mistake' below); else run" \
-              "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails):" \
-              "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – see ls -ld above'" \
+              "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
+              "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
               "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
               "Removed on purpose: delete '$p' from the line '$proj: …' in $PROJECT_PLUGINS (the whole line if it is" \
               "the only plugin: the project then uses the base image), then: sudo claude-box-setup --plugins-only" \
