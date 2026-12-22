@@ -147,6 +147,8 @@ connected when the chip behind it resets or is flashed.
 
 Test the serial-port list and match logic without hardware or root: `bash tests/serial-mock.sh`
 (mock sysfs, stubbed udev; real udev, `/dev` nodes and re-enumeration need the host test).
+Test the notes start prints when `/inbox` is not mounted: `bash tests/inbox-mock.sh` (stubbed
+`as_claude`; real ACLs need the host).
 
 ## Session file
 
