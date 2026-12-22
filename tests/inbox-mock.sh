@@ -7,8 +7,9 @@
 #  Run from anywhere:  bash tests/inbox-mock.sh      (exit 0 = all PASS)
 #
 #  The block under test is cut out of claude-box-start (from 'inbox_mount=()' to its 'fi', never
-#  copied here), so the test always runs the code as committed. as_claude is stubbed. What it
-#  does NOT cover: real sudo/ACLs on the host and the podman mount itself.
+#  copied here), so the test always runs the code as committed. as_claude is stubbed (some checks
+#  run its access probe for real, as you, on folders with plain modes). What it does NOT cover:
+#  real sudo/ACLs on the host and the podman mount itself.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
@@ -54,21 +55,49 @@ inbox_hidden
 check "inbox: exists only for '\$U' (you cannot search a parent) -> not reported as missing" "$TMP/inbox.out" \
   has "$TMP/inbox.out" "$TMP/ib3/inbox is not a folder 'claude' can open"
 
-# '$U' sees a folder but cannot read it (test -d ok, test -r fails) -> not mounted, the 'not readable' note
+# The access probe is a real operation as '$U' (ls -A DIR/., then stat DIR/. to name the cause),
+# not test -r/-x. The stubs below let test -d pass and answer ls/stat as given.
+# '$U' sees and can search the folder but cannot read it (stat ok, ls fails) -> 'not readable for'
 inbox_noread() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/old
-    as_claude() { [[ $1 == test && $2 == -d ]]; }
+    as_claude() { [[ ( $1 == test && $2 == -d ) || $1 == stat ]]; }
     source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1; }
 inbox_noread
 check "inbox: '\$U' sees the folder but cannot read it -> 'not readable for', not mounted" "$TMP/inbox.out" eval \
   "has '$TMP/inbox.out' '$TMP/ib2/inbox is not readable for' && has '$TMP/inbox.out' 'mount=0'"
-# '$U' can list the folder but not search it (test -d and -r ok, -x fails) -> not mounted, the
+# '$U' sees the folder but cannot search it (ls and stat of DIR/. fail) -> not mounted, the
 # 'not a folder ... can open' note (G1-RT2 S-opus.4, the -x point)
 inbox_nox() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/old
-    as_claude() { [[ $1 == test && ( $2 == -d || $2 == -r ) ]]; }
+    as_claude() { [[ $1 == test && $2 == -d ]]; }
     source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1; }
 inbox_nox
-check "inbox: '\$U' can read but not search the folder (-x fails) -> 'not a folder ... can open', not mounted" "$TMP/inbox.out" eval \
+check "inbox: '\$U' cannot search the folder -> 'not a folder ... can open', not mounted" "$TMP/inbox.out" eval \
   "has '$TMP/inbox.out' '$TMP/ib2/inbox is not a folder' && has '$TMP/inbox.out' 'mount=0' && ! has '$TMP/inbox.out' 'Inbox: '"
+# The host case (2026-12-22, ACL-only folder user:claude:r-x): coreutils' test -r/-x said no,
+# yet '$U' could list the folder -> the real listing decides: mounted, no note.
+inbox_aclonly() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/old
+    as_claude() { [[ $1 == test && ( $2 == -r || $2 == -x ) ]] && return 1; "$@"; }
+    source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1; }
+inbox_aclonly
+check "inbox: test -r/-x would fail but the real listing works (host ACL case) -> mounted, no note" "$TMP/inbox.out" eval \
+  "has '$TMP/inbox.out' 'Inbox: $TMP/ib2/inbox (host)' && has '$TMP/inbox.out' 'mount=2' && ! has '$TMP/inbox.out' '! Note'"
+# Real permissions (the probe runs for real, as you): a folder with x but no r, and one with r but
+# no x – the second is the case plain 'ls DIR' would pass. Root ignores modes: skipped as root.
+if (( EUID != 0 )); then
+  mkdir -p "$TMP/ib5/inbox" && : >"$TMP/ib5/inbox/f"
+  chmod 300 "$TMP/ib5/inbox"
+  ( U=claude INBOX_ROOT=$TMP/ib5/inbox OLD_INBOX_ROOT=$TMP/ib5/old; as_claude() { "$@"; }
+    source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1
+  check "inbox: real mode 0300 (search, no read) -> 'not readable for', not mounted" "$TMP/inbox.out" eval \
+    "has '$TMP/inbox.out' '$TMP/ib5/inbox is not readable for' && has '$TMP/inbox.out' 'mount=0'"
+  chmod 600 "$TMP/ib5/inbox"
+  ( U=claude INBOX_ROOT=$TMP/ib5/inbox OLD_INBOX_ROOT=$TMP/ib5/old; as_claude() { "$@"; }
+    source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1
+  check "inbox: real mode 0600 (read, no search) -> 'not a folder ... can open', not mounted" "$TMP/inbox.out" eval \
+    "has '$TMP/inbox.out' '$TMP/ib5/inbox is not a folder' && has '$TMP/inbox.out' 'mount=0' && ! has '$TMP/inbox.out' 'Inbox: '"
+  chmod 700 "$TMP/ib5/inbox"
+else
+  echo "SKIP inbox: real-mode checks (running as root)"
+fi
 # the old name: only the old folder exists -> the rename note
 mkdir -p "$TMP/ib4/old"
 CL_SEES=1 inbox "$TMP/ib4"

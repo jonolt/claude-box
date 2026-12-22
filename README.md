@@ -148,7 +148,9 @@ connected when the chip behind it resets or is flashed.
 Test the serial-port list and match logic without hardware or root: `bash tests/serial-mock.sh`
 (mock sysfs, stubbed udev; real udev, `/dev` nodes and re-enumeration need the host test).
 Test the notes start prints when `/inbox` is not mounted: `bash tests/inbox-mock.sh` (stubbed
-`as_claude`; real ACLs need the host).
+`as_claude`; real ACLs need the host). Start probes the inbox by listing it as `claude`
+(`ls -A <inbox>/.`, which needs read and search), not with `test -r`/`-x`: coreutils' `test`
+reported an ACL-only folder as unreadable although `claude` could list it.
 
 **Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
 `/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
