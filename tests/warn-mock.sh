@@ -2,13 +2,16 @@
 # =============================================================================
 #  tests/warn-mock.sh – checks that every '! ' warning of claude-box-start goes through warn (and is
 #  counted), that warn_pause sits before the re-checks and the podman run, and what warn_pause
-#  does: no warning – reads nothing; Enter – continues; end of input or a read error – aborts.
+#  does: no warning – reads nothing; input typed before the prompt is drained; only an empty line
+#  (Enter) continues; any other reply, end of input or a read error – aborts.
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/warn-mock.sh      (exit 0 = all PASS)
 #
 #  The functions under test are cut out of claude-box-start by name (never copied here), so the
 #  test always runs the code as committed. What it does NOT cover: a real terminal (Ctrl-C ends the
-#  script through its EXIT trap – checked by hand), and that Claude's screen really clears.
+#  script through its EXIT trap – checked by hand), and that Claude's screen really clears. The
+#  typeahead drain is tested through a pipe (queued data, then the answer once the prompt is out),
+#  not a pty: a terminal's canonical mode (a half-typed line is not readable yet) is not covered.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
@@ -55,7 +58,9 @@ for t in '! --team without a project name: /work is ephemeral' \
          '! Note: $INBOX_ROOT does not exist or cannot be reached by' \
          '! --recover: the home volume is NOT cleaned.' \
          '! --usb: $usb_id ($usb_node) is in the container' \
-         '! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container'; do
+         '! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container' \
+         '! --serial: $id is not connected – skipped"' \
+         '! --serial: $id is not connected – skipped; a ${id:0:9} with serial number'; do
   check "a: warn \"$t…\"" - grep -qF -- "warn \"$t" "$START"
 done
 # warn itself: prints its arguments as lines, unchanged, and counts one warning per call
@@ -90,28 +95,68 @@ check "b: the project folder is re-checked after the pause"   - eval "(( ${l_pro
 check "b: team re-verify and preamble copy after the pause"  - eval "(( ${l_team:-0} > $l_pause && $l_cp > $l_pause ))"
 check "b: pause before the final podman run"                  - eval "(( $l_run > $l_pause ))"
 check "b: no warning is printed after the pause"              - eval "(( $l_lastwarn < $l_pause ))"
+# the --serial skip notices (warn in match_serial) come from the loud first find_serial, before the
+# pause; the re-check after it passes 'quiet' (checked below), which prints and counts nothing
+l_ms=$(line '^match_serial\(\) \{')
+l_loud=$(line '^  find_serial$')
+check "b: the loud find_serial (skip notices) runs before the pause, after match_serial is defined" - \
+  eval "(( $l_ms > 0 && $l_loud > $l_ms && $l_loud < $l_pause ))"
 awk -v p="$l_pause" -v r="$l_run" 'NR > p && NR < r && /^[[:space:]]*find_serial$/ { print NR": "$0 }' "$START" >"$TMP/b.loud"
 check "b: the re-check after the pause is quiet (no loud find_serial between pause and run)" "$TMP/b.loud" \
   eval "[[ ! -s '$TMP/b.loud' ]]"
 
-# ---- (c) warn_pause itself (with abort and warn as in start)
-{ extract abort; cat "$TMP/warn.sh"; extract warn_pause; } >"$TMP/pause.sh"
-check "c: abort, warn and warn_pause extracted" - eval "grep -q '^warn_pause() {' '$TMP/pause.sh' && grep -q '^abort() {' '$TMP/pause.sh'"
-# pause N INPUT-MODE – N warnings, then warn_pause; afterwards reads the rest of stdin (what it left)
+# ---- (c) warn_pause itself (with abort, warn and drain_typeahead as in start)
+{ extract abort; cat "$TMP/warn.sh"; extract drain_typeahead; extract warn_pause; } >"$TMP/pause.sh"
+check "c: abort, warn, drain_typeahead and warn_pause extracted" - eval "grep -q '^warn_pause() {' '$TMP/pause.sh' \
+  && grep -q '^abort() {' '$TMP/pause.sh' && grep -q '^drain_typeahead() {' '$TMP/pause.sh'"
+PROMPT='Enter (empty line): start Claude'
+# pause N [MARK] – N warnings, then warn_pause (after MARK exists, if given: the typeahead is queued);
+# afterwards reads the rest of stdin (what it left)
 pause() {
-  local n=$1 rc
+  local n=$1 mark=${2:-} rc k
   ( source "$TMP/pause.sh"; for ((k = 0; k < n; k++)); do warn "! w$k" >/dev/null; done
+    if [[ -n $mark ]]; then for ((k = 0; k < 200; k++)); do [[ -e $mark ]] && break; sleep 0.05; done; fi
     warn_pause; rc=$?; IFS= read -r rest || rest="<eof>"; echo; echo "rc=$rc rest=$rest" )
+}
+# feed OUT MARK TYPEAHEAD ANSWER – writes TYPEAHEAD at once (then creates MARK), and ANSWER only once
+# OUT shows the prompt, i.e. after the drain: the answer is what a user types at the prompt
+feed() {
+  local k
+  printf '%s' "$3"; : >"$2"
+  for ((k = 0; k < 200; k++)); do grep -qF -- "$PROMPT" "$1" 2>/dev/null && break; sleep 0.05; done
+  printf '%s' "$4"
+}
+# ask N TYPEAHEAD ANSWER OUT – one pause run fed as above; exit status in rc
+ask() {
+  rm -f -- "$TMP/mark"; : >"$4"
+  feed "$4" "$TMP/mark" "$2" "$3" | pause "$1" "$TMP/mark" >"$4" 2>&1; rc=$?
 }
 printf 'left\n' | pause 0 >"$TMP/c0" 2>&1; rc=$?
 check "c: zero warnings -> no output, reads nothing (stdin untouched), success" "$TMP/c0" \
   eval "(( $rc == 0 )) && [[ \$(cat '$TMP/c0') == \$'\\nrc=0 rest=left' ]]"
-printf '\nleft\n' | pause 2 >"$TMP/c1" 2>&1; rc=$?
+ask 2 '' $'\nleft\n' "$TMP/c1"
 check "c: 2 warnings, input Enter -> summary, prompt, success, reads one line only" "$TMP/c1" \
-  eval "(( $rc == 0 )) && has '$TMP/c1' '2 warning(s) above' && has '$TMP/c1' 'Enter: start Claude' \
-        && has '$TMP/c1' 'rc=0 rest=left'"
-printf 'some text\n' | pause 1 >"$TMP/c2" 2>&1; rc=$?
-check "c: 1 warning, a typed line then Enter -> success" "$TMP/c2" eval "(( $rc == 0 )) && has '$TMP/c2' 'rc=0 rest=<eof>'"
+  eval "(( $rc == 0 )) && has '$TMP/c1' '2 warning(s) above' && has '$TMP/c1' '$PROMPT' \
+        && has '$TMP/c1' 'anything else or Ctrl-C: abort' && has '$TMP/c1' 'rc=0 rest=left'"
+ask 1 '' $'some text\n' "$TMP/c2"
+check "c: 1 warning, a typed line then Enter -> aborts, reply shown quoted (%q), nothing after it runs" "$TMP/c2" \
+  eval "(( $rc != 0 )) && has '$TMP/c2' '✗ ABORT: some\\ text is not Enter (an empty line) – Claude not started' \
+        && hasnt '$TMP/c2' 'rc='"
+ask 1 '' $' \n' "$TMP/c2b"
+check "c: 1 warning, only a blank (not empty) -> aborts" "$TMP/c2b" \
+  eval "(( $rc != 0 )) && has '$TMP/c2b' 'is not Enter' && hasnt '$TMP/c2b' 'rc='"
+ask 1 '' $'\e[2Jx\n' "$TMP/c2c"
+check "c: 1 warning, a reply with ESC -> aborts, printed escaped (no raw ESC)" "$TMP/c2c" \
+  eval "(( $rc != 0 )) && has '$TMP/c2c' \"\\\$'\\\\E[2Jx' is not Enter\" && ! grep -q \$'\\e' '$TMP/c2c'"
+ask 1 $'\n\nearly text\n' $'\nleft\n' "$TMP/c7"
+check "c: typeahead (Enter, Enter, a line) queued before the prompt is drained; the Enter after it continues" "$TMP/c7" \
+  eval "(( $rc == 0 )) && has '$TMP/c7' 'rc=0 rest=left' && hasnt '$TMP/c7' 'is not Enter'"
+ask 1 $'\n' '' "$TMP/c8"
+check "c: an Enter typed ahead, then end of input -> aborts (the drained Enter does not confirm)" "$TMP/c8" \
+  eval "(( $rc != 0 )) && has '$TMP/c8' 'no confirmation' && hasnt '$TMP/c8' 'rc='"
+ask 1 $'\n' $'no\n' "$TMP/c9"
+check "c: an Enter typed ahead, then a non-empty answer -> aborts" "$TMP/c9" \
+  eval "(( $rc != 0 )) && has '$TMP/c9' 'no is not Enter' && hasnt '$TMP/c9' 'rc='"
 pause 1 </dev/null >"$TMP/c3" 2>&1; rc=$?
 check "c: 1 warning, EOF -> aborts non-zero, nothing after it runs" "$TMP/c3" \
   eval "(( $rc != 0 )) && has '$TMP/c3' 'no confirmation' && hasnt '$TMP/c3' 'rc='"
@@ -124,8 +169,12 @@ check "c: 1 warning, stdin closed (read error) -> aborts non-zero" "$TMP/c5" \
 pause 0 <&- >"$TMP/c6" 2>&1; rc=$?
 check "c: zero warnings, stdin closed -> still success (no read at all)" "$TMP/c6" \
   eval "(( $rc == 0 )) && has '$TMP/c6' 'rc=0 rest=<eof>'"
-grep -A12 '^warn_pause() {' "$START" | awk '{ print } /^}$/ { exit }' >"$TMP/c.def"
-check "c: warn_pause has no read timeout (-t)" "$TMP/c.def" eval "! grep -qE 'read [^|]*-t' '$TMP/c.def'"
+# order inside warn_pause: the drain right before the prompt, the prompt before the read
+awk '/^warn_pause\(\) \{/ { on = 1 } on { print } on && /^}$/ { exit }' "$START" >"$TMP/c.def"
+check "c: warn_pause drains the typeahead right before printing the prompt, then reads" "$TMP/c.def" \
+  eval "grep -A1 -x '  drain_typeahead' '$TMP/c.def' | grep -qF \"printf '%s' \\\"\$PROMPT\" \
+        && (( \$(grep -n -x '  drain_typeahead' '$TMP/c.def' | cut -d: -f1) < \$(grep -n 'IFS= read -r reply' '$TMP/c.def' | cut -d: -f1) ))"
+check "c: warn_pause's confirmation read has no timeout (-t)" "$TMP/c.def" eval "! grep -qE 'read [^|]*-t' '$TMP/c.def'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"

@@ -135,16 +135,29 @@ setup_missing() { abort "$1 – first: sudo claude-box-setup"; }
 # Enter, because Claude's screen would clear the warnings at once (tests/warn-mock.sh).
 warnings=0
 warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
-# warn_pause – no warning: returns at once (reads nothing). Otherwise a summary, then Enter
-# starts Claude; end of input or a read error aborts (fail closed); Ctrl-C ends the script
-# through the EXIT trap. No timeout.
+# drain_typeahead – discard input that is already waiting (typed during the checks above, e.g.
+# an Enter pressed during the self-test, which would otherwise answer the pause unseen): reads
+# lines until none arrives within 0.1 s. Stops at end of input or a read error too – the real
+# read in warn_pause then sees the same end and aborts (fail closed). At most 1000 reads.
+# ASSUMPTION: in a terminal's canonical mode a half-typed line (no Enter yet) is not readable,
+# so it is not drained and ends up in the real read – non-empty, so the pause aborts (safe side).
+drain_typeahead() {
+  local k
+  for ((k = 0; k < 1000; k++)); do IFS= read -r -t 0.1 _ || break; done
+}
+# warn_pause – no warning: returns at once (reads nothing). Otherwise a summary, the typeahead
+# is drained, then ONLY an empty line (plain Enter) starts Claude; any other reply, end of input
+# or a read error aborts (fail closed); Ctrl-C ends the script through the EXIT trap. The
+# confirmation read has no timeout.
 warn_pause() {
-  local reply
+  local reply q
   (( warnings )) || return 0
   echo
   echo "$warnings warning(s) above (lines starting with '!') – read them now: Claude clears the screen when it starts."
-  printf '%s' "Enter: start Claude · Ctrl-C: abort "
+  drain_typeahead
+  printf '%s' "Enter (empty line): start Claude · anything else or Ctrl-C: abort "
   IFS= read -r reply || { echo; abort "✗ ABORT: no confirmation (end of input) – Claude not started"; }
+  [[ -z $reply ]] || { printf -v q '%q' "$reply"; abort "✗ ABORT: $q is not Enter (an empty line) – Claude not started"; }
 }
 
 # Use policy files (and $CONF itself) only if root alone can change them: owner
@@ -938,11 +951,11 @@ match_serial() {  # match_serial SYSROOT [quiet] – sets serial_names (ttyUSBn/
         :
       elif (( ${#odd[@]} )); then
         for sn in "${odd[@]}"; do
-          echo "  --serial: $id is not connected – skipped; a ${id:0:9} with serial number '$sn' contains characters udev rewrites –"
-          echo "    it cannot be pinned; use claude-box-start --list-serial"
+          warn "! --serial: $id is not connected – skipped; a ${id:0:9} with serial number '$sn' contains characters udev rewrites –" \
+               "    it cannot be pinned; use claude-box-start --list-serial"
         done
       else
-        echo "  --serial: $id is not connected – skipped"
+        warn "! --serial: $id is not connected – skipped"
       fi
       continue
     fi
@@ -1384,9 +1397,13 @@ if (( serial )); then
          ${acm_note:+"$acm_note"}
   done
 fi
-# Any warning above: wait for Enter (warn_pause). It sits BEFORE every re-check below – the device
-# re-checks, the project folder re-check and the team re-verification all run after it, so a
-# human pause never lies between a check and the podman run that relies on it.
+# Any warning above: wait for Enter (warn_pause). It sits BEFORE the re-checks below – the device
+# re-checks, the project folder re-check and the team re-verification all run after it, so the
+# pause never lies between one of THESE checks and the podman run that relies on it. Not
+# re-checked after the pause: the network self-test, the proxy-match note and the inbox decision
+# (all above). No other session stops the proxy while this one holds the shared session lock
+# (fd 9); if the proxy still dies during the pause, the container has no network (fail closed).
+# The inbox mount stays as decided above.
 warn_pause
 # The project folder again (see 'Protection against redirection' above): the pause can be long.
 if [[ -n $project ]]; then

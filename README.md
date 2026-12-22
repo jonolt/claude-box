@@ -154,9 +154,12 @@ reported an ACL-only folder as unreadable although `claude` could list it.
 
 **Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
 `/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
-passthrough notices), it says how many and waits for Enter before Claude starts and clears the
-screen; Ctrl-C or end of input aborts without starting the container. The device, project-folder
-and team re-checks run after that pause, right before `podman run`. Test: `bash tests/warn-mock.sh`.
+passthrough notices, `--serial: … is not connected – skipped`), it says how many and waits for
+Enter before Claude starts and clears the screen. Input typed before the prompt (e.g. Enter pressed
+during the self-test) is discarded first. Only an empty line (plain Enter) continues; any other
+reply, Ctrl-C or end of input aborts without starting the container. The device, project-folder
+and team re-checks run after that pause, right before `podman run`; the network self-test, the
+proxy-match note and the `/inbox` decision run before it. Test: `bash tests/warn-mock.sh`.
 
 ## Session file
 

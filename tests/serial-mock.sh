@@ -50,7 +50,7 @@ run() {
 }
 
 # ---- the code under test
-START_FUNCS=(abort entries usb_str safe_str tty_usbdev entry_matches udev_short load_serial_ids
+START_FUNCS=(abort warn entries usb_str safe_str tty_usbdev entry_matches udev_short load_serial_ids
              list_serial match_serial session_md)
 SETUP_FUNCS=(abort entries serial_check serial_report serial_rule_line tty_usbdev entry_matches)
 : >"$TMP/start.sh"; : >"$TMP/setup.sh"
@@ -59,7 +59,7 @@ for f in "${START_FUNCS[@]}"; do
   extract "$START" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("start:$f")
   cat "$TMP/fn" >>"$TMP/start.sh"
 done
-for v in SERIAL_MAX SN_RE; do var "$START" "$v" >>"$TMP/start.sh" || missing+=("start:$v"); done
+for v in SERIAL_MAX SN_RE warnings; do var "$START" "$v" >>"$TMP/start.sh" || missing+=("start:$v"); done
 for f in "${SETUP_FUNCS[@]}"; do
   extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("setup:$f")
   cat "$TMP/fn" >>"$TMP/setup.sh"
@@ -425,7 +425,8 @@ check "e: match_serial 'unexpected device name' without ESC" "$TMP/e3" eval \
 
 echo "== (f) skipped entries: notice once, listed in the session file"
 f1() { S; trusted; conf f1 "$NRF" "$ESP"; load_serial_ids "$CONF/usb-serial"
-       match_serial "$MB"; echo "SKIPPED ${serial_skipped[*]}"; match_serial "$MB" quiet; echo "SKIPPED2 ${serial_skipped[*]}"
+       match_serial "$MB"; echo "SKIPPED ${serial_skipped[*]} warnings=$warnings"
+       match_serial "$MB" quiet; echo "SKIPPED2 ${serial_skipped[*]} warnings=$warnings"
        # session_md with the values start would have; only the serial part is checked
        box_wipe=1 recover=0 first=1 PROXY_IP=10.89.99.2 image_id=0123456789abcdef IMAGE=localhost/claude-box image_name=localhost/claude-box
        MEMORY=4g PIDS=512 project= WORK_SIZE=2g inbox_mount=() forwards=() team= usb=0 serial=1
@@ -435,6 +436,9 @@ run "$TMP/f1" f1
 check "f: skipped entry recorded in both passes" "$TMP/f1" eval \
   "has '$TMP/f1' 'SKIPPED $ESP' && has '$TMP/f1' 'SKIPPED2 $ESP'"
 check "f: 'not connected – skipped' printed once" "$TMP/f1" test "$(grep -c 'is not connected – skipped' "$TMP/f1")" == 1
+check "f: the skip notice is a '! ' warning, counted once (the quiet pass adds none)" "$TMP/f1" eval \
+  "has '$TMP/f1' '! --serial: $ESP is not connected – skipped' && has '$TMP/f1' 'SKIPPED $ESP warnings=1' \
+   && has '$TMP/f1' 'SKIPPED2 $ESP warnings=1'"
 check "f: session file lists the found port" "$TMP/f1.md" has "$TMP/f1.md" "- Serial port (--serial): $NRF at /dev/ttyACM0."
 check "f: session file lists the skipped entry" "$TMP/f1.md" \
   has "$TMP/f1.md" "- Serial port (--serial): $ESP enabled but NOT connected at start – not available in this session."
