@@ -92,6 +92,11 @@ IMAGE=localhost/claude-box            # name of the container image
 PROXY_IMAGE=localhost/claude-box-proxy  # image for the network filter (proxy)
 PROXY=claude-box-proxy                # name of the proxy container
 CONF=/etc/claude-box                  # proxy settings (only root may change them)
+PROJECT_PLUGINS=$CONF/project-plugins # project → plugins (root edits it; setup step 7)
+PROJECT_IMAGES=$CONF/project-images   # project → verified plugin image ID (setup step 7 writes it)
+PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image (setup step 7 writes it)
+PLUGIN_DIR=$CONF/plugins              # image plugins, one file each (setup step 7; start checks their sha256)
+PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (as setup)
 WORK_ROOT=/srv/claude-work            # shared working directory (setup step 4b)
 INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (setup step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name (only for the notice below)
@@ -134,6 +139,183 @@ root_policy() {
   local kind=$1 p=$2
   [[ ! -L $p && -r $p && $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
     && { [[ $kind == f && -f $p ]] || [[ $kind == d && -d $p ]]; }
+}
+
+# T7b: which image a project runs in. Setup step 7 writes $PROJECT_IMAGES ("project: <64 hex>",
+# only after the image passed its checks and every plugin's verify) from the mapping
+# $PROJECT_PLUGINS ("project: plugin …", root edits it), and with it the image's build record
+# $PROJECT_MANIFESTS/<project> ('image: <ID> (<tag>)', one 'plugin: <name> …' line per plugin in
+# build order). Each is used only if root alone can change it and you can read it (root_policy, as
+# in setup's read_project_images / plugins_snapshot); when a project is given, each of the first
+# two that exists is checked, used or not.
+# project_image_entry PROJECT – sets proj_iid to the project's verified image ID, or empty = the
+# base image. (Sets a variable instead of printing: abort must not run in a $(…) subshell.)
+# Aborts (never a silent fallback to the base image) when a file fails root_policy; when a mapping
+# line is not in setup's grammar (re_map in plugins_snapshot – setup rejects the file too; setup
+# also checks more: the plugin files, a plugin twice on a line) or a project has two lines; when
+# the project has two entries in $PROJECT_IMAGES; when it is mapped but has no verified image (no
+# build of it has passed yet – a failed REBUILD keeps the last verified entry); when it has an entry
+# but no mapping line (unmapped by hand, setup not re-run); when its build record has no valid image
+# line (as setup's manifest_image reads it), does not name that image or lists other plugins than its
+# mapping line now (the line changed, and no setup run has rebuilt the project since – e.g. it
+# stopped at an earlier project); and when a plugin file of the line is gone, fails root_policy or
+# no longer has the sha256 in the record (root edited or deleted it; setup rebuilds or aborts).
+# Remedies that run setup: setup stops at the first mapped project that fails, so the projects after
+# it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
+project_image_entry() {
+  local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 i pf h
+  local -a rsha=()
+  local -A seen=()
+  local LC_ALL=C   # the ranges in re_map as in setup
+  local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
+  proj_iid=""
+  [[ -n $proj ]] || return 0
+  if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]]; then
+    root_policy f "$PROJECT_IMAGES" \
+      || abort "✗ ABORT: $PROJECT_IMAGES is not readable by you, or not a root-owned file nobody else can write (or a symlink)" \
+               "nothing started – make it a regular file, owner root, mode 644:" \
+               "sudo chown root:root $PROJECT_IMAGES && sudo chmod 644 $PROJECT_IMAGES   (a symlink: replace it by the file)"
+    # '|| [[ -n $line ]]': a last line without a newline counts too. Setup writes one entry per
+    # project; two would be read differently (setup's read_project_images keeps the last) – abort.
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ && ${BASH_REMATCH[1]} == "$proj" ]]; then
+        [[ -z $id ]] || abort "✗ ABORT: project '$proj' has two entries in $PROJECT_IMAGES (setup writes one) – nothing started" \
+                              "check the file, then: sudo claude-box-setup --plugins-only"
+        id=${BASH_REMATCH[2]}
+      fi
+    done < "$PROJECT_IMAGES"
+  fi
+  if [[ -e $PROJECT_PLUGINS || -L $PROJECT_PLUGINS ]]; then
+    root_policy f "$PROJECT_PLUGINS" \
+      || abort "✗ ABORT: $PROJECT_PLUGINS is not readable by you, or not a root-owned file nobody else can write (or a symlink)" \
+               "nothing started – make it a regular file, owner root, mode 644 (setup, running as root, does not fix this):" \
+               "sudo chown root:root $PROJECT_PLUGINS && sudo chmod 644 $PROJECT_PLUGINS   (a symlink: replace it by the file)"
+    # Every line as setup's plugins_snapshot reads it: comments and blank lines skipped, the rest
+    # exactly re_map, a name of at most 64 characters without '..', one line per project.
+    while IFS= read -r line || [[ -n $line ]]; do
+      n=$((n + 1))
+      [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+      [[ $line =~ $re_map && ${#BASH_REMATCH[1]} -le 64 && ${BASH_REMATCH[1]} != *..* ]] \
+        || abort "✗ ABORT: $PROJECT_PLUGINS line $n is malformed – setup would reject it too: ${line@Q}" \
+                 "needed: 'project: plugin …' (no leading blanks, single spaces, valid names) – nothing started"
+      p=${BASH_REMATCH[1]}
+      [[ -z ${seen[$p]-} ]] \
+        || abort "✗ ABORT: $PROJECT_PLUGINS line $n is malformed – setup would reject it too: project '$p' has two lines" \
+                 "nothing started"
+      seen[$p]=1
+      if [[ $p == "$proj" ]]; then mapped=1 plist=${BASH_REMATCH[2]# }; fi
+    done < "$PROJECT_PLUGINS"
+  fi
+  if (( mapped )) && [[ -z $id ]]; then
+    abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
+          "in $PROJECT_IMAGES (not built yet, or no build of it has passed yet – a failed rebuild keeps" \
+          "the last verified image) – nothing started" \
+          "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)" \
+          "setup stops at the first mapped project that fails – if one does, fix it or remove its line first"
+  fi
+  if (( ! mapped )) && [[ -n $id ]]; then
+    abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES but no line in $PROJECT_PLUGINS" \
+          "(unmapped by hand, setup not re-run) – nothing started (neither image is chosen silently)" \
+          "run: sudo claude-box-setup --plugins-only – it drops the entry once every mapped project builds" \
+          "(setup stops at the first mapped project that fails – fix it or remove its line first)." \
+          "A MISSING $PROJECT_PLUGINS unmaps nothing: put it back without this project's line. (An EMPTY file" \
+          "unmaps every project – setup then removes all plugin images not in use; mapping them again means full rebuilds.)"
+  fi
+  if [[ -n $id ]]; then
+    # The build record setup wrote with this entry (plugin_go_live: record, then $PROJECT_IMAGES):
+    # its image must be this ID and its plugins exactly the mapping line's, in order.
+    mf=$PROJECT_MANIFESTS/$proj
+    root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
+      || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
+               "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
+               "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
+               "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
+               "if it is there (e.g. restored with another mode): make it a regular file, owner root, mode 644 –" \
+               "sudo chown root:root $PROJECT_MANIFESTS $mf && sudo chmod 755 $PROJECT_MANIFESTS && sudo chmod 644 $mf   (a symlink: replace it by the file)"
+    # The image line exactly as setup's manifest_image reads it: the FIRST line starting 'image: '
+    # counts, and it must have the strict form with a tag "$PLUGIN_IMAGE_PREFIX-*:<project>".
+    while IFS= read -r line || [[ -n $line ]]; do
+      if (( ! img_seen )) && [[ $line == 'image: '* ]]; then
+        img_seen=1
+        if [[ $line =~ ^image:\ ([0-9a-f]{64})\ \(([a-z0-9./-]+:[A-Za-z0-9_][A-Za-z0-9._-]*)\)$ \
+              && ${BASH_REMATCH[2]} == "$PLUGIN_IMAGE_PREFIX"-*":$proj" ]]; then rid=${BASH_REMATCH[1]}; fi
+      fi
+      if [[ $line =~ ^plugin:\ ([a-z0-9][a-z0-9-]{0,31})\  ]]; then
+        rlist+=" ${BASH_REMATCH[1]}"
+        # the plugin file's sha256 as setup recorded it ('plugin: <name> <version> sha256 <hex>')
+        if [[ $line =~ ^plugin:\ [a-z0-9-]+\ [^\ ]+\ sha256\ ([0-9a-f]{64})$ ]]; then rsha+=("${BASH_REMATCH[1]}"); else rsha+=(""); fi
+      fi
+    done < "$mf"
+    [[ -n $rid ]] \
+      || abort "✗ ABORT: project '$proj': its build record $mf has no valid image line (truncated or edited?)" \
+               "nothing started (no fallback to the base image) – rebuild: sudo claude-box-setup --plugins-only" \
+               "(setup stops at the first mapped project that fails – fix it or remove its line first)"
+    [[ $rid == "$id" ]] \
+      || abort "✗ ABORT: project '$proj': its build record $mf names image ${rid:0:12}, $PROJECT_IMAGES ${id:0:12}" \
+               "(a setup run in progress, or one that stopped in between?) – nothing started (no fallback to the base image)" \
+               "if setup is running, retry when it ends; else rebuild it: sudo claude-box-setup --plugins-only" \
+               "(setup stops at the first mapped project that fails – fix it or remove its line first)"
+    [[ $rlist == " $plist" ]] \
+      || abort "✗ ABORT: project '$proj': the mapping changed since its plugin image ${id:0:12} was built – nothing started" \
+               "built with:   ${rlist# }   ($mf)" \
+               "mapping now:  $plist   ($PROJECT_PLUGINS)" \
+               "run: sudo claude-box-setup --plugins-only   (setup stops at the first mapped project that fails –" \
+               "fix it or remove its line first)"
+    # Each plugin file must still be the one the image was built from (setup hashes its snapshot of
+    # $PLUGIN_DIR/<n>.plugin, plugins_snapshot): there, root-owned (root_policy, as setup checks
+    # it) and the same sha256 – a file root deleted or edited (no longer trusted) stops the old image.
+    i=0
+    for p in $plist; do
+      pf=$PLUGIN_DIR/$p.plugin h=""
+      if [[ -n ${rsha[i]-} ]] && root_policy d "$PLUGIN_DIR" && root_policy f "$pf"; then
+        h=$(sha256sum < "$pf") || h=""
+        h=${h%% *}
+      fi
+      [[ -n $h && $h == "${rsha[i]-}" ]] \
+        || abort "✗ ABORT: project '$proj': plugin file $p changed or removed since the image was built – re-run setup, or fix the file" \
+                 "$pf must exist, be a root-owned file nobody else can write and readable by you (its folder too)," \
+                 "and have the sha256 in $mf: ${rsha[i]:-(none – record truncated or edited?)}" \
+                 "nothing started (no fallback to the base image) – run: sudo claude-box-setup --plugins-only" \
+                 "(a mode fix: sudo chown root:root $pf && sudo chmod 644 $pf)"
+      i=$((i + 1))
+    done
+  fi
+  proj_iid=$id
+}
+
+# plugin_image_use PROJECT – the podman side of T7b, after project_image_entry set proj_iid
+# (non-empty): the base image ($image_id) must carry a claude-box.pins label, the recorded ID must
+# still exist under exactly that ID, and its pins label must equal the base image's. Only then do
+# image_id and image_name switch to the plugin image; any failure aborts (no fallback). podman's
+# own error goes to the terminal (not hidden). A label value '<no value>' counts as missing:
+# ASSUMPTION: some podman versions render a missing label so in {{index .Labels …}} ([MEMORY]) –
+# two images without the label would otherwise compare equal. Host check (Podman 5.7.0, inspected by
+# name, base image; README "T7b label rendering"): a missing label renders as "", not '<no value>'.
+plugin_image_use() {
+  local proj=$1 base_pins piid ppins
+  base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id") \
+    && [[ -n $base_pins && $base_pins != '<no value>' ]] \
+    || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label, or podman cannot read it (message above, if any)" \
+             "nothing started – rebuild it: sudo claude-box-setup"
+  piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid") \
+    || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing or unreadable" \
+             "(podman's message above) – nothing started (no fallback to the base image)" \
+             "rebuild it: sudo claude-box-setup --plugins-only   (setup stops at the first mapped project that fails –" \
+             "fix it or remove its line first)"
+  [[ $piid == "$proj_iid" ]] \
+    || abort "✗ ABORT: project '$proj': podman answers for its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES)" \
+             "with another ID: ${piid@Q} – nothing started (no fallback to the base image)" \
+             "rebuild it: sudo claude-box-setup --plugins-only"
+  ppins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$proj_iid") \
+    || abort "✗ ABORT: project '$proj': cannot read the labels of its plugin image ${proj_iid:0:12} (podman's message above)" \
+             "nothing started (no fallback to the base image)"
+  [[ -n $ppins && $ppins != '<no value>' && $ppins == "$base_pins" ]] \
+    || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} was built with other pins than the base image" \
+             "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
+             "nothing started – rebuild it: sudo claude-box-setup --plugins-only" \
+             "if a setup run stopped at another mapped project, this one was not rebuilt – fix that project or" \
+             "remove its line in $PROJECT_PLUGINS first, then run setup again"
+  image_id=$proj_iid image_name="plugin image of project $proj"
 }
 
 # Lines of a settings file without comments and blank lines (empty is not an error)
@@ -628,10 +810,30 @@ as_claude podman image exists "$IMAGE" || setup_missing "Image $IMAGE is missing
 # exactly the same image, and the session file names it – a rebuild in between cannot swap it.
 image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id =~ ^[0-9a-f]{64}$ ]] \
   || abort "✗ ABORT: cannot read the ID of image $IMAGE"
+# T7b: a project with plugins runs in its verified plugin image, by the ID setup recorded – never
+# by name, never the base image instead. It must still exist under exactly that ID and carry the
+# base image's pins (Debian, Claude Code version, installer): an image built before a pin bump (an
+# edit of setup's PINS, applied with setup --update) is refused until setup rebuilt it. The pins
+# label is the only freshness check: a base change without a pin bump is not seen (README).
+image_name=$IMAGE
+project_image_entry "$project"
+if [[ -n $proj_iid ]]; then
+  plugin_image_use "$project"
+  echo "Image: ${image_id:0:12} ($image_name, verified by setup)"
+fi
 # --team needs the image's empty mountpoints (the system in the container is read-only)
+# (podman's own error reaches the terminal; a plugin image is rebuilt by --plugins-only)
 if [[ -n $team ]]; then
-  [[ $(as_claude podman image inspect -f '{{index .Config.Labels "claude-box.team-mounts"}}' "$image_id" 2>/dev/null) == 1 ]] \
-    || setup_missing "--team: image $IMAGE is older than --team (no team mountpoints) – rebuild it"
+  team_mounts=$(as_claude podman image inspect -f '{{index .Config.Labels "claude-box.team-mounts"}}' "$image_id") \
+    || abort "✗ ABORT: --team: cannot read the labels of image ${image_id:0:12} ($image_name) (podman's message above)" \
+             "nothing started"
+  if [[ $team_mounts != 1 && -n $proj_iid ]]; then
+    abort "✗ ABORT: --team: image ${image_id:0:12} ($image_name) is older than --team (no team mountpoints) – rebuild it:" \
+          "sudo claude-box-setup --plugins-only   (setup stops at the first mapped project that fails – fix it or" \
+          "remove its line first)"
+  fi
+  [[ $team_mounts == 1 ]] \
+    || setup_missing "--team: image ${image_id:0:12} ($image_name) is older than --team (no team mountpoints) – rebuild it"
 fi
 as_claude podman image exists "$PROXY_IMAGE" || setup_missing "Image $PROXY_IMAGE is missing"
 as_claude podman network exists "$NET" || setup_missing "Network $NET is missing"
@@ -1205,7 +1407,7 @@ session_md() {
     "" \
     "- You run in a rootless Podman container (claude-box): no capabilities, read-only system," \
     "  network only through the filtering proxy http://$PROXY_IP:8888 (allowed domains only)." \
-    "- Started: $(date '+%Y-%m-%d %H:%M %z') · image ${image_id:0:12} ($IMAGE)" \
+    "- Started: $(date '+%Y-%m-%d %H:%M %z') · image ${image_id:0:12} ($image_name)" \
     "- Memory limit $MEMORY, at most $PIDS processes."
   if [[ -n $project ]]; then
     printf '%s\n' "- Project: $project – /work is the host folder $WORK_ROOT/$project, shared with the" \

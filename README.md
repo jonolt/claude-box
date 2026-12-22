@@ -293,17 +293,46 @@ may not show up – the check catches accidents, not concealment. What a
 plugin puts below `/opt/<name>` (or at a declared `@writes` path) is not inspected, and `@apt`
 packages are trusted like the base image's.
 
-**Not used by sessions yet:** `claude-box-start` does not read `project-images` so far – every
-session still runs the base image. Running a project in its plugin image is the next step (T7b);
-see Known gaps for the test status. T7b must:
+**Sessions in the plugin image (T7b):** `claude-box-start PROJECT` runs a project listed in
+`project-images` in exactly that image, by ID:
 
-- read `project-images` with the same root-owned-file check setup uses (`root_policy`);
-- run the project's image by ID, and fail hard when the ID is missing (no silent fallback to the
-  base image);
-- **refuse** a plugin image whose `claude-box.pins` label differs from the base image's (not
-  rebuilt since a pin bump: run `sudo claude-box-setup`);
-- decide whether projects keep sharing the one `claude-box-home` volume – and re-gate M2 (plugin
-  trust) with that decision.
+- when a project is given, each of `project-images` and `project-plugins` that exists must be
+  readable by you and changeable by root alone (`root_policy`, as in setup) – else start aborts.
+  Setup (root) does not repair the mode: make it a regular root file, e.g.
+  `sudo chown root:root /etc/claude-box/project-plugins && sudo chmod 644 /etc/claude-box/project-plugins`;
+- every non-comment line of `project-plugins` must be in setup's grammar (`project: plugin …`,
+  no leading blanks, single spaces, valid names, one line per project) – else start aborts. Setup
+  checks more (each plugin file, a plugin twice on a line, dependency order), so a line start
+  accepts can still make setup abort; two `project-images` entries for the project abort too;
+- a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
+  built yet, or no build of it has passed yet – a failed **re**build keeps the last verified image)
+  does **not** start – no silent fallback to the base image. Build it
+  (`sudo claude-box-setup --plugins-only`) or remove its line to use the base image;
+- a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
+  setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
+  the entry once every mapped project builds (setup stops at the first one that fails – fix it or
+  remove its line first). A missing `project-plugins` unmaps nothing: put it back without that
+  project's line. An empty file unmaps every project, and setup then removes all plugin images
+  not in use (mapping them again means full rebuilds);
+- the project's build record `project-manifests/<p>` (written by setup with the entry) must have a
+  valid first `image:` line (as setup reads it), name the same image and list exactly the plugins
+  of its mapping line now, in order – else start aborts (the line changed, e.g. a plugin removed,
+  and no setup run has rebuilt the project since);
+- each of those plugin files `/etc/claude-box/plugins/<n>.plugin` must still exist, pass
+  `root_policy` and have the sha256 in the record – else start aborts (root deleted or edited it:
+  the old image is not used; re-run setup, or fix the file);
+- the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
+- a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
+  pin bump) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
+  another mapped project, this one was not rebuilt: fix or unmap that one first);
+- a project in neither file, and a session without a project, run the base image;
+- start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
+  facts name it.
+
+Open: all projects, plugin or not, share the one `claude-box-home` volume. It is wiped only by the
+first session of a batch and never with `--recover`, so overlapping plugin and base sessions share
+one live home. Whether plugin projects get their own home – and re-gating M2 (plugin trust) with
+that decision – is not decided yet.
 
 ## Known gaps
 
@@ -315,11 +344,37 @@ see Known gaps for the test status. T7b must:
   re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
   unmap/archive, a real Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT
   exercised: a timed-out facts run, the `--foreground` build kill, a real toolchain plugin.
-  Sessions do not use plugin images yet (T7b).
+  T7b (sessions in the plugin image) is covered by the mock test only, not host-tested.
   The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
   heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
   (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
-  start-side checks (T7b); podman's tag move and `untag` without names are unmeasured.
+  start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
+- T7b freshness: the `claude-box.pins` label is the only check that a plugin image matches the
+  base. A base change without a pin bump (Containerfile, managed settings, `box-entry`, the package
+  refresh of `--update`) is not detected for a project whose rebuild failed – it keeps running its
+  last verified image.
+- T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
+  old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
+  unmap the failing project, then run setup again.
+- T7b race: a setup run during a start can remove the checked plugin image before `podman run`
+  (podman refuses to remove an image in use, so not during the self-test or the session); start
+  then fails closed. Removed before the self-test, start shows only
+  `self-test could not be run (exit code …)` – the self-test hides podman's output, so this looks
+  like a network fault (with `--team`, removed before its label check: `--team: cannot read the
+  labels` with podman's message); removed after the self-test, the session's `podman run` fails
+  with podman's error. Setup writes the build record just before
+  `project-images`, so a start in between sees the new record with the old entry and aborts
+  (`names image …, project-images …`): retry when setup has ended.
+- T7b plugin changes: start compares each plugin file with its sha256 in the build record (a
+  deleted, edited or no longer root-only file stops the old image), but only when it starts – a
+  session already running keeps its image.
+- T7b interrupted setup: a setup run stopped between writing a project's build record and
+  `project-images` leaves that project unable to start until setup rebuilds it; that rerun does
+  not know the old image's parents (bodies, sys) – remove them by hand (`sudo -u claude podman images -a`).
+- T7b label rendering: inspected by name, base image, Podman 5.7.0 (2026-12-22): a missing label
+  reads as empty and `.Labels` equals `.Config.Labels`. Not checked: inspect by 64-hex ID (what
+  start does) and a plugin image. Start also treats `<no value>` as missing, in case another
+  podman version renders a missing label so.
 
 
 ## Reviewing this repo

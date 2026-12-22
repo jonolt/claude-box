@@ -21,7 +21,8 @@
 #  resolved inside the mock image, /opt/<n>/.plugin hashes, C-folder owner/mode via a stat stub that
 #  maps the test user to 0:0, @path name collisions, dead wrappers), GF-2 (run-time-only link targets,
 #  links and /tmp/h/ text below @writes, missing @path, old records without parents, parents' rmi
-#  refused, 'image not known' = gone), and (grep
+#  refused, 'image not known' = gone), start's choice of a project's image (T7b: project_image_entry
+#  with a root_policy stub, plugin_image_use with a stub as_claude answering 'podman image inspect'), and (grep
 #  level) that step 7 wires it together and start ends its podman run in /usr/local/bin/claude. The
 #  facts script runs under dash and bash when installed. NOT covered: anything podman does – build,
 #  diff output format, image mount/unshare, verify run, tag/untag/rmi semantics, 'podman images'
@@ -1067,6 +1068,367 @@ awk '/^as_claude podman run --rm -it --pull=never/ { on = 1 } on { print } on &&
 check "start: podman run ends in \"\$image_id\" /usr/local/bin/claude" "$TMP/run" eval \
   "[[ -s '$TMP/run' && \$(tail -1 '$TMP/run') == '  \"\$image_id\" /usr/local/bin/claude' ]]"
 check "start: no session run of bare 'claude'" - eval "! grep -qE '\"\\\$image_id\" claude\$' '$START'"
+
+# ---- 10. T7b: start picks the project's verified plugin image (project_image_entry, plugin_image_use)
+# root_policy is stubbed (the test cannot create root-owned files): RP_BAD names the one path that fails it
+extract "$START" project_image_entry >"$TMP/pie.sh"
+[[ -s $TMP/pie.sh ]] || { echo "FAIL extract: not found: start:project_image_entry"; exit 1; }
+PIE=$TMP/pie; mkdir -p "$PIE"
+ID1=$(printf 'a%.0s' {1..64}) ID2=$(printf 'b%.0s' {1..64})
+pie() {  # pie PROJECT – runs project_image_entry in a subshell; prints "id=<proj_iid>" or the abort text, sets rc
+  local out
+  out=$( PROJECT_IMAGES=$PIE/images PROJECT_PLUGINS=$PIE/plugins PROJECT_MANIFESTS=$PIE/man PLUGIN_DIR=$PIE/pd
+         eval "$(var "$START" PLUGIN_IMAGE_PREFIX)"
+         abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+         root_policy() { [[ $2 != "${RP_BAD-}" ]] && { [[ $1 == f && -f $2 ]] || [[ $1 == d && -d $2 ]]; }; }
+         source "$TMP/pie.sh"; project_image_entry "$1"; echo "id=$proj_iid" ) 2>&1
+  rc=$?; printf '%s\n' "$out" >"$PIE/out"
+}
+# psha NAME – sha256 of the plugin file $PIE/pd/NAME.plugin, created (one line) if missing
+psha() {
+  mkdir -p "$PIE/pd"; [[ -e $PIE/pd/$1.plugin ]] || printf '# @name %s\n' "$1" >"$PIE/pd/$1.plugin"
+  sha256sum < "$PIE/pd/$1.plugin" | cut -d' ' -f1
+}
+# rec PROJECT ID PLUGIN … – a build record as setup's step 7 writes it (header, image line, the
+# plugin lines in build order with each plugin file's sha256, other lines between them)
+rec() {
+  local p=$1 i=$2 n; shift 2; mkdir -p "$PIE/man"
+  { echo "# claude-box plugin image record – written by claude-box-setup; do not edit"
+    echo "built: 2026-12-22T00:00:00Z"; echo "project: $p"
+    echo "image: $i (localhost/claude-box-p-0123456789ab:$p)"
+    echo "pins: debian@sha256:x claude 2.1.332"; echo "bodies: $ID1"; echo "sys: $ID2"
+    for n in "$@"; do echo "plugin: $n 1.0 sha256 $(psha "$n")"; echo "size: $n 42"; echo "download: $n 1.0 $ID2  https://x/$n"; done
+  } >"$PIE/man/$p"
+}
+# aborted PIECE – rc 1, the abort text has PIECE, and no ID was set
+aborted() { (( rc == 1 )) && grep -qF -- "$1" "$PIE/out" && ! grep -q '^id=' "$PIE/out"; }
+rm -f "$PIE/images" "$PIE/plugins"; RP_BAD=""
+pie snapdevice
+check "T7b: no files, project -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie ""
+check "T7b: no project -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf '# Generated\nother: %s\nsnapdevice: %s' "$ID1" "$ID2" >"$PIE/images"   # last line without newline
+printf 'other: hello\nsnapdevice: esp-idf\n' >"$PIE/plugins"
+rec other "$ID1" hello; rec snapdevice "$ID2" esp-idf
+pie snapdevice
+check "T7b: mapped project gets its ID (last line without newline)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID2' '$PIE/out'"
+pie other
+check "T7b: the other project gets its own ID" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+pie unmapped
+check "T7b: a project in neither file -> base image" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie snap
+check "T7b: no prefix match (snap vs snapdevice)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+pie 'snapdevic.'
+check "T7b: the name is not a regex (snapdevic. does not match snapdevice)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf 'other: %s\n' "$ID1" >"$PIE/images"
+pie snapdevice
+check "T7b: mapped but no verified image -> abort, no fallback" "$PIE/out" aborted 'is mapped to plugins'
+printf '# snapdevice: esp-idf\n\n   \n\t# x\nother: hello\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: comment and blank lines in the mapping do not map" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf 'snapdevice: %s\nsnapdevice: %s\n' "$ID1" "$ID2" >"$PIE/images"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: two entries for the project in project-images -> abort (setup would keep the last)" "$PIE/out" aborted 'has two entries'
+printf 'snapdevice: %s\nother: %s\nother: %s\n' "$ID1" "$ID1" "$ID2" >"$PIE/images"
+rec snapdevice "$ID1" esp-idf
+pie snapdevice
+check "T7b: two entries of ANOTHER project do not block this one" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+printf 'snapdevice: %s \nsnapdevice: %s\n' "$ID1" "${ID2:0:63}" >"$PIE/images"
+pie snapdevice
+check "T7b: malformed entries (trailing space, short ID) are not used -> abort" "$PIE/out" aborted 'no verified image'
+# the mapping: every non-comment line must be setup's exact form (re_map), one line per project
+rm -f "$PIE/images"
+n=0
+for l in '  snapdevice: esp-idf' $'\tsnapdevice: esp-idf' 'snapdevice : esp-idf' 'snapdevice:  esp-idf' 'snapdevice: esp-idf ' \
+         $'snapdevice:\tesp-idf' $'snapdevice: esp-idf\r' 'snapdevice:' 'snap..device: esp-idf' 'snapdevice: Esp-idf' \
+         "$(printf 'p%.0s' {1..65}): hello"; do
+  n=$((n + 1)); printf 'other: hello\n%s\n' "$l" >"$PIE/plugins"
+  pie snapdevice
+  check "T7b: malformed mapping line $n (${l@Q}) -> abort" "$PIE/out" aborted 'plugins line 2 is malformed'
+done
+printf '%s: hello\n' "$(printf 'p%.0s' {1..64})" >"$PIE/plugins"
+pie snapdevice
+check "T7b: a 64-character project name is valid" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=' '$PIE/out'"
+printf 'snapdevice: esp-idf\nother: hello\nsnapdevice: hello\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: a project with two mapping lines -> abort" "$PIE/out" aborted 'line 3 is malformed'
+printf 'other: hello\nother: esp-idf\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: a duplicate line of ANOTHER project aborts too (setup rejects the file)" "$PIE/out" aborted 'line 2 is malformed'
+printf 'snapdevice:\tesp-idf\n' >"$PIE/plugins"; printf 'snapdevice: %s\n' "$ID1" >"$PIE/images"
+pie snapdevice
+check "T7b: a tab after the colon aborts even with an image entry" "$PIE/out" aborted 'line 1 is malformed'
+# an entry without a mapping line (unmapped by hand, setup not re-run)
+printf 'other: hello\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: entry present, mapping line removed -> abort" "$PIE/out" aborted 'but no line in'
+rm -f "$PIE/plugins"
+pie snapdevice
+check "T7b: entry present, project-plugins missing -> abort" "$PIE/out" aborted 'but no line in'
+# root_policy: each existing file is checked, whatever the other holds
+printf 'snapdevice: %s\n' "$ID2" >"$PIE/images"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"; RP_BAD=$PIE/images
+pie snapdevice
+check "T7b: project-images failing root_policy -> abort" "$PIE/out" aborted 'images is not readable by you, or not a root-owned file'
+RP_BAD=$PIE/plugins
+pie snapdevice
+check "T7b: entry present, project-plugins failing root_policy -> abort" "$PIE/out" aborted 'plugins is not readable by you, or not a root-owned file'
+rm -f "$PIE/images"
+pie snapdevice
+check "T7b: project-plugins failing root_policy (no images file) -> abort" "$PIE/out" aborted 'plugins is not readable by you, or not a root-owned file'
+RP_BAD=""
+# the build record (project-manifests/<p>): its image must be the entry's ID, its plugin lines the
+# mapping line now, in order – else abort (G1 S-opus.2: a changed line used to run the old image)
+printf 'snapdevice: %s\n' "$ID1" >"$PIE/images"; printf 'snapdevice: esp-idf hello\n' >"$PIE/plugins"
+rec snapdevice "$ID1" esp-idf hello
+pie snapdevice
+check "T7b: record matches the entry and the mapping line (two plugins) -> its ID" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+printf 'snapdevice: esp-idf\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: a plugin removed from the line since the build -> abort" "$PIE/out" aborted 'the mapping changed since its plugin image'
+printf 'snapdevice: esp-idf nosuchplugin\n' >"$PIE/plugins"; rec snapdevice "$ID1" esp-idf
+pie snapdevice
+check "T7b: a plugin added to the line (setup aborted before go-live) -> abort" "$PIE/out" aborted 'the mapping changed since its plugin image'
+printf 'snapdevice: hello esp-idf\n' >"$PIE/plugins"; rec snapdevice "$ID1" esp-idf hello
+pie snapdevice
+check "T7b: the plugin order changed (= build order) -> abort" "$PIE/out" aborted 'the mapping changed since its plugin image'
+printf 'snapdevice: esp-idf\n' >"$PIE/plugins"; rec snapdevice "$ID1" esp-idf-x
+pie snapdevice
+check "T7b: a record plugin whose name only starts like the line's -> abort" "$PIE/out" aborted 'the mapping changed since its plugin image'
+rec snapdevice "$ID1"
+pie snapdevice
+check "T7b: a record without plugin lines -> abort" "$PIE/out" aborted 'the mapping changed since its plugin image'
+rec snapdevice "$ID2" esp-idf
+pie snapdevice
+check "T7b: the record names another image than the entry -> abort" "$PIE/out" aborted "names image ${ID2:0:12}"
+{ echo "image: $ID1 (localhost/claude-box-p-0123456789ab:snapdevice)"; echo "image: $ID2 (x:y)"; echo "plugin: esp-idf 1 sha256 $(psha esp-idf)"; } >"$PIE/man/snapdevice"
+pie snapdevice
+check "T7b: the first image line of the record counts (as setup's manifest_image, grep -m1)" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+rm -f "$PIE/man/snapdevice"
+pie snapdevice
+check "T7b: entry present, build record missing -> abort" "$PIE/out" aborted 'its build record'
+rec snapdevice "$ID1" esp-idf; RP_BAD=$PIE/man/snapdevice
+pie snapdevice
+check "T7b: build record failing root_policy -> abort" "$PIE/out" aborted 'its build record'
+RP_BAD=$PIE/man
+pie snapdevice
+check "T7b: project-manifests folder failing root_policy -> abort" "$PIE/out" aborted 'its build record'
+RP_BAD=""
+pie snapdevice
+check "T7b: control: the same record passes once root_policy does" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+# the plugin files (G1-RT2 S-opus.1): each must still exist, pass root_policy and have the record's
+# sha256 – a file root deleted or edited stops the old image
+pf_abort() { aborted "plugin file $1 changed or removed since the image was built" && grep -qF "sudo chmod 644 $PIE/pd/$1.plugin" "$PIE/out"; }
+rec snapdevice "$ID1" esp-idf; rm -f "$PIE/pd/esp-idf.plugin"
+pie snapdevice
+check "T7b: a plugin file deleted since the build -> abort" "$PIE/out" pf_abort esp-idf
+rec snapdevice "$ID1" esp-idf; echo '# edited' >>"$PIE/pd/esp-idf.plugin"
+pie snapdevice
+check "T7b: a plugin file edited since the build -> abort" "$PIE/out" pf_abort esp-idf
+rm -f "$PIE/pd/esp-idf.plugin"; rec snapdevice "$ID1" esp-idf; RP_BAD=$PIE/pd/esp-idf.plugin
+pie snapdevice
+check "T7b: a plugin file failing root_policy -> abort" "$PIE/out" pf_abort esp-idf
+RP_BAD=$PIE/pd
+pie snapdevice
+check "T7b: the plugin folder failing root_policy -> abort" "$PIE/out" pf_abort esp-idf
+RP_BAD=""
+pie snapdevice
+check "T7b: control: unchanged plugin file, root_policy passes -> its ID" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
+printf 'snapdevice: esp-idf hello\n' >"$PIE/plugins"; rec snapdevice "$ID1" esp-idf hello; echo '# edited' >>"$PIE/pd/hello.plugin"
+pie snapdevice
+check "T7b: the second plugin's file edited -> abort naming it" "$PIE/out" eval "pf_abort hello && ! grep -qF 'plugin file esp-idf' '$PIE/out'"
+rm -f "$PIE/pd/hello.plugin"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"; rec snapdevice "$ID1" esp-idf
+sed -i 's/^\(plugin: esp-idf 1.0\) sha256 .*/\1/' "$PIE/man/snapdevice"; rec_nosha=$(grep -c '^plugin: esp-idf 1.0$' "$PIE/man/snapdevice")
+pie snapdevice
+check "T7b: a record plugin line without sha256 -> abort" "$PIE/out" eval "(( rec_nosha == 1 )) && pf_abort esp-idf && grep -qF 'record truncated or edited' '$PIE/out'"
+# the record's image line as setup's manifest_image reads it (G1-RT2 Bishop 2, S-opus.3, D-opus.3):
+# the FIRST 'image: ' line, strict form, tag "$PLUGIN_IMAGE_PREFIX-*:<project>" – plus parity with setup
+GOOD="image: $ID1 (localhost/claude-box-p-0123456789ab:snapdevice)"
+imgrec() { { printf '%s' "$1"; echo "plugin: esp-idf 1.0 sha256 $(psha esp-idf)"; } >"$PIE/man/snapdevice"; }
+noimg() { aborted 'has no valid image line (truncated or edited?)' && grep -qF 'rebuild: sudo claude-box-setup --plugins-only' "$PIE/out" && ! grep -qF 'names image' "$PIE/out"; }
+imgrec $'image: deadbeef (x:y)\n'"$GOOD"$'\n'
+pie snapdevice
+check "T7b: record: a malformed first image line, a valid one after it -> abort" "$PIE/out" noimg
+imgrec "image: $ID1 (localhost/other-0123:snapdevice)"$'\n'
+pie snapdevice
+check "T7b: record: image tag without the plugin prefix -> abort" "$PIE/out" noimg
+imgrec "image: $ID1 (localhost/claude-box-p-0123456789ab:other)"$'\n'
+pie snapdevice
+check "T7b: record: image tag of another project -> abort" "$PIE/out" noimg
+: >"$PIE/man/snapdevice"
+pie snapdevice
+check "T7b: record: empty -> abort" "$PIE/out" noimg
+imgrec "$GOOD"$'\r\n'
+pie snapdevice
+check "T7b: record: CRLF image line -> abort" "$PIE/out" noimg
+# parity: start accepts the image line exactly when setup's manifest_image does (same ID)
+ncase=0 nbad=0
+for c in "$GOOD"$'\n' $'image: deadbeef (x:y)\n'"$GOOD"$'\n' "$GOOD"$'\n'$'image: deadbeef (x:y)\n' \
+         "image: $ID1 (localhost/other-0123:snapdevice)"$'\n' "image: $ID1 (localhost/claude-box-p-0123456789ab:other)"$'\n' \
+         "$GOOD"$'\r\n' "$GOOD "$'\n' " $GOOD"$'\n' "$GOOD" '' "image:$ID1 (localhost/claude-box-p-01:snapdevice)"$'\n' \
+         "image: ${ID1:0:63} (localhost/claude-box-p-01:snapdevice)"$'\n' "image: $ID1 (localhost/claude-box-p-:snapdevice)"$'\n'; do
+  ncase=$((ncase + 1)); imgrec "$c"
+  m=$( T; manifest_image "$PIE/man/snapdevice" snapdevice ) && ms=ok || ms=no
+  pie snapdevice
+  if (( rc == 0 )) && grep -qx "id=$ID1" "$PIE/out"; then ss=ok; elif noimg; then ss=no; else ss=other; fi
+  [[ $ms == "$ss" && ( $ms == no || ${m%% *} == "$ID1" ) ]] || { nbad=$((nbad + 1)); echo "     parity case $ncase (${c@Q}): setup $ms, start $ss"; }
+done
+check "T7b: record image line: start accepts exactly what setup's manifest_image accepts ($ncase cases)" - eval "(( ncase == 13 && nbad == 0 ))"
+img_re() { grep -oE '=~ \^image:(\\ |[^ ])*' "$1" | sort -u; }
+extract "$SETUP" manifest_image >"$TMP/g_mi"; extract "$START" project_image_entry >"$TMP/g_start"
+r1=$(img_re "$TMP/g_start") r2=$(img_re "$TMP/g_mi")
+check "T7b: start's record image regex and tag rule are setup's manifest_image's" - eval \
+  '[[ -n $r1 && $r1 == "$r2" ]] && grep -qF "== \"\$PLUGIN_IMAGE_PREFIX\"-*\":\$proj\"" "$TMP/g_start" && grep -qF "== \"\$PLUGIN_IMAGE_PREFIX\"-*\":\$2\"" "$TMP/g_mi"'
+check "T7b: start's PLUGIN_IMAGE_PREFIX and PLUGIN_DIR are setup's" - eval \
+  '[[ $(var "$START" PLUGIN_IMAGE_PREFIX | cut -d" " -f1) == $(var "$SETUP" PLUGIN_IMAGE_PREFIX | cut -d" " -f1) ]] \
+   && grep -q "^PLUGIN_DIR=\$CONF/plugins " "$START" && grep -q "^PLUGIN_DIR=\$CONF/plugins " "$SETUP"'
+# texts (G1-RT2 Bishop 1, S-opus.2, D-opus.1)
+rec snapdevice "$ID2" esp-idf
+pie snapdevice
+check "T7b: record/entry mismatch names a setup run in progress and the retry" "$PIE/out" eval \
+  "aborted 'names image ${ID2:0:12}' && grep -qF 'a setup run in progress, or one that stopped in between?' '$PIE/out' \
+   && grep -qF 'if setup is running, retry when it ends; else' '$PIE/out'"
+rec snapdevice "$ID1" esp-idf; RP_BAD=$PIE/man/snapdevice
+pie snapdevice
+check "T7b: record root_policy abort names the mode fix" "$PIE/out" eval \
+  "aborted 'its build record' && grep -qF 'sudo chmod 644 $PIE/man/snapdevice' '$PIE/out' && grep -qF 'sudo chown root:root $PIE/man $PIE/man/snapdevice' '$PIE/out'"
+RP_BAD=""
+check "T7b: setup's download-conflict text warns that the project will not start until rebuilt" - \
+  grep -qF "(until that run has rebuilt the record's project, it does not start – start needs its record)" "$SETUP"
+# the remedy texts (G1 D-opus.2/.5, S-opus.6): a mode fix for a root_policy failure; '--plugins-only
+# drops the entry' only once every mapped project builds; an empty file removes every plugin image
+RP_BAD=$PIE/plugins
+pie snapdevice
+check "T7b: project-plugins root_policy abort names the mode fix" "$PIE/out" eval \
+  "aborted 'plugins is not readable by you' && grep -qF 'sudo chmod 644 $PIE/plugins' '$PIE/out'"
+RP_BAD=$PIE/images
+pie snapdevice
+check "T7b: project-images root_policy abort names the mode fix" "$PIE/out" eval \
+  "aborted 'images is not readable by you' && grep -qF 'sudo chmod 644 $PIE/images' '$PIE/out'"
+RP_BAD=""; printf 'other: hello\n' >"$PIE/plugins"
+pie snapdevice
+check "T7b: entry without a line: the hint is conditional and warns about the empty file" "$PIE/out" eval \
+  "aborted 'but no line in' && grep -qF 'once every mapped project builds' '$PIE/out' \
+   && grep -qF 'without this project' '$PIE/out' && grep -qF 'removes all plugin images not in use' '$PIE/out' \
+   && ! grep -qF 'leave it as an empty file' '$PIE/out'"
+rm -f "$PIE/images"; rm -rf "$PIE/man"
+# start's real root_policy with stat and find stubbed to "root-owned, 0644": only the -L test decides
+extract "$START" root_policy >"$TMP/rp.sh"
+[[ -s $TMP/rp.sh ]] || { echo "FAIL extract: not found: start:root_policy"; exit 1; }
+rp_ok() { ( stat() { echo 0; }; find() { :; }; source "$TMP/rp.sh"; root_policy f "$1" ); }
+printf 'x\n' >"$PIE/target"; ln -sf "$PIE/target" "$PIE/link"
+rp_ok "$PIE/target" && rp=0 || rp=1
+check "T7b: root_policy stub control: a 'root-owned' regular file passes" - eval "(( rp == 0 ))"
+rp_ok "$PIE/link" && rp=0 || rp=1
+check "T7b: start's root_policy refuses a symlink to a file that passes" - eval "(( rp == 1 ))"
+rm -f "$PIE/link" "$PIE/target"
+# plugin_image_use: the podman side, with a stub as_claude that answers 'podman image inspect'
+# from INS_<what> (unset = the inspect fails); image_id may change only on success
+extract "$START" plugin_image_use >"$TMP/piu.sh"
+[[ -s $TMP/piu.sh ]] || { echo "FAIL extract: not found: start:plugin_image_use"; exit 1; }
+BID=$(printf 'c%.0s' {1..64})
+PINS='debian@sha256:x 2.1.332 https://claude.ai/install.sh abc'
+piu() {  # piu INS_x=VALUE … – runs plugin_image_use snapdevice with proj_iid=$ID1, image_id=$BID; prints the result, sets rc
+  local out
+  out=$( unset INS_BPINS INS_ID INS_PPINS; for a in "$@"; do declare "$a"; done
+         IMAGE=localhost/claude-box PROJECT_IMAGES=/etc/claude-box/project-images PROJECT_PLUGINS=/etc/claude-box/project-plugins
+         abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+         as_claude() {  # as_claude podman image inspect -f FORMAT REF
+           [[ "$1 $2 $3 $4" == 'podman image inspect -f' && $# == 6 ]] || { echo "unexpected: $*"; return 99; }
+           case "$5|$6" in
+             '{{index .Labels "claude-box.pins"}}|'"$BID") [[ -v INS_BPINS ]] && echo "$INS_BPINS" ;;
+             '{{.Id}}|'"$ID1")                             [[ -v INS_ID ]] && echo "$INS_ID" ;;
+             '{{index .Labels "claude-box.pins"}}|'"$ID1") [[ -v INS_PPINS ]] && echo "$INS_PPINS" ;;
+             *) echo "unexpected: $*"; return 99 ;;
+           esac
+         }
+         source "$TMP/piu.sh"; image_id=$BID image_name=base proj_iid=$ID1
+         plugin_image_use snapdevice; echo "id=$image_id name=$image_name" ) 2>&1
+  rc=$?; printf '%s\n' "$out" >"$PIE/out"
+}
+piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS"
+check "T7b: plugin image checks pass -> image_id is the plugin image" "$PIE/out" eval \
+  "(( rc == 0 )) && grep -qx 'id=$ID1 name=plugin image of project snapdevice' '$PIE/out'"
+piu_case() {  # piu_case NAME PIECE INS_x=VALUE … – one failing case: abort with PIECE, image_id never printed
+  local name=$1 piece=$2; shift 2
+  piu "$@"
+  check "T7b: $name -> abort, no fallback" "$PIE/out" aborted "$piece"
+}
+piu_case "plugin image missing (inspect fails)" 'is missing or unreadable' "INS_BPINS=$PINS" "INS_PPINS=$PINS"
+piu_case "inspect returns another ID" 'with another ID' "INS_BPINS=$PINS" "INS_ID=$ID2" "INS_PPINS=$PINS"
+piu_case "pins differ" 'other pins than the base image' "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS-old"
+piu_case "plugin image without pins label" 'other pins than the base image' "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS="
+piu_case "base image pins empty" 'has no claude-box.pins label' "INS_BPINS=" "INS_ID=$ID1" "INS_PPINS="
+piu_case "base image inspect fails" 'has no claude-box.pins label' "INS_ID=$ID1" "INS_PPINS=$PINS"
+piu_case "base and plugin label render as '<no value>'" 'has no claude-box.pins label' "INS_BPINS=<no value>" "INS_ID=$ID1" "INS_PPINS=<no value>"
+piu_case "plugin label renders as '<no value>'" 'other pins than the base image' "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=<no value>"
+piu_case "plugin image's label inspect fails" 'cannot read the labels of its plugin image' "INS_BPINS=$PINS" "INS_ID=$ID1"
+piu "INS_BPINS=$PINS" "INS_ID=$ID2" "INS_PPINS=$PINS"
+check "T7b: another ID: the text does not claim a podman message" "$PIE/out" eval "aborted 'with another ID' && ! grep -qF 'message above' '$PIE/out'"
+piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS-old"
+check "T7b: other pins: the text names a setup run that stopped at another project" "$PIE/out" eval \
+  "aborted 'other pins' && grep -qF 'stopped at another mapped project' '$PIE/out'"
+# the --team check (start's block, with a stub as_claude): podman's error is not hidden, an inspect
+# failure is not called 'older than --team', a plugin image is rebuilt by --plugins-only
+awk '/^if \[\[ -n \$team \]\]; then$/ { on = 1; b = "" } on { b = b $0 "\n" }
+     on && /^fi$/ { on = 0; if (b ~ /team-mounts/) { printf "%s", b; exit } }' "$START" >"$TMP/team.sh"
+team_run() {  # team_run proj_iid [LABEL] – LABEL unset: the inspect fails (with a message on stderr)
+  local out
+  out=$( exec 2>&1; team=t image_id=$ID1 image_name=x proj_iid=$1
+         abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+         setup_missing() { abort "$1 – first: sudo claude-box-setup"; }
+         if (( $# > 1 )); then TL=$2; as_claude() { echo "$TL"; }
+         else as_claude() { echo "Error: podman-says-no" >&2; return 125; }; fi
+         source "$TMP/team.sh"; echo "team-ok" ) 2>&1
+  rc=$?; printf '%s\n' "$out" >"$PIE/out"
+}
+check "T7b: --team block extracted" - eval "[[ -s '$TMP/team.sh' ]] && grep -qF 'team-mounts' '$TMP/team.sh'"
+team_run "$ID1" 1
+check "T7b: --team, label 1 -> passes" "$PIE/out" eval "(( rc == 0 )) && grep -qx team-ok '$PIE/out'"
+team_run "$ID1"
+check "T7b: --team, inspect fails -> abort with podman's message, not 'older than --team'" "$PIE/out" eval \
+  "(( rc == 1 )) && grep -qF 'podman-says-no' '$PIE/out' && grep -qF 'cannot read the labels' '$PIE/out' && ! grep -qF 'older than' '$PIE/out'"
+team_run "$ID1" ""
+check "T7b: --team, plugin image without the label -> rebuild with --plugins-only" "$PIE/out" eval \
+  "(( rc == 1 )) && grep -qF 'older than --team' '$PIE/out' && grep -qF 'sudo claude-box-setup --plugins-only' '$PIE/out'"
+team_run "" ""
+check "T7b: --team, base image without the label -> setup" "$PIE/out" eval \
+  "(( rc == 1 )) && grep -qF 'older than --team' '$PIE/out' && grep -qF 'first: sudo claude-box-setup' '$PIE/out' && ! grep -qF 'plugins-only' '$PIE/out'"
+# wiring (grep level: podman)
+check "T7b: start runs plugin_image_use only for a project with an image entry" - eval \
+  "grep -qF 'project_image_entry \"\$project\"' '$START' && grep -qxF 'if [[ -n \$proj_iid ]]; then' '$START' \
+   && grep -qxF '  plugin_image_use \"\$project\"' '$START' \
+   && (( \$(lineof '$START' 'project_image_entry \"\$project\"') + 2 == \$(lineof '$START' '  plugin_image_use \"\$project\"') ))"
+check "T7b: the plugin image is chosen before the team check and the self-test" - eval \
+  "l1=\$(lineof '$START' 'project_image_entry \"\$project\"'); l2=\$(lineof '$START' '--team: image'); \
+   l3=\$(lineof '$START' '--entrypoint /bin/sh \"\$image_id\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
+check "T7b: --team names the image actually checked" - grep -qF '"--team: image ${image_id:0:12} ($image_name) is older' "$START"
+rm_start=$(grep -m1 "^ *local re_map='" "$START" | sed 's/^ *//'); rm_setup=$(grep -m1 "^ *local re_map='" "$SETUP" | sed 's/^ *//')
+check "T7b: start's mapping grammar is setup's re_map" - eval '[[ -n $rm_start && $rm_start == "$rm_setup" ]]'
+# … and the rest of the line grammar, the comment skip and the project-images entry regex (G1 S-opus.5)
+extract "$START" project_image_entry >"$TMP/g_start"; extract "$SETUP" plugins_snapshot >"$TMP/g_setup"
+extract "$SETUP" read_project_images >"$TMP/g_rpi"
+gram() { grep -oE '\$\{#BASH_REMATCH\[1\]\} -le [0-9]+|\$\{BASH_REMATCH\[1\]\} != [^ ]+' "$1" | sort -u | tr '\n' ' '; }
+skip() { sed -n 's/.*\[\[ \$line =~ \([^ ]*\) \]\] && continue.*/\1/p' "$1" | sort -u; }
+entry() { sed -n 's/.*\$line =~ \(\^([^ ]*\\ [^ ]*\) .*/\1/p' "$1" | sort -u; }
+g1=$(gram "$TMP/g_start") g2=$(gram "$TMP/g_setup")
+check "T7b: start's name rules (length, '..') are setup's" - eval '[[ $g1 == *"-le 64"* && $g1 == *"!= *..*"* && $g1 == "$g2" ]]'
+k1=$(skip "$TMP/g_start") k2=$(skip "$TMP/g_setup")
+check "T7b: start's comment/blank skip is setup's" - eval '[[ -n $k1 && $k1 == "$k2" ]]'
+e1=$(entry "$TMP/g_start") e2=$(entry "$TMP/g_rpi")
+check "T7b: start's project-images entry regex is setup's read_project_images" - eval '[[ -n $e1 && $e1 == "$e2" ]]'
+rec_wiring() {
+  grep -q '^PROJECT_MANIFESTS=$CONF/project-manifests' "$START" && grep -q '^PROJECT_MANIFESTS=$CONF/project-manifests' "$SETUP" \
+    && grep -qxF 'image: $iid ($ptag)' "$SETUP" && grep -qF 'rec+="plugin: $n ${PL_VERSION[$n]} sha256' "$SETUP" \
+    && grep -qF "l=\$(grep -m1 '^image: '" "$SETUP"
+}
+check "T7b: start reads the build record setup writes (path, image and plugin lines)" - rec_wiring
+check "T7b: setup's verify abort does not promise the old image unconditionally" - eval \
+  "grep -qF 'only while its' '$SETUP' && grep -qF 'remove its line in \$PROJECT_PLUGINS, then run setup again' '$SETUP'"
+check "T7b: the pins-label comment in setup's Containerfile names --plugins-only" - \
+  grep -qF '# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).' "$SETUP"
+check "T7b: setup and start read the same files" - eval \
+  "grep -qx 'PROJECT_IMAGES=\$CONF/project-images.*' '$START' && grep -q '^PROJECT_IMAGES=\$CONF/project-images' '$SETUP' \
+   && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$START' && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$SETUP'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
