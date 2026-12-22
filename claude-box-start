@@ -1118,7 +1118,9 @@ fi
 # it under /inbox. You put images, files and bundles for the box on the host in
 # $INBOX_ROOT (clipboard paste does not work in the container) and clean them up there – the
 # container can only read (ro,noexec,nosuid,nodev), write nothing into it (so also
-# no symlink), execute nothing. Without the folder everything stays as before.
+# no symlink), execute nothing. Without a folder '$U' can read, /inbox is not mounted and a note
+# says why. Whether the path exists is asked as you AND as '$U': a parent folder one of you
+# cannot search hides it from that one only.
 inbox_mount=()
 if as_claude test -d "$INBOX_ROOT"; then
   if as_claude test -r "$INBOX_ROOT"; then
@@ -1129,10 +1131,10 @@ if as_claude test -d "$INBOX_ROOT"; then
   fi
 elif [[ -d $OLD_INBOX_ROOT ]]; then
   echo "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
-elif [[ -e $INBOX_ROOT || -L $INBOX_ROOT ]]; then
+elif [[ -e $INBOX_ROOT || -L $INBOX_ROOT ]] || as_claude test -e "$INBOX_ROOT" || as_claude test -L "$INBOX_ROOT"; then
   echo "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
 else
-  echo "! Note: $INBOX_ROOT does not exist – /inbox will not be mounted (create it: sudo claude-box-setup)."
+  echo "! Note: $INBOX_ROOT does not exist or cannot be reached by '$U' – /inbox will not be mounted (sudo claude-box-setup)."
 fi
 if (( recover )); then
   echo "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly"

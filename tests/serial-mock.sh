@@ -603,6 +603,34 @@ STATUID=$(id -u) UDEVVAL= FSDEV=$TMP/dev2 run "$TMP/i5" fs
 check "i: node is a symlink (to an owned node) -> abort 'not a device node'" "$TMP/i5" eval \
   "[[ \$rc != 0 ]] && has '$TMP/i5' '$TMP/dev2/ttyACM0 is not a device node' && hasnt '$TMP/i5' NODES"
 
+# ---- inbox note: which note when /inbox is not mounted (the block from 'inbox_mount=()' to its 'fi').
+# as_claude is stubbed: CL_SEES=1 – '$U' can reach the path (runs the test), 0 – '$U' cannot (fails)
+awk '/^inbox_mount=\(\)$/ { on = 1 } on { print } on && /^fi$/ { exit }' "$START" >"$TMP/inbox.sh"
+inbox() {  # inbox DIR – runs the block with INBOX_ROOT=DIR/inbox; output in $TMP/inbox.out
+  ( U=claude INBOX_ROOT=$1/inbox OLD_INBOX_ROOT=$1/old
+    as_claude() { (( CL_SEES )) && "$@"; }
+    source "$TMP/inbox.sh" ) >"$TMP/inbox.out" 2>&1
+}
+check "inbox: block extracted" - eval "[[ -s '$TMP/inbox.sh' ]] && grep -q 'cannot be reached by' '$TMP/inbox.sh'"
+mkdir -p "$TMP/ib1"
+CL_SEES=1 inbox "$TMP/ib1"
+check "inbox: missing for both -> 'does not exist or cannot be reached'" "$TMP/inbox.out" \
+  has "$TMP/inbox.out" "$TMP/ib1/inbox does not exist or cannot be reached by 'claude'"
+mkdir -p "$TMP/ib2/inbox"
+CL_SEES=1 inbox "$TMP/ib2"
+check "inbox: a folder '\$U' can read is mounted" "$TMP/inbox.out" has "$TMP/inbox.out" "Inbox: $TMP/ib2/inbox (host)"
+CL_SEES=0 inbox "$TMP/ib2"
+check "inbox: exists for you, '\$U' cannot reach it -> 'not a folder ... can open'" "$TMP/inbox.out" \
+  has "$TMP/inbox.out" "$TMP/ib2/inbox is not a folder 'claude' can open"
+# exists only for '$U' (a parent you cannot search): as_claude answers -e from another tree
+mkdir -p "$TMP/ib3"
+inbox_hidden() { ( U=claude INBOX_ROOT=$TMP/ib3/inbox OLD_INBOX_ROOT=$TMP/ib3/old
+    as_claude() { [[ $1 == test && $2 == -e ]] && return 0; return 1; }
+    source "$TMP/inbox.sh" ) >"$TMP/inbox.out" 2>&1; }
+inbox_hidden
+check "inbox: exists only for '\$U' (you cannot search a parent) -> not reported as missing" "$TMP/inbox.out" \
+  has "$TMP/inbox.out" "$TMP/ib3/inbox is not a folder 'claude' can open"
+
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
