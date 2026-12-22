@@ -631,6 +631,29 @@ inbox_hidden
 check "inbox: exists only for '\$U' (you cannot search a parent) -> not reported as missing" "$TMP/inbox.out" \
   has "$TMP/inbox.out" "$TMP/ib3/inbox is not a folder 'claude' can open"
 
+# '$U' sees a folder but cannot read it (test -d ok, test -r fails) -> not mounted, the 'not readable' note
+inbox_noread() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/old
+    as_claude() { [[ $1 == test && $2 == -d ]]; }
+    source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1; }
+inbox_noread
+check "inbox: '\$U' sees the folder but cannot read it -> 'not readable for', not mounted" "$TMP/inbox.out" eval \
+  "has '$TMP/inbox.out' '$TMP/ib2/inbox is not readable for' && has '$TMP/inbox.out' 'mount=0'"
+# the old name: only the old folder exists -> the rename note
+mkdir -p "$TMP/ib4/old"
+CL_SEES=1 inbox "$TMP/ib4"
+check "inbox: only the old folder exists -> the rename note" "$TMP/inbox.out" \
+  has "$TMP/inbox.out" "$TMP/ib4/old is now called $TMP/ib4/inbox"
+CL_SEES=0 inbox "$TMP/ib4"
+check "inbox: only the old folder, '\$U' sees nothing -> the rename note" "$TMP/inbox.out" \
+  has "$TMP/inbox.out" "$TMP/ib4/old is now called $TMP/ib4/inbox"
+# old AND new exist, '$U' cannot open the new one: the new folder's problem, not a rename (setup
+# refuses to rename onto an existing folder) – G1 S-opus.4
+mkdir -p "$TMP/ib4/inbox"
+CL_SEES=0 inbox "$TMP/ib4"
+check "inbox: old and new folder, '\$U' cannot open the new one -> 'not a folder ... can open', no rename note" "$TMP/inbox.out" eval \
+  "has '$TMP/inbox.out' '$TMP/ib4/inbox is not a folder' && ! has '$TMP/inbox.out' 'is now called'"
+CL_SEES=1 inbox "$TMP/ib4"
+check "inbox: old and new folder, '\$U' can read the new one -> mounted" "$TMP/inbox.out" has "$TMP/inbox.out" "Inbox: $TMP/ib4/inbox (host)"
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
