@@ -638,6 +638,14 @@ inbox_noread() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/ol
 inbox_noread
 check "inbox: '\$U' sees the folder but cannot read it -> 'not readable for', not mounted" "$TMP/inbox.out" eval \
   "has '$TMP/inbox.out' '$TMP/ib2/inbox is not readable for' && has '$TMP/inbox.out' 'mount=0'"
+# '$U' can list the folder but not search it (test -d and -r ok, -x fails) -> not mounted, the
+# 'not a folder ... can open' note (G1-RT2 S-opus.4, the -x point)
+inbox_nox() { ( U=claude INBOX_ROOT=$TMP/ib2/inbox OLD_INBOX_ROOT=$TMP/ib2/old
+    as_claude() { [[ $1 == test && ( $2 == -d || $2 == -r ) ]]; }
+    source "$TMP/inbox.sh"; echo "mount=${#inbox_mount[@]}" ) >"$TMP/inbox.out" 2>&1; }
+inbox_nox
+check "inbox: '\$U' can read but not search the folder (-x fails) -> 'not a folder ... can open', not mounted" "$TMP/inbox.out" eval \
+  "has '$TMP/inbox.out' '$TMP/ib2/inbox is not a folder' && has '$TMP/inbox.out' 'mount=0' && ! has '$TMP/inbox.out' 'Inbox: '"
 # the old name: only the old folder exists -> the rename note
 mkdir -p "$TMP/ib4/old"
 CL_SEES=1 inbox "$TMP/ib4"
