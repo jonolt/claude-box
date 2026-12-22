@@ -185,13 +185,24 @@ a header of `# @key: value` lines (`name`, `version`, `depends`, `apt`, `env`, `
 build as root; writes below `/opt/<name>` and adds only the entries its `@writes` declares) and `verify`
 (runs like a session: user `box`, read-only system, no network).
 
-**Installing a plugin file:** as root, from your reviewed copy only, with mode 644 –
+**Installing a plugin file:** as root, from your reviewed copy only – run it in that copy's folder
+under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never in the work folder
+`/srv/claude-work/<project>`, which the sandbox can write – with mode 644:
 `sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/` (owned by root, readable by
-everyone, writable by root alone). The folder `/etc/claude-box/plugins` is root's, mode 755, as
-setup creates it. Setup refuses a plugin file that is a symlink, not owned by root or writable by
-group or others; `claude-box-start` checks the same as you, so it must also be readable by you – a
-file installed with mode 600, which setup (root) accepts, blocks the project's sessions until you
-fix the mode (`sudo chmod 644 /etc/claude-box/plugins/<name>.plugin`).
+everyone, writable by root alone). **Reinstalling** a file a project's image was built from (it was
+removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
+check the sha256 recorded in `/etc/claude-box/project-manifests/<project>`
+(`plugin: <name> <version> sha256 <hex>`) before installing, in the same reviewed folder –
+`echo "<hex>  plugins/<name>.plugin" | sha256sum -c - && sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/`.
+If the record has no sha256 for it, there is nothing to check against: install a reviewed version,
+then `sudo claude-box-setup --plugins-only`. The folder `/etc/claude-box/plugins` is root's, mode
+755, as setup creates it. Setup refuses a plugin file that is a symlink, not owned by root or
+writable by group or others; `claude-box-start` checks the same as you, so it must also be readable
+by you – a file installed with mode 600, which setup (root) accepts, blocks the project's sessions
+until you fix the mode. Inspect first (`ls -ld -- /etc/claude-box/plugins /etc/claude-box/plugins/<name>.plugin`):
+a symlink or a file or folder not owned by root – remove it and reinstall as above (chown and chmod
+follow symlinks); otherwise use the guarded command `claude-box-start` prints in its abort (it checks
+and fixes the folder first, then the file).
 
 **Plugin builds are trusted.** A plugin's `build` runs as root in the build container with the
 host network (like `apt-get` in the base build), and its `@apt` packages are installed like the

@@ -98,6 +98,8 @@ PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image (setu
 PLUGIN_DIR=$CONF/plugins              # image plugins, one file each (setup step 7; start checks their sha256)
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (as setup)
 WORK_ROOT=/srv/claude-work            # shared working directory (setup step 4b)
+REVIEWED_ROOT=/srv/claude-reviewed    # your reviewed repos – only you, no claude (as setup step 4d;
+                                      # named in the plugin-file abort's reinstall line)
 INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (setup step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name (only for the notice below)
 # Limits for the Claude container – against fork bombs and full RAM on the host
@@ -137,13 +139,17 @@ warnings=0
 warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
 # drain_typeahead – discard input that is already waiting (typed during the checks above, e.g.
 # an Enter pressed during the self-test, which would otherwise answer the pause unseen): reads
-# lines until none arrives within 0.1 s. Stops at end of input or a read error too – the real
-# read in warn_pause then sees the same end and aborts (fail closed). At most 1000 reads.
+# lines until none arrives within 0.5 s (longer than a key-repeat interval, so a held or
+# repeatedly pressed Enter is drained, not taken as the answer). Stops at end of input or a read
+# error too – the real read in warn_pause then sees the same end and aborts (fail closed). After
+# 1000 lines that kept arriving it aborts ("input keeps arriving") instead of going on to the real
+# read (fail closed: never a confirmation taken from a stream that does not stop).
 # ASSUMPTION: in a terminal's canonical mode a half-typed line (no Enter yet) is not readable,
 # so it is not drained and ends up in the real read – non-empty, so the pause aborts (safe side).
 drain_typeahead() {
   local k
-  for ((k = 0; k < 1000; k++)); do IFS= read -r -t 0.1 _ || break; done
+  for ((k = 0; k < 1000; k++)); do IFS= read -r -t 0.5 _ || return 0; done
+  echo; abort "✗ ABORT: input keeps arriving – Claude not started"
 }
 # warn_pause – no warning: returns at once (reads nothing). Otherwise a summary, the typeahead
 # is drained, then ONLY an empty line (plain Enter) starts Claude; any other reply, end of input
@@ -193,7 +199,7 @@ root_policy() {
 # it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
 project_image_entry() {
   local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 i pf h
-  local -a rsha=()
+  local -a rsha=() reinst=()
   local -A seen=()
   local LC_ALL=C   # the ranges in re_map as in setup
   local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
@@ -300,19 +306,44 @@ project_image_entry() {
         h=$(sha256sum < "$pf") || h=""
         h=${h%% *}
       fi
-      [[ -n $h && $h == "${rsha[i]-}" ]] \
-        || abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
-                 "nothing started (no fallback to the base image). Needed, as setup installs them:" \
-                 "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
-                 "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
-                 "${rsha[i]:-(none – record truncated or edited?)}" \
-                 "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
-                 "Unreadable / wrong mode: sudo chown root:root $PLUGIN_DIR $pf && sudo chmod 755 $PLUGIN_DIR && sudo chmod 644 $pf" \
-                 "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
-                 "Removed on purpose: delete '$p' from the line '$proj: …' in $PROJECT_PLUGINS (the whole line if it is" \
-                 "the only plugin: the project then uses the base image), then: sudo claude-box-setup --plugins-only" \
-                 "Removed by mistake: reinstall the same version from your reviewed copy: sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/" \
-                 "(setup stops at the first mapped project that fails – fix it or remove its line first)"
+      if [[ -z $h || $h != "${rsha[i]-}" ]]; then
+        # The remedies are pasted into a root shell, so they must be safe as printed:
+        # - Mode fix: this abort also fires when $PLUGIN_DIR is group/other-writable, so $pf may be a
+        #   planted symlink (or hardlink) – chown follows symlinks and GNU chmod always does. Hence:
+        #   inspect first; the guard requires a real folder and a regular file, both root's, the file
+        #   with one link; the folder is fixed first (755: nobody else can change its entries after
+        #   that), only then is the file checked and fixed, so the file check cannot be raced.
+        #   chown -h never follows a link (belt and braces: the guard already excludes them).
+        #   ASSUMPTION: $CONF itself is root's and not writable by others (start checks it with
+        #   root_policy at the top) – else $PLUGIN_DIR itself could be swapped after the guard.
+        # - Reinstall: only from the reviewed copy (setup's REVIEWED_ROOT, only you, no claude), never
+        #   the work folder (the sandbox writes it); the recorded sha256 is checked before install.
+        #   Without a recorded sha256 there is nothing to check against: no install line at all.
+        if [[ -n ${rsha[i]-} ]]; then
+          reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
+                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it installs only if the sha256 matches:" \
+                  "echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/")
+        else
+          reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
+                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…)," \
+                  "then: sudo claude-box-setup --plugins-only")
+        fi
+        abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
+              "nothing started (no fallback to the base image). Needed, as setup installs them:" \
+              "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
+              "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
+              "${rsha[i]:-(none – record truncated or edited?)}" \
+              "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
+              "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
+              "if either is a symlink or not root's file: remove it and reinstall (see 'Removed by mistake' below); else run" \
+              "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails):" \
+              "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – see ls -ld above'" \
+              "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
+              "Removed on purpose: delete '$p' from the line '$proj: …' in $PROJECT_PLUGINS (the whole line if it is" \
+              "the only plugin: the project then uses the base image), then: sudo claude-box-setup --plugins-only" \
+              "${reinst[@]}" \
+              "(setup stops at the first mapped project that fails – fix it or remove its line first)"
+      fi
       i=$((i + 1))
     done
   fi
@@ -1407,9 +1438,12 @@ fi
 # Any warning above: wait for Enter (warn_pause). It sits BEFORE the re-checks below – the device
 # re-checks, the project folder re-check and the team re-verification all run after it, so the
 # pause never lies between one of THESE checks and the podman run that relies on it. Not
-# re-checked after the pause: the network self-test, the proxy-match note and the inbox decision
-# (all above). No other session stops the proxy while this one holds the shared session lock
-# (fd 9); if the proxy still dies during the pause, the container has no network (fail closed).
+# re-checked after the pause: the network self-test, the proxy-match note, the inbox decision and
+# the plugin-image decision (project_image_entry / plugin_image_use, all above): a rebuild by root
+# during the pause still runs the old verified image ID (podman run uses $image_id, not a name);
+# if that image was removed meanwhile, podman run --pull=never fails (fail closed, no fallback).
+# No other session stops the proxy while this one holds the shared session lock (fd 9); if the
+# proxy still dies during the pause, the container has no network (fail closed).
 # The inbox mount stays as decided above.
 warn_pause
 # The project folder again (see 'Protection against redirection' above): the pause can be long.

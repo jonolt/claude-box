@@ -12,6 +12,8 @@
 #  script through its EXIT trap – checked by hand), and that Claude's screen really clears. The
 #  typeahead drain is tested through a pipe (queued data, then the answer once the prompt is out),
 #  not a pty: a terminal's canonical mode (a half-typed line is not readable yet) is not covered.
+#  (a) is a grep over the source: it finds only literal '! ' strings ("! … or '! …); a '! ' line
+#  built at run time (e.g. from a variable or printf format) is not seen.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
@@ -157,6 +159,17 @@ check "c: an Enter typed ahead, then end of input -> aborts (the drained Enter d
 ask 1 $'\n' $'no\n' "$TMP/c9"
 check "c: an Enter typed ahead, then a non-empty answer -> aborts" "$TMP/c9" \
   eval "(( $rc != 0 )) && has '$TMP/c9' 'no is not Enter' && hasnt '$TMP/c9' 'rc='"
+# spaced typeahead: Enters 0.2 s apart (a key-repeat / repeated-press rate, longer than the old
+# 0.1 s window) before the prompt, then end of input – all drained, none taken as the answer
+{ for k in 1 2 3 4 5; do printf '\n'; sleep 0.2; done; } | pause 1 >"$TMP/c10" 2>&1; rc=$?
+check "c: Enters 0.2 s apart typed ahead, then end of input -> all drained, aborts (no confirmation)" "$TMP/c10" \
+  eval "(( $rc != 0 )) && has '$TMP/c10' 'no confirmation' && hasnt '$TMP/c10' 'rc='"
+# input that never stops (more than the drain's 1000 lines) -> abort before the prompt, no real read
+yes '' | pause 1 >"$TMP/c11" 2>&1; rc=$?
+check "c: input that keeps arriving (drain cap hit) -> aborts before the prompt, nothing after it runs" "$TMP/c11" \
+  eval "(( $rc != 0 )) && has '$TMP/c11' '✗ ABORT: input keeps arriving – Claude not started' \
+        && hasnt '$TMP/c11' '$PROMPT' && hasnt '$TMP/c11' 'rc='"
+check "c: the drain's quiet window is 0.5 s" - grep -qF 'IFS= read -r -t 0.5 _ || return 0' "$START"
 pause 1 </dev/null >"$TMP/c3" 2>&1; rc=$?
 check "c: 1 warning, EOF -> aborts non-zero, nothing after it runs" "$TMP/c3" \
   eval "(( $rc != 0 )) && has '$TMP/c3' 'no confirmation' && hasnt '$TMP/c3' 'rc='"

@@ -9,7 +9,9 @@
 #  The block under test is cut out of claude-box-start (from 'inbox_mount=()' to its 'fi', never
 #  copied here), so the test always runs the code as committed. as_claude is stubbed (some checks
 #  run its access probe for real, as you, on folders with plain modes). What it does NOT cover:
-#  real sudo/ACLs on the host and the podman mount itself.
+#  real sudo/ACLs on the host and the podman mount itself. The ACL case (a folder only an ACL
+#  opens for '$U') is host-only: the check with test -r/-x stubbed to fail only guards against a
+#  regression to the old test -r/-x probe; it does not show that a real ACL is honoured.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
