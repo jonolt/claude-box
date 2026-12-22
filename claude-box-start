@@ -188,7 +188,7 @@ root_policy() {
 # line (as setup's manifest_image reads it), does not name that image or lists other plugins than its
 # mapping line now (the line changed, and no setup run has rebuilt the project since – e.g. it
 # stopped at an earlier project); and when a plugin file of the line is gone, fails root_policy or
-# no longer has the sha256 in the record (root edited or deleted it; setup rebuilds or aborts).
+# no longer has the sha256 in the record (root edited, deleted or made it unreadable; setup rebuilds or aborts).
 # Remedies that run setup: setup stops at the first mapped project that fails, so the projects after
 # it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
 project_image_entry() {
@@ -301,11 +301,18 @@ project_image_entry() {
         h=${h%% *}
       fi
       [[ -n $h && $h == "${rsha[i]-}" ]] \
-        || abort "✗ ABORT: project '$proj': plugin file $p changed or removed since the image was built – re-run setup, or fix the file" \
-                 "$pf must exist, be a root-owned file nobody else can write and readable by you (its folder too)," \
-                 "and have the sha256 in $mf: ${rsha[i]:-(none – record truncated or edited?)}" \
-                 "nothing started (no fallback to the base image) – run: sudo claude-box-setup --plugins-only" \
-                 "(a mode fix: sudo chown root:root $pf && sudo chmod 644 $pf)"
+        || abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
+                 "nothing started (no fallback to the base image). Needed, as setup installs them:" \
+                 "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
+                 "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
+                 "${rsha[i]:-(none – record truncated or edited?)}" \
+                 "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
+                 "Unreadable / wrong mode: sudo chown root:root $PLUGIN_DIR $pf && sudo chmod 755 $PLUGIN_DIR && sudo chmod 644 $pf" \
+                 "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
+                 "Removed on purpose: delete '$p' from the line '$proj: …' in $PROJECT_PLUGINS (the whole line if it is" \
+                 "the only plugin: the project then uses the base image), then: sudo claude-box-setup --plugins-only" \
+                 "Removed by mistake: reinstall the same version from your reviewed copy: sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/" \
+                 "(setup stops at the first mapped project that fails – fix it or remove its line first)"
       i=$((i + 1))
     done
   fi

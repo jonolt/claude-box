@@ -185,6 +185,14 @@ a header of `# @key: value` lines (`name`, `version`, `depends`, `apt`, `env`, `
 build as root; writes below `/opt/<name>` and adds only the entries its `@writes` declares) and `verify`
 (runs like a session: user `box`, read-only system, no network).
 
+**Installing a plugin file:** as root, from your reviewed copy only, with mode 644 –
+`sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/` (owned by root, readable by
+everyone, writable by root alone). The folder `/etc/claude-box/plugins` is root's, mode 755, as
+setup creates it. Setup refuses a plugin file that is a symlink, not owned by root or writable by
+group or others; `claude-box-start` checks the same as you, so it must also be readable by you – a
+file installed with mode 600, which setup (root) accepts, blocks the project's sessions until you
+fix the mode (`sudo chmod 644 /etc/claude-box/plugins/<name>.plugin`).
+
 **Plugin builds are trusted.** A plugin's `build` runs as root in the build container with the
 host network (like `apt-get` in the base build), and its `@apt` packages are installed like the
 base image's. Review a plugin file and what it downloads as you would review root code, and
@@ -330,8 +338,15 @@ packages are trusted like the base image's.
   of its mapping line now, in order – else start aborts (the line changed, e.g. a plugin removed,
   and no setup run has rebuilt the project since);
 - each of those plugin files `/etc/claude-box/plugins/<n>.plugin` must still exist, pass
-  `root_policy` and have the sha256 in the record – else start aborts (root deleted or edited it:
-  the old image is not used; re-run setup, or fix the file);
+  `root_policy` (owner root, mode 644 as installed, readable by you; its folder root's, mode 755)
+  and have the sha256 in the record – else start aborts, and the old image is not used. The abort
+  names the causes – unreadable, removed or changed – and the fix for each: if setup is running
+  right now, wait for it to end and retry; a wrong mode: `sudo chown root:root` and `sudo chmod 644`
+  the file (`755` the folder); a new version installed on purpose: `sudo claude-box-setup
+  --plugins-only`; a plugin removed on purpose: delete it from the project's line in
+  `/etc/claude-box/project-plugins` (the whole line if it was the only plugin – the project then
+  uses the base image), then `sudo claude-box-setup --plugins-only`; removed by mistake: reinstall
+  the same version from your reviewed copy;
 - the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
   pin bump) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at

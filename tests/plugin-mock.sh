@@ -1217,7 +1217,25 @@ pie snapdevice
 check "T7b: control: the same record passes once root_policy does" "$PIE/out" eval "(( rc == 0 )) && grep -qx 'id=$ID1' '$PIE/out'"
 # the plugin files (G1-RT2 S-opus.1): each must still exist, pass root_policy and have the record's
 # sha256 – a file root deleted or edited stops the old image
-pf_abort() { aborted "plugin file $1 changed or removed since the image was built" && grep -qF "sudo chmod 644 $PIE/pd/$1.plugin" "$PIE/out"; }
+# pf_abort NAME – the abort names the causes and every remedy as setup requires it (the mode fix
+# incl. the folder, 755 as setup's 'install -d -m 755'; wait for a running setup; unmapping a removed
+# plugin in the mapping file; the reinstall line as setup's header documents it)
+pf_abort() {
+  aborted "plugin file $1 is unreadable, removed or changed since its image was built" \
+    && grep -qF "sudo chown root:root $PIE/pd $PIE/pd/$1.plugin && sudo chmod 755 $PIE/pd && sudo chmod 644 $PIE/pd/$1.plugin" "$PIE/out" \
+    && grep -qF "If claude-box-setup is running right now" "$PIE/out" \
+    && grep -qF "wait for it to end, then retry" "$PIE/out" \
+    && grep -qF "Removed on purpose: delete '$1' from the line 'snapdevice: …' in $PIE/plugins" "$PIE/out" \
+    && grep -qF "sudo install -m 644 plugins/$1.plugin $PIE/pd/" "$PIE/out" \
+    && grep -qF "owner root, mode 644, readable by you" "$PIE/out"
+}
+check "T7b: the plugin-file abort's reinstall line is setup's documented one" "$SETUP" \
+  grep -qF '#    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/' "$SETUP"
+check "T7b: the plugin-file abort's folder mode is the one setup creates" "$SETUP" \
+  grep -qF 'install -d -m 755 -o root -g root "$PLUGIN_DIR"' "$SETUP"
+check "T7b: the plugin-file abort's mapping file is setup's" "$SETUP" \
+  grep -qF 'PROJECT_PLUGINS=$CONF/project-plugins' "$SETUP"
+check "T7b: the old plugin-file headline is gone" "$START" eval "! grep -qF 'changed or removed since the image was built' '$START'"
 rec snapdevice "$ID1" esp-idf; rm -f "$PIE/pd/esp-idf.plugin"
 pie snapdevice
 check "T7b: a plugin file deleted since the build -> abort" "$PIE/out" pf_abort esp-idf
