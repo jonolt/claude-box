@@ -311,10 +311,14 @@ packages are trusted like the base image's.
   the entry once every mapped project builds (setup stops at the first one that fails – fix it or
   remove its line first). A missing `project-plugins` unmaps nothing: put it back without that
   project's line. An empty file unmaps every project, and setup then removes all plugin images
-  (mapping them again means full rebuilds);
-- the project's build record `project-manifests/<p>` (written by setup with the entry) must name the
-  same image and list exactly the plugins of its mapping line now, in order – else start aborts
-  (the line changed, e.g. a plugin removed, and no setup run has rebuilt the project since);
+  not in use (mapping them again means full rebuilds);
+- the project's build record `project-manifests/<p>` (written by setup with the entry) must have a
+  valid first `image:` line (as setup reads it), name the same image and list exactly the plugins
+  of its mapping line now, in order – else start aborts (the line changed, e.g. a plugin removed,
+  and no setup run has rebuilt the project since);
+- each of those plugin files `/etc/claude-box/plugins/<n>.plugin` must still exist, pass
+  `root_policy` and have the sha256 in the record – else start aborts (root deleted or edited it:
+  the old image is not used; re-run setup, or fix the file);
 - the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
   pin bump) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
@@ -350,14 +354,24 @@ that decision – is not decided yet.
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.
-- T7b race: a setup run during a start can remove the checked plugin image before `podman run`;
-  start then fails closed. Removed before or during the self-test, start shows only
+- T7b race: a setup run during a start can remove the checked plugin image before `podman run`
+  (podman refuses to remove an image in use, so not during the self-test or the session); start
+  then fails closed. Removed before the self-test, start shows only
   `self-test could not be run (exit code …)` – the self-test hides podman's output, so this looks
-  like a network fault; removed after it, the session's `podman run` fails with podman's error.
-- T7b plugin changes: start compares a project's mapping line with its build record, not the plugin
-  files – an edited `.plugin` file on an unchanged line is not seen until setup rebuilds the project.
-- T7b label rendering: on the host (Podman 5.7.0, 2026-12-22) a missing label reads as empty and
-  `.Labels` equals `.Config.Labels`; start also treats `<no value>` as missing, in case another
+  like a network fault (with `--team`, removed before its label check: `--team: cannot read the
+  labels` with podman's message); removed after the self-test, the session's `podman run` fails
+  with podman's error. Setup writes the build record just before
+  `project-images`, so a start in between sees the new record with the old entry and aborts
+  (`names image …, project-images …`): retry when setup has ended.
+- T7b plugin changes: start compares each plugin file with its sha256 in the build record (a
+  deleted, edited or no longer root-only file stops the old image), but only when it starts – a
+  session already running keeps its image.
+- T7b interrupted setup: a setup run stopped between writing a project's build record and
+  `project-images` leaves that project unable to start until setup rebuilds it; that rerun does
+  not know the old image's parents (bodies, sys) – remove them by hand (`sudo -u claude podman images -a`).
+- T7b label rendering: inspected by name, base image, Podman 5.7.0 (2026-12-22): a missing label
+  reads as empty and `.Labels` equals `.Config.Labels`. Not checked: inspect by 64-hex ID (what
+  start does) and a plugin image. Start also treats `<no value>` as missing, in case another
   podman version renders a missing label so.
 
 

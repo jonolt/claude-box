@@ -2462,7 +2462,7 @@ unmap_projects() {
     if [[ -e $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
       echo "7 · notice: $PROJECT_PLUGINS does not exist – no project is unmapped (images and records kept);"
       echo "    put it back; to unmap one project, remove just its line; an EMPTY file unmaps every project (setup then"
-      echo "    removes all plugin images – mapping them again means full rebuilds)"
+      echo "    removes all plugin images not in use – mapping them again means full rebuilds)"
     fi
     return 0
   fi
@@ -2705,7 +2705,8 @@ sys: $sys_id
       $1 == "download:" && ($2" "$3" "$5) in old && substr(old[$2" "$3" "$5], 1, 64) != $4 { print $2, $3, $5, "was", old[$2" "$3" "$5] }' \
       "${records[@]}" "$pwork/record.new")
     [[ -z $changed ]] || abort "7 ✗ ABORT: project '$proj': a download has another sha256 than at an earlier build of the same plugin version – not used" \
-                               "$changed" "find out why; to accept: move that record away and run setup again"
+                               "$changed" "find out why; to accept: move that record away and run setup again" \
+                               "(until that run has rebuilt the record's project, it does not start – start needs its record)"
   fi
   # Go live (tag, record, $PROJECT_IMAGES), then the previous image and its parents go unless kept
   plugin_go_live
