@@ -146,16 +146,19 @@ EOF
 
   # wrappers
   { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec idf.py "$@"'; } > "$P/bin/idf"
-  # esptool 5 installs 'esptool' (esptool.py only as a deprecated alias), esptool 4 'esptool.py'
+  # recalled, not checked against esptool's docs: esptool 5 installs 'esptool' (esptool.py only as
+  # a deprecated alias) and esptool 4 'esptool.py' – so take whichever the IDF env has
   { echo '#!/bin/bash'; echo 'set -e'; idf_env
     echo 'if command -v esptool >/dev/null 2>&1; then exec esptool "$@"; else exec esptool.py "$@"; fi'
   } > "$P/bin/idf-esptool"
   chmod 755 "$P/bin/idf" "$P/bin/idf-esptool"
 }
 
-# check_mirror LOCK – the mirror must be non-empty, hold something for every registry component
-# the lock resolved, and no text file below $P may name the build's scratch folder /tmp/dl
-# (emptied after the build; setup's image check looks for /tmp/h/ only).
+# check_mirror LOCK – hard failures: the mirror is empty or missing, or a text file below $P
+# names the build's scratch folder /tmp/dl (emptied after the build; setup's image check looks
+# for /tmp/h/ only). Warning only: a registry component in the lock that the mirror does not
+# seem to hold – that part guesses the lock format and the mirror layout, and a wrong guess must
+# not fail the build; verify's offline reconfigure (no lock, empty cache) is the real check.
 check_mirror() {
   local lock=$1 hits names n ns base miss=()
   [ -n "$(find -P "$P/mirror" -mindepth 1 -type f -print -quit 2>/dev/null)" ] \
@@ -166,19 +169,20 @@ check_mirror() {
   # folder below the mirror is named after it: 'name', or 'namespace__name' / 'namespace-name' /
   # 'namespace.name', optionally followed by '.<anything>' or by '_' or '-' and a digit (a version).
   # 'esp_tinyusb' therefore does not count for 'tinyusb'.
+  local note="verify's offline reconfigure is the real check"
   names=$(awk '/^dependencies:[[:space:]]*$/ { d = 1; next }
                /^[^[:space:]]/ { d = 0 }
                d && /^  [^[:space:]#-][^[:space:]]*:[[:space:]]*$/ {
                  k = $1; sub(/:$/, "", k); gsub(/["\047]/, "", k); if (k ~ /\//) print k }' "$lock")
-  [ -n "$names" ] || { echo "esp-idf: no namespace/name component found in $lock (format changed?)" >&2; exit 1; }
+  [ -n "$names" ] || echo "esp-idf: warning: no namespace/name component found in $lock (format changed?) – mirror contents not checked; $note" >&2
   for n in $names; do
-    case $n in */*/*|*[!A-Za-z0-9_./-]*) echo "esp-idf: unexpected component name '$n' in $lock" >&2; exit 1 ;; esac
+    case $n in */*/*|*[!A-Za-z0-9_./-]*) echo "esp-idf: warning: unexpected component name '$n' in $lock – not checked; $note" >&2; continue ;; esac
     ns=${n%%/*} base=${n#*/}
     ns=${ns//./\\.} base=${base//./\\.}   # '.' literal in the regex
     [ -n "$(find -P "$P/mirror" -regextype posix-extended \
               -regex ".*/($ns(__|-|\\.))?$base(\\.[^/]*|[_-][0-9][^/]*)?" -print -quit)" ] || miss+=("$n")
   done
-  [ ${#miss[@]} -eq 0 ] || { echo "esp-idf: not in the mirror $P/mirror: ${miss[*]}" >&2; exit 1; }
+  [ ${#miss[@]} -eq 0 ] || echo "esp-idf: warning: no file or folder in $P/mirror is named after: ${miss[*]} (layout guess?) – $note" >&2
   hits=$(find -P "$P" -type f ! -path "$P/.plugin" -exec /bin/sh -c 'grep -IlF -- /tmp/dl "$@"; [ $? -le 1 ]' sh {} +) \
     || { echo "esp-idf: scanning $P for /tmp/dl failed" >&2; exit 1; }
   [ -z "$hits" ] || { printf 'esp-idf: these files name the discarded /tmp/dl:\n%s\n' "$hits" >&2; exit 1; }
