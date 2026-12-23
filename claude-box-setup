@@ -37,7 +37,7 @@
 #  reviewed copy under /srv/claude-reviewed/<project> (step 4d), NEVER from
 #  /srv/claude-work/<project>: there the sandbox can change the scripts at any time, even
 #  AFTER your review – what would get installed is whatever it last wrote, as root.
-#    cd /srv/claude-reviewed/claude-sandbox
+#    cd /srv/claude-reviewed/claude-box
 #    git status --porcelain            # must be empty (only reviewed, committed states)
 #    sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/
 #    cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup   # check
@@ -53,10 +53,10 @@
 #    cmp <(git show HEAD:plugins/<name>.plugin) /etc/claude-box/plugins/<name>.plugin
 #  FIRST INSTALL (no /srv/claude-reviewed yet, claude-box-review not installed yet):
 #    sudo install -d -m 0700 -o "$USER" -g "$(id -gn)" /srv/claude-reviewed
-#    git clone <your own copy, e.g. ~/Syncthing/…/claude-sandbox> /srv/claude-reviewed/claude-sandbox
-#    cp /srv/claude-work/claude-sandbox/claude-box-review ~/cbr-start   # take ONE copy,
+#    git clone <your own copy, e.g. ~/Syncthing/…/claude-box> /srv/claude-reviewed/claude-box
+#    cp /srv/claude-work/claude-box/claude-box-review ~/cbr-start   # take ONE copy,
 #    cat -v ~/cbr-start | less          # read EXACTLY this copy completely,
-#    bash ~/cbr-start fetch claude-sandbox <branch>   # then use only it (log, merge)
+#    bash ~/cbr-start fetch claude-box <branch>   # then use only it (log, merge)
 #    rm ~/cbr-start                     # afterwards install as above
 #  (The copy is what you read – the sandbox can change the original in the project folder
 #  at any time. After the merge, the reviewed script is in your copy.)
@@ -1105,7 +1105,7 @@ while :; do
   [[ $(stat -c %u "$p") == 0 && -z $(find "$p" -maxdepth 0 -perm /022) ]] \
     || abort "0 ✗ ABORT: $p can be changed by someone other than root – but setup runs as root" \
                "install first – ONLY from the reviewed copy, NEVER from /srv/claude-work –, then run from there:" \
-               "  cd /srv/claude-reviewed/claude-sandbox && git status --porcelain   # must be empty" \
+               "  cd /srv/claude-reviewed/claude-box && git status --porcelain   # must be empty" \
                "  sudo install -m 755 claude-box-setup claude-box-start claude-box-review claude-box-team /usr/local/bin/" \
                "  sudo claude-box-setup" \
                "no /srv/claude-reviewed yet? → FIRST INSTALL in the header of this script" \
