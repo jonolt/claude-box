@@ -78,14 +78,18 @@ Mitigation, enforced by `claude-box-review`:
 - `sudo claude-box-setup` (no options) runs every step and builds the proxy, base and plugin
   images (from the podman cache); `--update` rebuilds them without cache, `--plugins-only` builds
   only the plugin images.
-- **Device-only run:** `--usb-dfu …` and/or `--usb-serial …` (also `off`) **alone** run the checks
+- **Device-only run:** `--usb-dfu …` and/or `--usb-serial …` (also `off`) **alone** – no other
+  option, any other option makes it a normal run – run the checks
   and steps 1–6c (user, folders, network settings, the udev rules) and then stop – no proxy, base
   or plugin image is built or changed, `/etc/claude-box/project-images` and the build records stay
   as they are, and setup ends with
   `devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)`.
-  It needs an installed box: if user `claude`, the base image or the proxy image does not exist
-  yet (first install), it aborts before changing anything – run plain `sudo claude-box-setup`
-  first, then the device command again. A plugin file is not read in a device-only run. Combined
+  It needs an installed, current box and aborts before changing anything otherwise, each with its
+  own hint: user `claude` missing; claude's runtime dir `/run/user/<uid>` missing (linger) or
+  `podman info` failing as claude (reported as such, not as a missing image); the base or proxy
+  image missing (first install); the base image's `claude-box.pins` label differing from the
+  script's pins (pins bumped, not rebuilt yet). Then run plain `sudo claude-box-setup` first and
+  the device command again. A plugin file is not read in a device-only run. Combined
   with `--update` or `--plugins-only`, the device options are applied and the images are built as
   before. There is no single run for "cached full build + device change": `--update` rebuilds
   without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
@@ -95,10 +99,17 @@ Mitigation, enforced by `claude-box-review`:
   read it with `sudo less`). Line 1: start time (ISO 8601 with zone), setup's sha256 and path, the
   options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
   Ctrl-C). The terminal's last line names the file: `log: /var/log/claude-box/setup-….log` (also
-  after an abort and in a device-only run). Step 7 prints `[HH:MM:SS]` lines per project when the sys, bodies and final builds,
-  the image checks and the verify start, and when the image is recorded. The newest 20 logs are
-  kept, older ones (only files named exactly like that) are deleted. Setup aborts before changing
-  anything if `/var/log/claude-box` is a symlink, not a folder, not root's or writable by others.
+  after an abort and in a device-only run). Step 7 prints `[HH:MM:SS]` lines per project when the
+  sys, bodies and final builds, the image checks and the verify start, and when the image is
+  recorded. The newest 20 logs are kept, older ones (only files named exactly like that) are
+  deleted; aborted runs (also a mistyped option or `--show-updates`) count toward the 20, so a
+  series of failed runs can push out the log of the last good one – copy a log you want to keep.
+  Setup aborts before changing anything if `/var/log/claude-box` is a symlink, not a folder, not
+  root's or writable by others, or if `/var/log` is not root's or is world-writable. Accepted
+  residual: a **group-writable** `/var/log` is allowed (Ubuntu's default is `root:syslog 0775`);
+  a member of that group (the syslog daemon's) could swap `/var/log/claude-box` between setup's
+  check and the file's creation and so make root write or prune exactly-named log files in a
+  folder of its choosing.
   Not logged: a run stopped by the very first checks (script placement, not run via sudo). Setup's
   stdout and stderr both reach the terminal through `tee` (same text; `2>` of the caller no longer
   separates them), so programs started by setup see a pipe, not a terminal. If setup's output is

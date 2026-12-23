@@ -81,30 +81,81 @@ dcase 0 --plugins-only
 dcase 0 --update --usb-serial 10c4:ea60:ABC
 dcase 0 --usb-dfu 2886:0045 --plugins-only
 dcase 0 --usb-serial off --update --plugins-only
+# allowlist: a new option (test-only rewrite: a dummy '--foo' branch in the parser) is not a device option
+sed 's/^    --update)    build_flags=(--no-cache) ;;$/    --foo) ;;\n&/' "$TMP/opts.sh" >"$TMP/opts-foo.sh"
+grep -qx '    --foo) ;;' "$TMP/opts-foo.sh" || { echo "FAIL extract: --foo rewrite did not apply"; exit 1; }
+cp "$TMP/opts.sh" "$TMP/opts.orig"; cp "$TMP/opts-foo.sh" "$TMP/opts.sh"
+dcase 0 --foo
+dcase 0 --usb-serial 10c4:ea60:ABC --foo
+dcase 0 --foo --usb-dfu off
+dcase 1 --usb-dfu off
+cp "$TMP/opts.orig" "$TMP/opts.sh"
+opts --foo >"$TMP/o" 2>&1
+check "16 options: an unknown option still aborts (unchanged parser)" "$TMP/o" eval "has '$TMP/o' \"Unknown option '--foo'\""
 
-# ---- 2. devices_only_ok: user, base image and proxy image must exist (as start checks them)
-# dook USER_EXISTS MISSING_IMAGE – run devices_only_ok with stubs; the stub as_claude logs argv
+# ---- 2. devices_only_ok: user, runtime dir, podman answering, both images, base pins label
+# dook CASE… – run devices_only_ok with stubs, settings as VAR=VALUE words:
+#   UEX=0|1 (user exists), RT=0|1 (runtime dir exists), INFO=0|1 (podman info works),
+#   MISS=<image that does not exist>, BPINS=<label the base image reports>; the stub as_claude logs argv
+PINS='docker.io/library/debian@sha256:x 2.1.332 https://claude.ai/install.sh abc'
 dook() {
-  local uexists=$1 miss=$2
+  local UEX=1 RT=1 INFO=1 MISS=none BPINS=$PINS kv
+  for kv in "$@"; do local "${kv%%=*}=${kv#*=}"; done
+  : >"$TMP/dook.log"
+  mkdir -p "$TMP/rt"; rm -rf "$TMP/rt/1000"; if (( RT )); then mkdir "$TMP/rt/1000"; fi
   # shellcheck disable=SC1090
   ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/dook.sh"
-    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy
-    id() { (( uexists )); }
-    as_claude() { echo "as_claude $*" >>"$TMP/dook.log"; [[ $* != "podman image exists $miss" ]]; }
-    devices_only_ok; echo "OK" )
+    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS
+    id() { (( UEX )); }
+    claude_runtime_dir() { echo "$TMP/rt/1000"; }
+    as_claude() {
+      echo "as_claude $*" >>"$TMP/dook.log"
+      case $* in
+        "podman info "*) (( INFO )) ;;
+        "podman image exists $MISS") return 1 ;;
+        "podman image exists "*) return 0 ;;
+        *'claude-box.pins'*" localhost/claude-box") printf '%s\n' "$BPINS" ;;
+        *) return 9 ;;
+      esac
+    }
+    devices_only_ok; echo "OK" ) >"$TMP/d" 2>&1
+  rc=$?
 }
-: >"$TMP/dook.log"; dook 1 none >"$TMP/d1" 2>&1; rc=$?
-check "16 check: user + both images present -> passes, asks podman 'image exists' for both" "$TMP/d1" eval \
-  "[[ \$rc == 0 ]] && has '$TMP/d1' OK && [[ \$(cat '$TMP/dook.log') == \$'as_claude podman image exists localhost/claude-box\nas_claude podman image exists localhost/claude-box-proxy' ]]"
-: >"$TMP/dook.log"; dook 1 localhost/claude-box >"$TMP/d2" 2>&1; rc=$?
-check "16 check: base image missing -> abort with the hint to run plain setup first" "$TMP/d2" eval \
-  "[[ \$rc == 1 ]] && hasnt '$TMP/d2' OK && has '$TMP/d2' 'localhost/claude-box does not exist (first install?)' && has '$TMP/d2' 'run first: sudo claude-box-setup   (without options'"
-: >"$TMP/dook.log"; dook 1 localhost/claude-box-proxy >"$TMP/d3" 2>&1; rc=$?
-check "16 check: proxy image missing -> abort with the hint" "$TMP/d3" eval \
-  "[[ \$rc == 1 ]] && hasnt '$TMP/d3' OK && has '$TMP/d3' 'localhost/claude-box-proxy does not exist' && has '$TMP/d3' 'run first: sudo claude-box-setup'"
-: >"$TMP/dook.log"; dook 0 none >"$TMP/d4" 2>&1; rc=$?
-check "16 check: user claude missing -> abort before podman is asked" "$TMP/d4" eval \
-  "[[ \$rc == 1 ]] && has '$TMP/d4' \"user 'claude' does not exist yet (first install)\" && [[ ! -s '$TMP/dook.log' ]]"
+dook
+check "16 check: all present, pins equal -> passes; asks info, both images, the base pins label" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ \$(cut -d' ' -f2-4 '$TMP/dook.log') == \$'podman info --format\npodman image exists\npodman image exists\npodman image inspect' ]] \
+   && grep -qx 'as_claude podman image exists localhost/claude-box' '$TMP/dook.log' && grep -qx 'as_claude podman image exists localhost/claude-box-proxy' '$TMP/dook.log'"
+dook MISS=localhost/claude-box
+check "16 check: base image missing -> abort with the hint to run plain setup first" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && hasnt '$TMP/d' OK && has '$TMP/d' 'localhost/claude-box does not exist (first install?)' && has '$TMP/d' 'run first: sudo claude-box-setup   (without options'"
+dook MISS=localhost/claude-box-proxy
+check "16 check: proxy image missing -> abort with the hint" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && hasnt '$TMP/d' OK && has '$TMP/d' 'localhost/claude-box-proxy does not exist' && has '$TMP/d' 'run first: sudo claude-box-setup'"
+dook UEX=0
+check "16 check: user claude missing -> abort before podman is asked" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' \"user 'claude' does not exist yet (first install)\" && [[ ! -s '$TMP/dook.log' ]]"
+dook RT=0
+check "16 check: runtime dir missing -> its own abort (linger hint), podman not asked, no 'image missing' text" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' 'its runtime dir $TMP/rt/1000 does not exist' && has '$TMP/d' 'loginctl show-user claude -p Linger' \
+   && hasnt '$TMP/d' 'does not exist (first install?)' && [[ ! -s '$TMP/dook.log' ]]"
+dook INFO=0
+check "16 check: podman not answering -> its own abort, images not checked, not reported as missing" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' \"'podman info' as claude fails\" && has '$TMP/d' 'this is not the same as a missing image' \
+   && hasnt '$TMP/d' 'does not exist (first install?)' && ! grep -q 'image exists' '$TMP/dook.log'"
+dook "BPINS=docker.io/library/debian@sha256:old 2.1.300 https://claude.ai/install.sh abc"
+check "16 check: base image built with other pins -> abort before step 1, hint plain setup" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && hasnt '$TMP/d' OK && has '$TMP/d' 'was built with other pins than this script' \
+   && has '$TMP/d' 'run plain: sudo claude-box-setup   (rebuilds the images with these pins)' && has '$TMP/d' \"pins:  \$PINS\""
+dook BPINS=
+check "16 check: base image without pins label -> abort" "$TMP/d" eval "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins'"
+# the label read and the pins string are step 7's (same text; pins_str set once, before both)
+bp7=$(grep -F 'bpins=$(as_claude podman image inspect' "$SETUP" | sed 's/^ *//' | sort -u | wc -l)
+check "16 check: the pins-label read is the same line as step 7's (--plugins-only)" - eval \
+  "[[ \$(grep -cF 'bpins=\$(as_claude podman image inspect' '$SETUP') == 2 && $bp7 == 1 ]]"
+check "16 check: pins_str is set once, before the device-only check and step 7" - eval \
+  "[[ \$(grep -c '^ *pins_str=' '$SETUP') == 1 ]] && (( \$(grep -n '^pins_str=' '$SETUP' | cut -d: -f1) < \$(line '$SETUP' 'if (( devices_only )); then devices_only_ok; fi') ))"
+check "16 check: claude_runtime_dir is /run/user/<uid of claude>, as as_claude's" - eval \
+  "grep -qxF 'claude_runtime_dir() { echo \"/run/user/\$(id -u \"\$U\")\"; }' '$SETUP' && grep -qF 'XDG_RUNTIME_DIR=\"/run/user/\$uid\"' '$SETUP'"
 
 # ---- 3. the tail of setup (image builds, step 7) with stubs
 # tailrun DEVICES_ONLY PLUGINS_ONLY – stubs: as_claude/inspect_id/in_image log, podman_build logs and
@@ -207,6 +258,7 @@ case \$mode in
   sleep) sleep 20; echo "not reached" ;;
   many)  for i in \$(seq 2000); do echo "line \$i"; done; echo "after many" >&2 ;;
   ts)    step_ts "'p': sys build start" ;;
+  fds)   echo "\$log_out \$log_err" >'$TMP/logfds'; ls -1 /proc/\$log_tee/fd >'$TMP/teefds' ;;
 esac
 EOF
 LRE='^setup-[0-9]{8}-[0-9]{6}\.log$'
@@ -318,6 +370,30 @@ mkparent "$TMP/l12"; D12=$TMP/l12/var/log/claude-box
 bash "$TMP/logh.sh" "$D12" ts >"$TMP/l12.term" 2>&1
 check "17 step_ts: '  [HH:MM:SS] text' on the terminal and in the log" "$TMP/l12.term" eval \
   "grep -qE \"^  \\[[0-9]{2}:[0-9]{2}:[0-9]{2}\\] 'p': sys build start\$\" '$TMP/l12.term' && grep -qE \"^  \\[[0-9:]{8}\\] 'p': sys build start\$\" '$(newlog "$D12")'"
+
+# 5h. the saved terminal fds ({log_out}, {log_err}) are not handed to tee, as_claude's programs
+# or the lock probe (a lingering child then holds at most tee's pipe, never a second terminal copy)
+mkparent "$TMP/l14"; D14=$TMP/l14/var/log/claude-box
+bash "$TMP/logh.sh" "$D14" fds >"$TMP/l14.term" 2>&1; rc=$?
+read -r lo le <"$TMP/logfds" 2>/dev/null || lo="" le=""
+check "17 fds: tee holds neither saved terminal fd" "$TMP/teefds" eval \
+  "[[ \$rc == 0 && \$lo =~ ^[0-9]+\$ && \$le =~ ^[0-9]+\$ ]] && ! grep -qxE \"\$lo|\$le\" '$TMP/teefds' && grep -qx 1 '$TMP/teefds'"
+{ extract "$SETUP" as_claude; extract "$SETUP" log_fds_close; } >"$TMP/asc.sh"
+grep -q '^log_fds_close() {' "$TMP/asc.sh" && grep -q '^as_claude() {' "$TMP/asc.sh" || { echo "FAIL extract: as_claude/log_fds_close"; exit 1; }
+mkdir -p "$TMP/stub2"; printf '#!/bin/bash
+ls -1 /proc/$$/fd
+' >"$TMP/stub2/sudo"; chmod 755 "$TMP/stub2/sudo"
+# shellcheck disable=SC1090
+( PATH=$TMP/stub2:$PATH; source "$TMP/asc.sh"; U=$(id -un); exec {log_out}>&1 {log_err}>&2
+  echo "$log_out $log_err" >"$TMP/asfds.n"; as_claude podman x ) >"$TMP/asfds" 2>&1; rc=$?
+read -r lo le <"$TMP/asfds.n"
+check "17 fds: as_claude's program gets stdout/stderr but not the saved terminal fds" "$TMP/asfds" eval \
+  "[[ \$rc == 0 ]] && ! grep -qxE '$lo|$le' '$TMP/asfds' && grep -qx 1 '$TMP/asfds' && grep -qx 2 '$TMP/asfds'"
+# shellcheck disable=SC1090
+( PATH=$TMP/stub2:$PATH; source "$TMP/asc.sh"; U=$(id -un); unset log_out log_err; as_claude podman x ) >"$TMP/asfds2" 2>&1; rc=$?
+check "17 fds: as_claude before log_start (no saved fds) works unchanged" "$TMP/asfds2" eval "[[ \$rc == 0 ]] && grep -qx 1 '$TMP/asfds2' && hasnt '$TMP/asfds2' 'ambiguous'"
+check "17 fds: the serial-lock probe (setpriv/runuser) closes them too" - eval \
+  "[[ \$(grep -cE 'lock_state=\\\$\\(log_fds_close; (setpriv|runuser) ' '$SETUP') == 2 ]]"
 
 # ---- 6. wiring of the log (grep level)
 l_root=$(line "$SETUP" '  || abort "Please run as a normal user like this: sudo $self_path"')

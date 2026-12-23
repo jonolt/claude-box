@@ -176,10 +176,18 @@ CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
 #               XDG_RUNTIME_DIR – runtime directory /run/user/<uid>, needed by rootless Podman
 #               DBUS_SESSION_BUS_ADDRESS – session bus of "claude"; without it Podman cannot
 #               use systemd cgroups and prints warnings
+#   log_fds_close – the run log's saved terminal fds are not handed to podman (SETUP RUN LOG)
 as_claude() {
   local uid; uid=$(id -u "$U")
-  ( cd /tmp && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+  ( cd /tmp && log_fds_close && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" )
+}
+# log_fds_close – in a subshell before running a program: close the run log's copies of the
+# terminal ({log_out}, {log_err}; nothing before log_start). Only those – stdout/stderr (tee's pipe)
+# stay, the program writes its output there.
+log_fds_close() {
+  if [[ -n ${log_out:-} ]]; then exec {log_out}>&- {log_err}>&-; fi
+  return 0
 }
 
 # Abort with message
@@ -1202,7 +1210,8 @@ log_start() {
   log_file=$f
   log_prune
   exec {log_out}>&1 {log_err}>&2
-  exec > >(trap '' INT TERM HUP; exec tee -p -a -- "$f") 2>&1
+  # tee gets neither saved terminal copy (they are set here, so the close cannot fail)
+  exec > >(exec {log_out}>&- {log_err}>&-; trap '' INT TERM HUP; exec tee -p -a -- "$f") 2>&1
   log_tee=$!
   trap on_exit_all EXIT
 }
@@ -1256,7 +1265,8 @@ log_start "$@"
 
 # Options:
 #   --update            build images without cache (current apk/apt packages; pins unchanged)
-#   --show-updates      read-only: print the upstream values for the PINS, change nothing
+#   --show-updates      print the upstream values for the PINS; changes nothing of the box (only
+#                       the run log is written, and a differing installer is kept in /var/tmp)
 #   --plugins-only      build only the plugin images (step 7); proxy and base image stay as they are
 #   --base-only         build the proxy and base image, skip step 7: no plugin image is built,
 #                       verified or removed, project-images and project-manifests/ stay as they are,
@@ -1277,12 +1287,13 @@ log_start "$@"
 #   --usb-serial off    remove the serial enablement; without the option: keep it
 #   DEVICE-ONLY RUN: only --usb-dfu and/or --usb-serial (also 'off') given – steps 0–6c as always,
 #   then setup stops: the proxy, base and plugin images (step 7) and $PROJECT_IMAGES stay as they
-#   are. It needs an installed box (user, base and proxy image) – else it aborts before step 1.
+#   are. It needs an installed, current box (devices_only_ok) – else it aborts before step 1.
+#   Any other option (also a future one) makes it a normal run: the detection is an allowlist.
 #   Together with --update, --plugins-only or --base-only, or without options: that run as
 #   described above, with the device options applied in steps 6b/6c.
 # Everything is checked here BEFORE setup changes anything.
 build_flags=()
-other_opts=0     # 1 = an option other than --usb-dfu/--usb-serial was given (a new option must set it too)
+other_opts=0     # 1 = an option other than --usb-dfu/--usb-serial was given (allowlist below)
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
 serial_args=()   # --usb-serial values: empty = keep existing enablement; (off) = remove; otherwise the new list
 show_updates=0
@@ -1292,10 +1303,16 @@ allowed="allowed: [--update] [--plugins-only | --base-only] [--usb-dfu VID:PID|o
 if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
 [[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
+  # Device-only detection is an ALLOWLIST: every option except the device ones (any new one too)
+  # makes the run a normal one. (Values of --usb-dfu/--usb-serial are shifted away in the case.)
   case $1 in
-    --update)    build_flags=(--no-cache); other_opts=1 ;;
-    --plugins-only) plugins_only=1; other_opts=1 ;;
-    --base-only)    base_only=1; other_opts=1 ;;
+    --usb-dfu|--usb-dfu=*|--usb-serial|--usb-serial=*) ;;
+    *) other_opts=1 ;;
+  esac
+  case $1 in
+    --update)    build_flags=(--no-cache) ;;
+    --plugins-only) plugins_only=1 ;;
+    --base-only)    base_only=1 ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
@@ -1310,8 +1327,8 @@ done
 (( ! (plugins_only && base_only) )) \
   || abort "--plugins-only and --base-only exclude each other (nothing changed) – $allowed"
 # Device-only run (see the options above): device options given, nothing else. --update,
-# --plugins-only and --base-only each set other_opts, so with any of them the device options are
-# applied (steps 6b/6c) in an otherwise normal run of that mode.
+# --plugins-only and --base-only each set other_opts (allowlist above), so with any of them the
+# device options are applied (steps 6b/6c) in an otherwise normal run of that mode.
 devices_only=0
 if (( ! other_opts )) && [[ -n $usb_arg || ${#serial_args[@]} -gt 0 ]]; then devices_only=1; fi
 if (( show_updates )); then show_updates; exit 0; fi
@@ -1320,6 +1337,9 @@ pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)"
                  "then set them in the reviewed copy, commit, review, install (header of this script)"
 ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
 DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
+# The pins as the base image's claude-box.pins label must read (Containerfile LABEL; step 7 and the
+# device-only check compare it)
+pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
 # One setup at a time: two runs would build, tag and write $CONF files over each other
 exec 9> /run/claude-box-setup.lock
 flock -n 9 || abort "✗ ABORT: another claude-box-setup is running (lock /run/claude-box-setup.lock)"
@@ -1406,20 +1426,37 @@ check_4c
 check_4d
 check_4e
 
-# Device-only run: it builds no image, so the box must be installed already – the user and both
-# images 'start' needs, checked as 'start' checks them (podman image exists, as claude). Read-only;
-# before step 1, so a first install aborts before anything is changed. A podman that cannot answer
-# (e.g. no runtime dir yet) counts as missing – fail closed, the hint is the same.
+# Device-only run: it builds no image, so the box must be installed and current already – checked
+# in this order, each with its own hint: the user; claude's runtime dir (linger, step 3) and a
+# podman that answers as claude; both images 'start' needs (podman image exists, as start checks
+# them); the base image's claude-box.pins label equal to this script's pins (the check of step 7
+# with --plugins-only; start compares plugin images against it). The proxy image has no pins label.
+# Read-only; before step 1, so nothing is changed when it aborts.
+claude_runtime_dir() { echo "/run/user/$(id -u "$U")"; }
 devices_only_ok() {
-  local img
+  local img rt bpins again="then this command again"
   id "$U" &>/dev/null \
     || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
-             "run first: sudo claude-box-setup   (without options), then this command again"
+             "run first: sudo claude-box-setup   (without options), $again"
+  rt=$(claude_runtime_dir)
+  [[ -d $rt ]] \
+    || abort "✗ ABORT: device options alone need podman as '$U', but its runtime dir $rt does not exist" \
+             "(linger not enabled yet, or the user session is not up) – check: loginctl show-user $U -p Linger" \
+             "run plain: sudo claude-box-setup   (step 3 enables linger), $again"
+  as_claude podman info --format '{{.Host.NetworkBackend}}' >/dev/null 2>&1 \
+    || abort "✗ ABORT: device options alone need podman as '$U', but 'podman info' as $U fails" \
+             "check: sudo -u $U XDG_RUNTIME_DIR=$rt podman info" \
+             "(images were not checked – this is not the same as a missing image)"
   for img in "$IMAGE" "$PROXY_IMAGE"; do
     as_claude podman image exists "$img" \
       || abort "✗ ABORT: device options alone build no images, but $img does not exist (first install?)" \
-               "run first: sudo claude-box-setup   (without options; it keeps the stored devices), then this command again"
+               "run first: sudo claude-box-setup   (without options; it keeps the stored devices), $again"
   done
+  bpins=$(as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$IMAGE" 2>/dev/null) || bpins=""
+  [[ $bpins == "$pins_str" ]] \
+    || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built with other pins than this script's" \
+             "image: ${bpins@Q}" "pins:  $pins_str" \
+             "run plain: sudo claude-box-setup   (rebuilds the images with these pins), $again"
   return 0
 }
 if (( devices_only )); then devices_only_ok; fi
@@ -2208,10 +2245,10 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
     lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
     lock_state=
     if command -v setpriv >/dev/null; then
-      lock_state=$(setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
+      lock_state=$(log_fds_close; setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
                      -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
     elif command -v runuser >/dev/null; then
-      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+      lock_state=$(log_fds_close; runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
     fi
     if [[ ${lock_state##*$'\n'} == held ]]; then
       echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
