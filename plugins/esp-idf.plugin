@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: esp-idf
-# @version: 1
+# @version: 2
 # @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
 # @path: /opt/esp-idf/bin
 # @git-safe: /opt/esp-idf/idf
@@ -16,16 +16,30 @@
 #              (espressif/usb_device_uac, esp_tinyusb, tinyusb + their dependencies)
 #   selftest/  minimal esp32s3 project depending on usb_device_uac; verify builds it offline
 #   bin/idf          wrapper: the IDF env, then idf.py "$@"   (the only names on PATH: idf, idf-esptool)
-#   bin/idf-esptool  wrapper: the IDF env, then esptool "$@"  (e.g. merge-bin, image-info)
-#   BUILD-INFO       IDF tag + commit, component versions – what this image was built from
+#   bin/idf-esptool  wrapper: the IDF env, then esptool "$@" (esptool.py if the IDF env has no
+#                    'esptool' command), e.g. merge-bin, image-info
+#   BUILD-INFO       IDF tag + commit, target, build date and the full resolved dependencies.lock:
+#                    the list of exactly which components (name + version) the mirror holds
 #
 # Run time: the box has no network. idf.py resolves registry dependencies from mirror/ only
-# (IDF_COMPONENT_LOCAL_STORAGE_URL); a dependency that is not in the mirror fails to resolve –
-# add it to SELFTEST_DEPS below and rebuild the image. Caches go to the session home (ccache,
-# component manager cache). Builds write only to the project folder in /work.
+# (IDF_COMPONENT_LOCAL_STORAGE_URL). A component that is not in the mirror – or a version of it
+# that is not (e.g. a project's own dependencies.lock or idf_component.yml asks for another
+# version than the one BUILD-INFO lists) – fails to resolve offline; there is no fallback.
+# Caches go to the session home (ccache, component manager cache). Builds write only to the
+# project folder in /work.
+#
+# Adding a registry dependency (or changing a version range):
+#   1. add a line to SELFTEST_DEPS below ('namespace/name: "<range>"', idf_component.yml syntax)
+#      and bump @version;
+#   2. reinstall this file on the host as the reviewed copy setup reads (see README, "Image
+#      plugins"), then from that reviewed copy run: sudo claude-box-setup --plugins-only
+#   3. check the new BUILD-INFO (its dependencies.lock part) for the versions now mirrored.
+# The mirror holds what the selftest project resolves to (all ranges resolved at image build
+# time), nothing more: a dependency your firmware needs must be in SELFTEST_DEPS.
 #
 # Trust: build downloads ESP-IDF from github.com (tag pinned below; the commit is recorded in
-# BUILD-INFO – pin it in IDF_COMMIT once you have reviewed it), the toolchains from
+# BUILD-INFO's first line – after reviewing the first build's BUILD-INFO, pin that commit in
+# IDF_COMMIT, so a moved tag fails the next build instead of changing the image), the toolchains from
 # dl.espressif.com (idf_tools.py checks their sha256 against idf/tools/tools.json), Python packages
 # from PyPI (IDF's constraints file) and components from components.espressif.com.
 
@@ -61,12 +75,15 @@ build() {
   # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
   export IDF_COMPONENT_CACHE_PATH=/tmp/dl/components CCACHE_DISABLE=1
   mkdir -p "$P/bin" /tmp/dl
+  local idf_head built
 
   git clone --branch "$IDF_TAG" --depth 1 --recurse-submodules --shallow-submodules \
     https://github.com/espressif/esp-idf.git "$IDF_PATH"
-  if [ -n "$IDF_COMMIT" ]; then
-    [ "$(git -C "$IDF_PATH" rev-parse HEAD)" = "$IDF_COMMIT" ] \
-      || { echo "esp-idf: $IDF_TAG is not commit $IDF_COMMIT" >&2; exit 1; }
+  # plain assignments: set -e stops here if git fails ($(...) inside echo/[ ] args is not checked)
+  idf_head=$(git -C "$IDF_PATH" rev-parse HEAD)
+  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  if [ -n "$IDF_COMMIT" ] && [ "$idf_head" != "$IDF_COMMIT" ]; then
+    echo "esp-idf: $IDF_TAG is commit $idf_head, not IDF_COMMIT $IDF_COMMIT" >&2; exit 1
   fi
 
   "$IDF_PATH/install.sh" "$TARGET"
@@ -98,29 +115,73 @@ void app_main(void) {
 EOF
 
   # Resolve against the real registry (writes dependencies.lock), then mirror what it resolved.
-  # Done in a scratch copy: the selftest tree in the image stays source-only.
+  # Done in a scratch copy, so no build output lands in the image: the selftest tree there holds
+  # the sources plus the resolved dependencies.lock (copied back below), nothing else.
   cp -r "$st" /tmp/dl/st
-  ( . "$IDF_PATH/export.sh" >/dev/null
+  ( # export.sh is not written for set -eu (unset variables, failing probes): relax both while
+    # it runs, then check its own status – a real failure still stops the build.
+    # ASSUMPTION: export.sh signals failure by its return status (not by printing only).
+    set +eu
+    # shellcheck disable=SC1091
+    . "$IDF_PATH/export.sh" >/dev/null
+    rc=$?
+    set -eu
+    [ "$rc" -eq 0 ] || { echo "esp-idf: . $IDF_PATH/export.sh failed (status $rc)" >&2; exit 1; }
     cd /tmp/dl/st
     idf.py set-target "$TARGET"
     idf.py reconfigure
     compote registry sync --project-dir /tmp/dl/st "$P/mirror"
     cp dependencies.lock "$st/dependencies.lock"
     {
-      echo "esp-idf $IDF_TAG $(git -C "$IDF_PATH" rev-parse HEAD)"
+      echo "esp-idf $IDF_TAG $idf_head"
       echo "target $TARGET"
-      echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      echo "built $built"
       echo "--- dependencies.lock"
       cat dependencies.lock
     } > "$P/BUILD-INFO"
   )
   # the lock file may name the scratch path; keep it out of the image text
   sed -i 's#/tmp/dl/st#/opt/esp-idf/selftest#g' "$st/dependencies.lock" "$P/BUILD-INFO"
+  check_mirror "$st/dependencies.lock"
 
   # wrappers
   { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec idf.py "$@"'; } > "$P/bin/idf"
-  { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec esptool.py "$@"'; } > "$P/bin/idf-esptool"
+  # esptool 5 installs 'esptool' (esptool.py only as a deprecated alias), esptool 4 'esptool.py'
+  { echo '#!/bin/bash'; echo 'set -e'; idf_env
+    echo 'if command -v esptool >/dev/null 2>&1; then exec esptool "$@"; else exec esptool.py "$@"; fi'
+  } > "$P/bin/idf-esptool"
   chmod 755 "$P/bin/idf" "$P/bin/idf-esptool"
+}
+
+# check_mirror LOCK – the mirror must be non-empty, hold something for every registry component
+# the lock resolved, and no text file below $P may name the build's scratch folder /tmp/dl
+# (emptied after the build; setup's image check looks for /tmp/h/ only).
+check_mirror() {
+  local lock=$1 hits names n ns base miss=()
+  [ -n "$(find -P "$P/mirror" -mindepth 1 -type f -print -quit 2>/dev/null)" ] \
+    || { echo "esp-idf: the component mirror $P/mirror is empty or missing" >&2; exit 1; }
+  # ASSUMPTION: dependencies.lock is YAML with a top-level 'dependencies:' map whose keys (indent
+  # 2) are the components; registry components are 'namespace/name', 'idf' has no slash.
+  # ASSUMPTION: the mirror layout is not known; a component counts as present if some file or
+  # folder below the mirror is named after it: 'name', or 'namespace__name' / 'namespace-name' /
+  # 'namespace.name', optionally followed by '.<anything>' or by '_' or '-' and a digit (a version).
+  # 'esp_tinyusb' therefore does not count for 'tinyusb'.
+  names=$(awk '/^dependencies:[[:space:]]*$/ { d = 1; next }
+               /^[^[:space:]]/ { d = 0 }
+               d && /^  [^[:space:]#-][^[:space:]]*:[[:space:]]*$/ {
+                 k = $1; sub(/:$/, "", k); gsub(/["\047]/, "", k); if (k ~ /\//) print k }' "$lock")
+  [ -n "$names" ] || { echo "esp-idf: no namespace/name component found in $lock (format changed?)" >&2; exit 1; }
+  for n in $names; do
+    case $n in */*/*|*[!A-Za-z0-9_./-]*) echo "esp-idf: unexpected component name '$n' in $lock" >&2; exit 1 ;; esac
+    ns=${n%%/*} base=${n#*/}
+    ns=${ns//./\\.} base=${base//./\\.}   # '.' literal in the regex
+    [ -n "$(find -P "$P/mirror" -regextype posix-extended \
+              -regex ".*/($ns(__|-|\\.))?$base(\\.[^/]*|[_-][0-9][^/]*)?" -print -quit)" ] || miss+=("$n")
+  done
+  [ ${#miss[@]} -eq 0 ] || { echo "esp-idf: not in the mirror $P/mirror: ${miss[*]}" >&2; exit 1; }
+  hits=$(find -P "$P" -type f ! -path "$P/.plugin" -exec /bin/sh -c 'grep -IlF -- /tmp/dl "$@"; [ $? -le 1 ]' sh {} +) \
+    || { echo "esp-idf: scanning $P for /tmp/dl failed" >&2; exit 1; }
+  [ -z "$hits" ] || { printf 'esp-idf: these files name the discarded /tmp/dl:\n%s\n' "$hits" >&2; exit 1; }
 }
 
 verify() {
@@ -131,15 +192,41 @@ verify() {
   sox --version
   python3 -c 'import numpy, serial'
   if touch "$P/x" 2>/dev/null; then echo "/opt/esp-idf is writable" >&2; exit 1; fi
-  # offline build of the selftest project: toolchain + mirrored UAC components
-  cp -r "$P/selftest" /work/selftest
+  [ -s "$P/BUILD-INFO" ] || { echo "esp-idf: $P/BUILD-INFO is empty or missing" >&2; exit 1; }
+  [ -n "$(find -P "$P/mirror" -mindepth 1 -type f -print -quit 2>/dev/null)" ] \
+    || { echo "esp-idf: the component mirror $P/mirror is empty or missing" >&2; exit 1; }
+  # /opt/esp-idf is read-only (chmod -R a-w): copies must be made writable, or set-target and
+  # build cannot write sdkconfig, build/ and managed_components/
+  # 1. the solver offline, before anything fills a cache: a copy WITHOUT dependencies.lock, with
+  #    its own empty home (component cache), must resolve the dependencies from the mirror alone
+  local d dep
+  cp -r --no-preserve=mode "$P/selftest" /work/solve
+  chmod -R u+w /work/solve
+  cd /work/solve
+  rm -f dependencies.lock
+  mkdir -p /work/solve-home
+  HOME=/work/solve-home idf set-target "$TARGET"    # sets the target (may already resolve)
+  # resolve again from nothing: no lock, no managed_components, an empty cache
+  rm -rf dependencies.lock managed_components /work/solve-home
+  mkdir -p /work/solve-home
+  HOME=/work/solve-home idf reconfigure
+  [ -s dependencies.lock ] || { echo "esp-idf: offline reconfigure wrote no dependencies.lock" >&2; exit 1; }
+  for d in "${SELFTEST_DEPS[@]}"; do
+    dep=${d%%:*}; dep=${dep//\"/}; dep=${dep//\'/}
+    grep -qF -- "$dep" dependencies.lock || { echo "esp-idf: offline resolution lacks $dep" >&2; exit 1; }
+  done
+  cd /work && rm -rf /work/solve /work/solve-home
+  # 2. offline build of the selftest project with its shipped lock: toolchain + mirrored components
+  cp -r --no-preserve=mode "$P/selftest" /work/selftest
+  chmod -R u+w /work/selftest
   cd /work/selftest
   idf set-target "$TARGET"
   idf build
   [ -f build/selftest.bin ]
   # flash_args names files relative to build/; esptool 5 spells it merge-bin, 4 merge_bin
   ( cd build && { idf-esptool --chip "$TARGET" merge-bin -o /work/merged.bin @flash_args \
-                  || idf-esptool --chip "$TARGET" merge_bin -o /work/merged.bin @flash_args; } )
+                  || { echo "esp-idf verify: merge-bin failed (error above); retrying as merge_bin (esptool 4)" >&2
+                       idf-esptool --chip "$TARGET" merge_bin -o /work/merged.bin @flash_args; }; } )
   [ -s /work/merged.bin ]
   idf monitor --help >/dev/null
 }
