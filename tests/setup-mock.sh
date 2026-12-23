@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  tests/setup-mock.sh – checks claude-box-setup's run control: the device-only run (item 16:
-#  option detection, the installed-box check, the stop after step 6c). No root, no network, no
-#  podman; writes only to a mktemp directory that is removed at the end.
+#  option detection, the installed-box check, the stop after step 6c) and the run log (item 17:
+#  folder checks, file mode, first/last line on success, abort, exit code and Ctrl-C, the tee with
+#  a closed terminal pipe, retention, step-7 timestamps). No root, no network, no podman; writes
+#  only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/setup-mock.sh      (exit 0 = all PASS)
 #
 #  Like the other mock tests, the code under test is cut out of setup (functions by name, two
 #  top-level slices by their first/last line) and never copied here: the option parser (from
 #  'build_flags=()' up to the --show-updates dispatch) and the tail of setup (from the
 #  device-only stop after step 6c to the end of the file, i.e. the image builds and step 7) run
-#  with stubs (as_claude logs its argv, podman_build logs and exits 99). NOT covered: steps 1–6c
-#  themselves (they need root and udev), anything podman does.
+#  with stubs (as_claude logs its argv, podman_build logs and exits 99). The log functions run for
+#  real (tee, noclobber, a process group's SIGINT) with two test-only PATH stubs: stat maps the test
+#  user's uid to 0, chown does nothing. NOT covered: steps 1–6c themselves (they need root and
+#  udev), anything podman does, a real terminal (sudo's pty, hangup), root-owned /var/log.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
@@ -163,6 +167,168 @@ check "16 wiring: the plugin snapshot is skipped in a device-only run" - \
   eval "[[ -n $l_snap && -n $l_snapif ]] && (( l_check < l_snapif && l_snapif + 2 == l_snap && l_snap < l_step1 ))"
 check "16 wiring: devices_only is set only in the option block" - \
   eval "[[ \$(grep -c 'devices_only=' '$SETUP') == 2 ]]"
+
+# ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
+# Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
+# set per case (the line 'LOG_DIR=…' of setup is not used).
+LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_prune log_start log_end on_exit_all step_ts)
+: >"$TMP/log.sh"
+for f in "${LOG_FUNCS[@]}"; do
+  extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || { echo "FAIL extract: not found: setup:$f"; exit 1; }
+  cat "$TMP/fn" >>"$TMP/log.sh"
+done
+grep -E '^LOG_KEEP=' "$SETUP" >>"$TMP/log.sh" || { echo "FAIL extract: not found: setup:LOG_KEEP"; exit 1; }
+mkdir -p "$TMP/stub"
+REAL_STAT=$(command -v stat)
+cat >"$TMP/stub/stat" <<EOF
+#!/bin/bash
+out=\$('$REAL_STAT' "\$@") || exit \$?
+if [[ " \$* " == *%u* ]]; then out=\$(sed -E 's/(^| )$(id -u)( |\$)/\\10\\2/' <<< "\$out"); fi
+printf '%s\n' "\$out"
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$TMP/stub/chown"
+chmod 755 "$TMP/stub/stat" "$TMP/stub/chown"
+# The harness: setup's traps and log_start as at the top of setup, then a scripted end
+cat >"$TMP/logh.sh" <<EOF
+set -euo pipefail
+PATH='$TMP/stub':\$PATH
+source '$TMP/log.sh'
+trap on_signal INT TERM HUP
+LOG_DIR=\$1 mode=\$2; shift 2
+self_path='$TMP/logh.sh'
+exit_hooks=(test_hook)
+test_hook() { echo "hook ran" >&2; }
+log_start "\$@"
+echo "out line"; echo "err line" >&2
+case \$mode in
+  ok)    exit 0 ;;
+  abort) abort "✗ ABORT: test abort" "hint line" ;;
+  rc3)   exit 3 ;;
+  sleep) sleep 20; echo "not reached" ;;
+  many)  for i in \$(seq 2000); do echo "line \$i"; done; echo "after many" >&2 ;;
+  ts)    step_ts "'p': sys build start" ;;
+esac
+EOF
+LRE='^setup-[0-9]{8}-[0-9]{6}\.log$'
+# logs DIR – the log names in DIR (pattern only)
+logs() { ls -1 "$1" 2>/dev/null | grep -E "$LRE"; }
+newlog() { echo "$1/$(logs "$1" | tail -1)"; }
+mkparent() { rm -rf "$1"; mkdir -p "$1/var/log"; chmod 755 "$1" "$1/var" "$1/var/log"; }
+ISO='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}'
+
+# 5a. success, folder missing (created 0750), options with a serial number
+mkparent "$TMP/l1"; D1=$TMP/l1/var/log/claude-box
+bash "$TMP/logh.sh" "$D1" ok --usb-serial 10c4:ea60:X1 --usb-dfu off >"$TMP/l1.term" 2>&1; rc=$?
+F1=$(newlog "$D1")
+check "17 log: success -> rc 0, one log file, folder created 0750" "$TMP/l1.term" eval \
+  "[[ \$rc == 0 && \$(logs '$D1' | wc -l) == 1 && \$('$REAL_STAT' -c %a '$D1') == 750 ]]"
+check "17 log: file mode 600" - eval "[[ \$('$REAL_STAT' -c %a '$F1') == 600 ]]"
+check "17 log: first line = start time (ISO 8601 + zone), setup sha256 and path, the options" "$F1" eval \
+  "head -1 '$F1' | grep -qE '^$ISO claude-box-setup start, sha256 [0-9a-f]{64} \\($TMP/logh.sh\\), options: --usb-serial 10c4:ea60:X1 --usb-dfu off\$'"
+check "17 log: last line = end time, duration, done" "$F1" eval \
+  "tail -1 '$F1' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, done\$'"
+check "17 log: stdout, stderr and the EXIT hooks' output are in the log, before the last line" "$F1" eval \
+  "[[ \$(sed -n '2,\$p' '$F1' | head -n -1) == \$'out line\nerr line\nhook ran' ]]"
+check "17 log: terminal output unchanged (no start/end line on the terminal)" "$TMP/l1.term" eval \
+  "[[ \$(cat '$TMP/l1.term') == \$'out line\nerr line\nhook ran' ]]"
+bash "$TMP/logh.sh" "$D1" ok >"$TMP/l1b.term" 2>&1
+check "17 log: no options -> 'options: (none)'" - eval "head -1 '$(newlog "$D1")' | grep -q 'options: (none)\$'"
+
+# 5b. abort and another exit code
+mkparent "$TMP/l2"; D2=$TMP/l2/var/log/claude-box
+bash "$TMP/logh.sh" "$D2" abort >"$TMP/l2.term" 2>&1; rc=$?; F2=$(newlog "$D2")
+check "17 log: abort -> rc 1, the abort message in the log, last line 'ABORT 1'" "$F2" eval \
+  "[[ \$rc == 1 ]] && has '$F2' '✗ ABORT: test abort' && has '$F2' '    hint line' && has '$F2' 'hook ran' \
+   && tail -1 '$F2' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 1\$' && [[ \$('$REAL_STAT' -c %a '$F2') == 600 ]]"
+mkparent "$TMP/l3"; D3=$TMP/l3/var/log/claude-box
+bash "$TMP/logh.sh" "$D3" rc3 >"$TMP/l3.term" 2>&1; rc=$?; F3=$(newlog "$D3")
+check "17 log: exit 3 -> setup's exit status stays 3, last line 'ABORT 3'" "$F3" eval \
+  "[[ \$rc == 3 ]] && tail -1 '$F3' | grep -q 'ABORT 3\$'"
+
+# 5c. Ctrl-C: SIGINT to the whole process group (as a terminal sends it) – tee must outlive it
+mkparent "$TMP/l4"; D4=$TMP/l4/var/log/claude-box
+setsid env --default-signal=INT bash "$TMP/logh.sh" "$D4" sleep >"$TMP/l4.term" 2>&1 &
+cpid=$!
+for _ in $(seq 50); do [[ -n $(logs "$D4") ]] && grep -q 'err line' "$(newlog "$D4")" 2>/dev/null && break; sleep 0.1; done
+kill -INT -- "-$cpid" 2>/dev/null
+wait "$cpid"; rc=$?; F4=$(newlog "$D4")
+check "17 log: Ctrl-C -> rc 130, '✗ interrupted' and the cleanup hook logged, last line 'ABORT 130'" "$F4" eval \
+  "[[ \$rc == 130 ]] && has '$F4' '✗ interrupted' && has '$F4' 'hook ran' && hasnt '$F4' 'not reached' \
+   && tail -1 '$F4' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130\$'"
+check "17 log: Ctrl-C -> the terminal still got the messages after the signal" "$TMP/l4.term" eval \
+  "has '$TMP/l4.term' '✗ interrupted' && has '$TMP/l4.term' 'hook ran'"
+
+# 5d. the terminal side goes away early ('| head -1'): tee -p keeps logging, setup is not killed
+mkparent "$TMP/l5"; D5=$TMP/l5/var/log/claude-box
+bash "$TMP/logh.sh" "$D5" many 2>&1 | head -1 >"$TMP/l5.term"; rc=${PIPESTATUS[0]}; F5=$(newlog "$D5")
+check "17 log: closed terminal pipe -> setup runs to the end (rc 0), the log has everything" "$F5" eval \
+  "[[ \$rc == 0 ]] && grep -qx 'line 2000' '$F5' && grep -qx 'after many' '$F5' && tail -1 '$F5' | grep -q ', done\$'"
+
+# 5e. retention: 25 old logs + the new one -> the newest 20 stay; other names, symlinks untouched
+mkparent "$TMP/l6"; D6=$TMP/l6/var/log/claude-box; mkdir -m 750 "$D6"
+for d in $(seq -w 1 25); do : >"$D6/setup-202601$d-000000.log"; done
+: >"$D6/setup-keep.txt"; : >"$D6/notes.log"; : >"$D6/setup-2026-01-01.log"; : >"$D6/setup-20250101-000000.log.bak"
+echo victim >"$TMP/victim"; ln -s "$TMP/victim" "$D6/setup-20000101-000000.log"
+bash "$TMP/logh.sh" "$D6" ok >"$TMP/l6.term" 2>&1; rc=$?
+kept() { find "$D6" -maxdepth 1 -type f -regextype posix-extended -regex ".*/setup-[0-9]{8}-[0-9]{6}\.log" | wc -l; }
+check "17 retention: 20 logs kept (the newest), the 6 oldest removed" "$TMP/l6.term" eval \
+  "[[ \$rc == 0 && \$(kept) == 20 && ! -e '$D6/setup-20260106-000000.log' && -e '$D6/setup-20260107-000000.log' \
+     && -e '$D6/setup-20260125-000000.log' ]] && tail -1 '$(newlog "$D6")' | grep -q ', done\$'"
+check "17 retention: other names and a symlink with a log name are untouched (target intact)" - eval \
+  "[[ -e '$D6/setup-keep.txt' && -e '$D6/notes.log' && -e '$D6/setup-2026-01-01.log' && -e '$D6/setup-20250101-000000.log.bak' \
+     && -L '$D6/setup-20000101-000000.log' && \$(cat '$TMP/victim') == victim ]]"
+
+# 5f. refused folders: nothing is written, setup aborts before its first output
+refused() {  # refused NAME DIR
+  bash "$TMP/logh.sh" "$2" ok >"$TMP/r.term" 2>&1; rc=$?
+  check "17 refused: $1 -> abort, no log, no further output" "$TMP/r.term" eval \
+    "[[ \$rc == 1 ]] && has '$TMP/r.term' 'the log folder $2 is not a real folder owned by root' && hasnt '$TMP/r.term' 'out line' && hasnt '$TMP/r.term' 'hook ran'"
+}
+mkparent "$TMP/l7"; mkdir -m 750 "$TMP/l7/real"; ln -s "$TMP/l7/real" "$TMP/l7/var/log/claude-box"
+refused "symlinked log folder" "$TMP/l7/var/log/claude-box"
+check "17 refused: nothing written into the symlink's target" - eval "[[ -z \$(ls -A '$TMP/l7/real') ]]"
+mkparent "$TMP/l8"; mkdir -m 770 "$TMP/l8/var/log/claude-box"; chmod 770 "$TMP/l8/var/log/claude-box"
+refused "group-writable log folder" "$TMP/l8/var/log/claude-box"
+mkparent "$TMP/l9"; : >"$TMP/l9/var/log/claude-box"
+refused "a file instead of the folder" "$TMP/l9/var/log/claude-box"
+mkparent "$TMP/l10"; chmod 777 "$TMP/l10/var/log"; mkdir -m 750 "$TMP/l10/var/log/claude-box"
+refused "world-writable parent" "$TMP/l10/var/log/claude-box"
+mkparent "$TMP/l11"; ln -s "$TMP/l11/var/log" "$TMP/l11/linklog"; mkdir -m 750 "$TMP/l11/var/log/claude-box"
+refused "parent is a symlink" "$TMP/l11/linklog/claude-box"
+
+# 5g. step_ts format
+mkparent "$TMP/l12"; D12=$TMP/l12/var/log/claude-box
+bash "$TMP/logh.sh" "$D12" ts >"$TMP/l12.term" 2>&1
+check "17 step_ts: '  [HH:MM:SS] text' on the terminal and in the log" "$TMP/l12.term" eval \
+  "grep -qE \"^  \\[[0-9]{2}:[0-9]{2}:[0-9]{2}\\] 'p': sys build start\$\" '$TMP/l12.term' && grep -qE \"^  \\[[0-9:]{8}\\] 'p': sys build start\$\" '$(newlog "$D12")'"
+
+# ---- 6. wiring of the log (grep level)
+l_root=$(line "$SETUP" '  || abort "Please run as a normal user like this: sudo $self_path"')
+l_ls=$(line "$SETUP" 'log_start "$@"')
+l_opt=$(line "$SETUP" 'build_flags=()')
+l_lock=$(line "$SETUP" 'exec 9> /run/claude-box-setup.lock')
+echo "     | lines: root-check=$l_root log_start=$l_ls options=$l_opt lock=$l_lock"
+check "17 wiring: log_start right after the root check, before the options and the lock (tee holds no lock fd)" - \
+  eval "[[ -n $l_root && -n $l_ls && -n $l_opt && -n $l_lock ]] && (( l_ls == l_root + 3 && l_ls < l_opt && l_opt < l_lock ))"
+check "17 wiring: the only EXIT trap of setup itself is on_exit_all (facts script's own trap aside)" - eval \
+  "[[ \$(grep -E '(^|[;&|[:space:]])trap .*EXIT' '$SETUP' | grep -v '^[[:space:]]*#' | grep -vF 'podman image unmount') == '  trap on_exit_all EXIT' ]]"
+check "17 wiring: on_exit runs as an EXIT hook, show_updates' temp file too" - eval \
+  "grep -qx 'exit_hooks+=(on_exit) .*' '$SETUP' && grep -qF 'su=\$(mktemp); exit_hooks+=(show_updates_cleanup)' '$SETUP'"
+ts_order() {
+  local prev=0 n t
+  for t in "sys build start" "bodies build start" "final build start" "image checks start" "verify start" "recorded"; do
+    n=$(grep -nxF "  step_ts \"'\$proj': $t\"" "$SETUP" | cut -d: -f1)
+    [[ $n =~ ^[0-9]+$ ]] && (( n > prev )) || { echo "step_ts '$t': line '${n}' after $prev"; return 1; }
+    prev=$n
+  done
+  (( prev < $(line "$SETUP" 'unmap_projects') ))
+}
+check "17 wiring: step-7 timestamps (sys, bodies, final, image checks, verify, recorded) in this order in the loop" - ts_order
+check "17 wiring: each step_ts sits right before its sub-step" - eval \
+  "grep -A1 -xF \"  step_ts \\\"'\\\$proj': sys build start\\\"\" '$SETUP' | grep -qF 'podman_build \"\$psys\"' \
+   && grep -A1 -xF \"  step_ts \\\"'\\\$proj': bodies build start\\\"\" '$SETUP' | grep -qF 'podman_build \"\$pbod\"' \
+   && grep -A1 -xF \"  step_ts \\\"'\\\$proj': final build start\\\"\" '$SETUP' | grep -qF 'podman_build \"\$pnew\"' \
+   && grep -B1 -xF \"  step_ts \\\"'\\\$proj': recorded\\\"\" '$SETUP' | grep -qx '  plugin_go_live'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"

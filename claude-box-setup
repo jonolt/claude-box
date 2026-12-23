@@ -88,6 +88,7 @@
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
+#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (root, 0600; the last 20 kept).
 #  --usb-dfu/--usb-serial ALONE is a device-only run: steps 1–6c, no image is built or changed
 #  (needs an installed box). With --update, --plugins-only or --base-only the images are built as
 #  that option says, and the device options are applied as well.
@@ -95,7 +96,7 @@
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
 # =============================================================================
 set -euo pipefail   # abort immediately on any error instead of carrying on
-# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit, set further down) then cleans up.
+# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit_all, set by log_start further down) then cleans up (on_exit) and logs.
 # Without this, bash's cooperative exit lets setup CONTINUE after a Ctrl-C whenever the child it
 # waits for was not killed by the signal itself (e.g. 'timeout' without --foreground, which keeps
 # its own process group, or a command that catches SIGINT and exits 0). With the trap, bash runs
@@ -259,6 +260,7 @@ registry_digest() {
 # (step 0 demands sudo) but only reads from the network. The downloaded installer is kept (a new
 # file in /var/tmp, its path printed): read THAT file, not a second download – a server could
 # send another one the second time. curl -q: no ~/.curlrc (sudo may keep the caller's HOME).
+show_updates_cleanup() { if [[ -n ${su:-} ]]; then rm -f -- "$su"; fi; }
 show_updates() {
   local c n cur new f v stable="" latest="" failed=0 keep=""
   for c in curl sha256sum; do
@@ -273,7 +275,7 @@ show_updates() {
     echo "    upstream: $new$([[ $new == "${!cur}" ]] && echo "   (same)")"
     printf -v "$cur" '%s' "$new"
   done
-  su=$(mktemp); trap 'rm -f "$su"' EXIT   # global: the trap runs after the function returned
+  su=$(mktemp); exit_hooks+=(show_updates_cleanup)   # global: the hook runs after the function returned
   if curl -q --proto =https --proto-redir =https -fsSL --max-time 60 "$INSTALL_SH_URL" -o "$su"; then
     new=$(sha256sum < "$su" | cut -d' ' -f1)
     if [[ $new != "$INSTALL_SH_SHA256" ]]; then
@@ -1123,6 +1125,107 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
   done
 }
 
+# SETUP RUN LOG (item 17): every run (from here on: after the step-0 placement and root checks,
+# which need no log) writes a copy of its terminal output to $LOG_DIR/setup-YYYYMMDD-HHMMSS.log.
+#   folder  root:root 0750, created if missing; it must be a real folder (no symlink) owned by root
+#           that nobody else can write (root_policy), in a root-owned parent that is not
+#           world-writable – else setup aborts before anything is changed. (A group-writable parent,
+#           e.g. Ubuntu's /var/log root:syslog 0775, is accepted: that group could swap the folder.)
+#   file    0600 (umask 077), created with noclobber (O_EXCL: no existing file or symlink is opened)
+#   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
+#           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
+#           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130)
+#   keep    the newest $LOG_KEEP files named exactly setup-<8 digits>-<6 digits>.log; nothing else
+#           in the folder is touched, symlinks are never followed or removed
+# How: stdout and stderr of setup go into ONE pipe to 'tee -p -a FILE' (exec > >(…) 2>&1); tee
+# writes to the terminal (setup's original stdout) and the file. Consequences: stdout and stderr
+# both reach the terminal through tee's stdout (same text, same order; a separate 2>file of the
+# caller no longer splits them); setup's children see a pipe, not a terminal, as stdout (as with
+# the '| tee' used before); stdin and the controlling terminal are unchanged, so 'timeout
+# --foreground' and Ctrl-C reach podman as before. tee ignores INT/TERM/HUP (a Ctrl-C reaches the
+# whole foreground group – tee must outlive it to log the abort and the cleanup), and -p: when the
+# terminal side is gone (hangup, '| head'), tee keeps writing the file instead of dying, so setup
+# is not killed by SIGPIPE either. The exit status is setup's own (the trap does not change it).
+# Failure modes: a tee that dies anyway (killed by root) makes setup's next write fail with
+# SIGPIPE – setup then aborts, on_exit cleans up (it ignores SIGPIPE); a child still holding the
+# pipe at the end (a killed podman's leftover) keeps tee alive – log_end waits at most 5 s, then
+# writes the last line anyway (later output may follow it).
+LOG_DIR=/var/log/claude-box
+LOG_KEEP=20
+log_file="" log_tee="" log_t0="" log_out="" log_err=""
+exit_hooks=()   # functions the EXIT trap runs, in order, before the log's last line (on_exit_all)
+# log_dir_ok – create the folder if missing; true if parent and folder are as above
+log_dir_ok() {
+  local parent=${LOG_DIR%/*}
+  [[ -n $parent && ! -L $parent && -d $parent && $(stat -c %u "$parent") == 0 \
+     && -z $(find "$parent" -maxdepth 0 -perm /002) ]] || return 1
+  if [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
+    mkdir -m 0750 -- "$LOG_DIR" && chown root:root -- "$LOG_DIR" || return 1
+  fi
+  root_policy d "$LOG_DIR"
+}
+# log_prune – keep the newest $LOG_KEEP logs (names sort by time: fixed width, C collation)
+log_prune() {
+  local LC_ALL=C f n
+  local -a logs=()
+  for f in "$LOG_DIR"/setup-*.log; do
+    n=${f##*/}
+    if [[ $n =~ ^setup-[0-9]{8}-[0-9]{6}\.log$ && -f $f && ! -L $f ]]; then logs+=("$n"); fi
+  done
+  (( ${#logs[@]} > LOG_KEEP )) || return 0
+  for n in "${logs[@]:0:${#logs[@]}-LOG_KEEP}"; do rm -f -- "${LOG_DIR:?}/$n" || true; done
+  return 0
+}
+# log_start ARG… (setup's options) – create the file, write line 1, start tee, set the EXIT trap
+log_start() {
+  local sha opts i f
+  log_dir_ok || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
+                      "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
+                      "a symlink or a foreign folder there is not used; remove it, then run setup again"
+  tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 \
+    || abort "✗ ABORT: 'tee -p' does not work (GNU coreutils tee needed for the run log $LOG_DIR)"
+  sha=$(sha256sum < "$self_path") && sha=${sha:0:64} && [[ $sha =~ ^[0-9a-f]{64}$ ]] \
+    || abort "✗ ABORT: cannot hash $self_path (for the run log)"
+  if (( $# )); then opts=$(printf ' %q' "$@"); else opts=" (none)"; fi
+  # One name per second: a run in the same second (it fails at setup's lock anyway) waits a second
+  for i in 1 2 3; do
+    f=$LOG_DIR/setup-$(date +%Y%m%d-%H%M%S).log
+    [[ -e $f || -L $f ]] || break
+    f=""; sleep 1
+  done
+  log_t0=$(date +%s)
+  [[ -n $f ]] && ( umask 077; set -o noclobber
+    printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" > "$f" ) \
+    && [[ -f $f && ! -L $f && $(stat -c '%u %a' "$f") == "0 600" ]] \
+    || abort "✗ ABORT: cannot create the run log in $LOG_DIR"
+  log_file=$f
+  log_prune
+  exec {log_out}>&1 {log_err}>&2
+  exec > >(trap '' INT TERM HUP; exec tee -p -a -- "$f") 2>&1
+  log_tee=$!
+  trap on_exit_all EXIT
+}
+# log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
+# write the rest (at most 5 s), then the last line, straight into the file
+log_end() {
+  local rc=$1 i=0 res=done
+  [[ -n $log_file ]] || return 0
+  exec 1>&"$log_out" 2>&"$log_err"
+  while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
+  (( rc == 0 )) || res="ABORT $rc"
+  printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" >> "$log_file" 2>/dev/null || true
+}
+# The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
+# last line. No second Ctrl-C, hangup or TERM cuts it short; the exit status stays setup's.
+on_exit_all() {
+  local rc=$? h
+  set +e; trap '' PIPE INT HUP TERM
+  for h in "${exit_hooks[@]}"; do "$h" || true; done
+  log_end "$rc"
+}
+# step_ts TEXT – a step-7 sub-step line with the time ("  [HH:MM:SS] TEXT")
+step_ts() { echo "  [$(date +%H:%M:%S)] $*"; }
+
 # STEP 0 – is this script placed so that only root can change it?
 # The file and every folder above it are checked: owned by root, writable for nobody
 # else. Otherwise someone could swap the script before the next sudo.
@@ -1144,6 +1247,9 @@ done
 
 [[ $EUID -eq 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] \
   || abort "Please run as a normal user like this: sudo $self_path"
+# From here on every run is logged (SETUP RUN LOG above) – before the options are read, so a
+# wrong option is logged too
+log_start "$@"
 
 # Options:
 #   --update            build images without cache (current apk/apt packages; pins unchanged)
@@ -1492,7 +1598,7 @@ on_exit() {
   rm -rf "$tmp" "$ctx" "$snap" "$pwork" || true
 }
 
-trap on_exit EXIT
+exit_hooks+=(on_exit)   # run by the EXIT trap (on_exit_all, set by log_start), before the log's last line
 
 # Plugins (step 7): read the mapping and the plugin files ONCE now – a bad file aborts before
 # anything changes, and step 7 builds exactly what was checked here.
@@ -2861,12 +2967,14 @@ for proj in "${PROJECTS[@]}"; do
   # From here until it goes live, an abort untags these names and removes the IDs read (on_exit)
   building_tags=("$pnew" "$pbod" "$psys") building_ids=()
   # 1. sys: base + @apt
+  step_ts "'$proj': sys build start"
   podman_build "$psys" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     -f "$pbuild/Containerfile.sys" -t "$psys" "$pbuild"
   sys_id=$(inspect_id "$psys") && [[ $sys_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $psys"
   building_ids=("$sys_id")
   base_ok "$sys_id" "$DEBIAN_REF" || abort "7 ✗ ABORT: $psys does not sit on the pinned base $DEBIAN_REF – not used"
   # 2. bodies: the plugin builds – then only allowed changes (podman diff, not the image's tools)
+  step_ts "'$proj': bodies build start"
   podman_build "$pbod" --pull=never "${build_flags[@]}" -f "$pbuild/Containerfile.bodies" -t "$pbod" "$pbuild"
   bod_id=$(inspect_id "$pbod") && [[ $bod_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pbod"
   building_ids=("$bod_id" "$sys_id")
@@ -2893,6 +3001,7 @@ for proj in "${PROJECTS[@]}"; do
   # (the diff is of all bodies together: a change is attributed to the declaring plugin, not to the writer)
   for w in "${BODIES_WRITES_USED[@]}"; do echo "  ! notice: changes below @writes ${w#* } (declared by ${w%% *})"; done
   # 3. final: Claude Code, the fixed rules, the plugins' env last, their @path appended to PATH
+  step_ts "'$proj': final build start"
   podman_build "$pnew" --pull=never "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
     --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" \
@@ -2907,6 +3016,7 @@ for proj in "${PROJECTS[@]}"; do
     || abort "7 ✗ ABORT: $pnew carries the base-inputs label ${nbi@Q}, not this run's $base_inputs – not used"
   # The checks on the mounted image, with host tools (image_facts_sh), validated here as root – before
   # anything of the image runs. facts_iid: an abort meanwhile (Ctrl-C) makes on_exit unmount it.
+  step_ts "'$proj': image checks start"
   FACT_CPATHS=("${BODIES_C_PATHS[@]}")
   fa=$(image_facts_args "$iid" "${plist[@]}") || abort "7 ✗ ABORT: project '$proj': invalid arguments for the image checks (a changed path with unexpected characters?)"
   mapfile -t fargs <<< "$fa"
@@ -2926,6 +3036,7 @@ for proj in "${PROJECTS[@]}"; do
   # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited.
   # A failed run (podman's or claude's exit code, podman's message) is reported as such; the
   # version message only for a run that worked and printed another version.
+  step_ts "'$proj': verify start"
   prc=0
   pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version 2>"$pwork/version.err") || prc=$?
   if (( prc )); then
@@ -2986,6 +3097,7 @@ sys: $sys_id
   fi
   # Go live (tag, record, $PROJECT_IMAGES), then the previous image and its parents go unless kept
   plugin_go_live
+  step_ts "'$proj': recorded"
 done
 # Only now – every mapped project is built and verified – unmapped projects lose their images
 unmap_projects

@@ -88,6 +88,19 @@ Mitigation, enforced by `claude-box-review`:
   first, then the device command again. A plugin file is not read in a device-only run. Combined
   with `--update` or `--plugins-only`, the device options are applied and the images are built as
   before.
+- **Run log:** every setup run (any options, also an abort or Ctrl-C) writes a copy of its terminal
+  output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (folder `root:root 0750`, file `0600`:
+  read it with `sudo less`). Line 1: start time (ISO 8601 with zone), setup's sha256 and path, the
+  options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
+  Ctrl-C). Step 7 prints `[HH:MM:SS]` lines per project when the sys, bodies and final builds,
+  the image checks and the verify start, and when the image is recorded. The newest 20 logs are
+  kept, older ones (only files named exactly like that) are deleted. Setup aborts before changing
+  anything if `/var/log/claude-box` is a symlink, not a folder, not root's or writable by others.
+  Not logged: a run stopped by the very first checks (script placement, not run via sudo). Setup's
+  stdout and stderr both reach the terminal through `tee` (same text; `2>` of the caller no longer
+  separates them), so programs started by setup see a pipe, not a terminal. If setup's output is
+  piped into a reader that quits early (`| head`), setup and the log carry on to the end; a hangup
+  aborts setup (130) as before.
 
 ## USB-DFU passthrough (optional, off by default)
 

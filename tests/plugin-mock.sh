@@ -1152,7 +1152,7 @@ bi_wiring() {
 }
 check "step7 (BO-7 item 2): base-inputs label computed once, built into the base and every plugin final image, read back, compared by --plugins-only" - bi_wiring
 check "step7: abort cleans up by ID (on_exit), success untags sys and bodies" - eval \
-  "grep -qF 'trap on_exit EXIT' '$SETUP' && grep -qF 'building_tags=(\"\$pnew\" \"\$pbod\" \"\$psys\") building_ids=()' '$S7' \
+  "grep -qF 'exit_hooks+=(on_exit)' '$SETUP' && grep -qxF '  trap on_exit_all EXIT' '$SETUP' && grep -qF 'building_tags=(\"\$pnew\" \"\$pbod\" \"\$psys\") building_ids=()' '$S7' \
    && grep -qF 'building_ids=(\"\$iid\" \"\$bod_id\" \"\$sys_id\")' '$S7' \
    && grep -qF 'as_claude podman untag \"\$psys\" \"\$psys\"' '$S7' && grep -qF 'building_tags=() building_ids=()' '$S7' \
    && ! grep -qE 'rmi (-f|--force)' '$SETUP' && [[ \$(grep -c 'podman rmi \"' '$SETUP') == 1 ]] \
