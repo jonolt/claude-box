@@ -42,7 +42,7 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 : >"$TMP/plugin.sh"
 PFUNCS=(idf_tty_guard dep_name dep_spec pins mirror_has_version check_pins judge_missing_dep judge_guard
         judge_hint count_banners count_heartbeat sm_res sm_judge sm_sec sm_cap sm_cfg smoke smoke_variant
-        smoke_defaults smoke_serial)
+        smoke_defaults smoke_serial lock_get lock_set smoke_lock)
 for f in "${PFUNCS[@]}"; do
   extract "$PLUGIN" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("plugin:$f"); cat "$TMP/fn" >>"$TMP/plugin.sh"
 done
@@ -52,8 +52,8 @@ if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exi
 
 hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" esp-idf \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${#P_APT[@]}" ) >"$TMP/hdr" 2>&1; }
-check "header: setup's parse_plugin accepts it, @version 6, @path, @git-safe" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=6 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
+check "header: setup's parse_plugin accepts it, @version 7, @path, @git-safe" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=7 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
 
 source "$TMP/plugin.sh"
 
@@ -95,14 +95,17 @@ check "case: build, verify, smoke dispatch" - eval 'grep -qxF "  build|verify) \
 
 # ---- 2. pins and the mirror version check
 pins >"$TMP/pins"
-printf '%s\n' 'espressif/usb_device_uac 1.3.2' 'espressif/tinyusb 0.19.0~3' 'espressif/cmake_utilities 1.4.1' >"$TMP/pins.exp"
-check "pins: exactly the three SELFTEST_DEPS pins (EXTRA_DEPS \"*\" not listed)" "$TMP/pins" cmp -s "$TMP/pins" "$TMP/pins.exp"
-check "EXTRA_DEPS: mdns and esp_tinyusb" - eval '[[ $(dep_name "${EXTRA_DEPS[0]}") == espressif/mdns && $(dep_name "${EXTRA_DEPS[1]}") == espressif/esp_tinyusb && $(dep_spec "${EXTRA_DEPS[1]}") == "*" ]]'
+printf '%s\n' 'espressif/usb_device_uac 1.3.2' 'espressif/tinyusb 0.19.0~3' 'espressif/cmake_utilities 1.4.1' \
+  'espressif/mdns 1.16.1' 'espressif/esp_tinyusb 3.0.1' >"$TMP/pins.exp"
+check "pins: the three SELFTEST_DEPS pins + the two EXTRA_DEPS pins of host build 4" "$TMP/pins" cmp -s "$TMP/pins" "$TMP/pins.exp"
+check "EXTRA_DEPS: mdns ==1.16.1 and esp_tinyusb ==3.0.1, nothing else" - eval \
+  '[[ ${#EXTRA_DEPS[@]} == 2 && $(dep_name "${EXTRA_DEPS[0]}") == espressif/mdns && $(dep_spec "${EXTRA_DEPS[0]}") == ==1.16.1 && $(dep_name "${EXTRA_DEPS[1]}") == espressif/esp_tinyusb && $(dep_spec "${EXTRA_DEPS[1]}") == ==3.0.1 ]]'
 M=$TMP/mirror; mkdir -p "$M/components/espressif"
 mj() { python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "versions": [{"version": v, "url": "x"} for v in sys.argv[2:]]}))' "$@"; }
 mj usb_device_uac 1.3.1 1.3.2 >"$M/components/espressif/usb_device_uac.json"
 mj tinyusb 0.19.0~3 0.20.0 >"$M/components/espressif/tinyusb.json"
 mj cmake_utilities 1.4.1 >"$M/components/espressif/cmake_utilities.json"
+mj mdns 1.16.1 >"$M/components/espressif/mdns.json"; mj esp_tinyusb 3.0.1 >"$M/components/espressif/esp_tinyusb.json"
 check "mirror_has_version: present" - mirror_has_version "$M" espressif/tinyusb 0.19.0~3
 check "mirror_has_version: other version -> no" - eval '! mirror_has_version "$M" espressif/tinyusb 0.19.0'
 check "mirror_has_version: missing file -> no" - eval '! mirror_has_version "$M" espressif/led_strip 1.0.0'
@@ -130,7 +133,17 @@ check "judge_guard: rc 1 + text -> fail" - eval '! judge_guard 1 "$GUARD_TEXT" >
 check "judge_guard: rc 124 -> fail" - eval '! judge_guard 124 "" >/dev/null'
 check "judge_hint: no hint -> fail" - eval '! judge_hint "No esp32s3 device found" >/dev/null'
 printf 'ESP-ROM:esp32s3-20210327\nrst:0x1 (POWERON)\nselftest: alive 1\nselftest: alive 2\nselftest: alive\n' >"$TMP/cap"
-check "count_banners / count_heartbeat" - eval '[[ $(count_banners "$TMP/cap") == 2 && $(count_heartbeat "$TMP/cap") == 2 && $(count_banners /nonexistent) == 0 ]]'
+check "count_banners: one boot (ESP-ROM + rst lines) = 1; count_heartbeat" - eval '[[ $(count_banners "$TMP/cap") == 1 && $(count_heartbeat "$TMP/cap") == 2 && $(count_banners /nonexistent) == 0 ]]'
+
+L=$TMP/lock; printf '%s\n' dependencies: '  espressif/tinyusb:' '    source:' '      registry_url: http://127.0.0.1:9' \
+  '      type: service' '    version: 0.19.0~3' '  espressif/usb_device_uac:' '    component_hash: abc' '    source:' \
+  '      registry_url: http://127.0.0.1:9' '      type: service' '    version: 1.3.2' '  idf:' '    version: 6.1.1' 'target: esp32s3' >"$L"
+check "lock_get: version and nested registry_url of one component" - eval \
+  '[[ $(lock_get "$L" espressif/usb_device_uac version) == 1.3.2 && $(lock_get "$L" espressif/usb_device_uac registry_url) == http://127.0.0.1:9 && -z $(lock_get "$L" espressif/nope version) ]]'
+cp "$L" "$L.orig"; lock_set "$L" espressif/usb_device_uac version 1.3.1; lock_set "$L" espressif/usb_device_uac registry_url https://components.espressif.com
+check "lock_set: changes only that component's lines, indentation kept" "$L" eval \
+  '[[ $(diff "$L.orig" "$L" | grep -c "^[<>]") == 4 ]] && grep -qxF "    version: 1.3.1" "$L" && grep -qxF "      registry_url: https://components.espressif.com" "$L" \
+   && [[ $(lock_get "$L" espressif/tinyusb version) == 0.19.0~3 && $(lock_get "$L" espressif/tinyusb registry_url) == http://127.0.0.1:9 ]]'
 
 # ---- 4. a whole smoke run against fakes
 F=$TMP/fake; mkdir -p "$F"
@@ -138,11 +151,17 @@ F=$TMP/fake; mkdir -p "$F"
 # FAKE_DEFAULTS_EXISTING=1: always), build writes build/selftest.bin, the probe fails 'not found'
 cat >"$F/idf.py" <<'EOF'
 #!/bin/bash
+mklock() { printf '%s\n' dependencies: '  espressif/usb_device_uac:' '    source:' '      registry_url: http://127.0.0.1:9' \
+  '      type: service' '    version: 1.3.2' '  idf:' '    version: 6.1.1' 'target: esp32s3' > dependencies.lock; }
 mkcfg() { { echo "# fake"; echo "CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y"; [ -f sdkconfig.defaults ] && cat sdkconfig.defaults; } > sdkconfig; }
 for a in "$@"; do case $a in
   --version) echo "ESP-IDF v6.1.1 (fake)"; exit 0 ;;
-  set-target) mkcfg ;;
+  set-target) mkcfg; [ -f dependencies.lock ] || mklock ;;
   reconfigure)
+    if [ -f dependencies.lock ] && grep -qx '    version: 1.3.1' dependencies.lock; then
+      if grep -q 'registry_url: http://127.0.0.1:9' dependencies.lock; then echo "NOTE: solving dependencies."; mklock; exit 0; fi
+      echo "ERROR: Cannot establish a connection to the component registry. Are you connected to the internet?" >&2; exit 2
+    fi
     if grep -q not_mirrored_probe main/idf_component.yml 2>/dev/null; then
       case ${FAKE_MODE-} in
         badmsg) echo "Cannot establish a connection … components-file.espressif.com" >&2 ;;
@@ -168,6 +187,7 @@ printf 'dependencies:\n  espressif/usb_device_uac:\n    version: 1.3.2\n' >"$OPT
 mj usb_device_uac 1.3.2 >"$OPT/mirror/components/espressif/usb_device_uac.json"
 mj tinyusb 0.19.0~3 >"$OPT/mirror/components/espressif/tinyusb.json"
 mj cmake_utilities 1.4.1 >"$OPT/mirror/components/espressif/cmake_utilities.json"
+mj mdns 1.16.1 >"$OPT/mirror/components/espressif/mdns.json"; mj esp_tinyusb 3.0.1 >"$OPT/mirror/components/espressif/esp_tinyusb.json"
 chmod -R a-w "$OPT"
 WK=$TMP/work; mkdir -p "$WK"; echo keep >"$WK/project-file"
 runsmoke() {  # runsmoke OUT ENV… [-- ARGS…]
@@ -185,6 +205,9 @@ for t in "1 offline build" "2 rebuild" "3 unmirrored dependency" "4 menuconfig r
          "7 N16R8/Wi-Fi variant build" "8b delete sdkconfig" "8c set-target again"; do
   check "smoke (fakes ok): PASS $t" "$TMP/s1" grep -qF "PASS $t" "$TMP/s1"
 done
+check "smoke (fakes ok): MEAS 10a box lock re-solves, 10b default-registry lock fails" "$TMP/s1" eval \
+  'grep -qxF "MEAS 10a lock usb_device_uac 1.3.1, registry_url http://127.0.0.1:9 – rc=0, re-solved: yes, lock now: 1.3.2, last error: -" "$TMP/s1" \
+   && grep -qF "MEAS 10b lock usb_device_uac 1.3.1, registry_url https://components.espressif.com – rc=2, re-solved: no, lock now: 1.3.1, last error: ERROR: Cannot establish" "$TMP/s1"'
 check "smoke (fakes ok): MEAS 8a applied: no (fake keeps an existing sdkconfig)" "$TMP/s1" grep -qF "MEAS 8a sdkconfig.defaults + reconfigure, sdkconfig exists – applied: no" "$TMP/s1"
 check "smoke: SKIP 9 serial without a PORT" "$TMP/s1" grep -qF "SKIP 9 serial" "$TMP/s1"
 check "smoke: one result line per test (PASS/FAIL/MEAS/SKIP) + SUMMARY, nothing else on stdout" "$TMP/s1" eval \
@@ -215,6 +238,10 @@ runsmoke "$TMP/s7" -- /dev/null
 check "smoke: PORT that is no serial device -> capture FAIL, not a vacuous 'no reset' PASS" "$TMP/s7" eval \
   '[[ $src == 1 ]] && grep -qF "PASS 9a port /dev/null read/write" "$TMP/s7" && grep -qF "FAIL 9c pyserial 5 s – capture failed" "$TMP/s7" \
    && ! grep -qF "PASS 9c" "$TMP/s7" && grep -qF "SKIP 9b flash" "$TMP/s7"'
+check "smoke: 9c' (dtr/rts-off open) runs without --flash as a MEAS line, last" "$TMP/s7" eval \
+  '[[ $(grep -E "^(PASS|FAIL|MEAS|SKIP) 9" "$TMP/s7" | tail -1) == "MEAS 9c'"'"' pyserial dtr/rts False before open"* ]]'
+check "wrapper hint: one line naming --no-reset and the pyserial trap" "$TMP/w3.err" eval \
+  '[[ $(wc -l <"$TMP/w3.err") == 1 ]] && grep -qF "never dtr/rts=False" "$TMP/w3.err"'
 runsmoke "$TMP/s8" -- /dev/nonexistent-port
 check "smoke: missing PORT -> FAIL 9a" "$TMP/s8" eval '[[ $src == 1 ]] && grep -qF "FAIL 9a port /dev/nonexistent-port" "$TMP/s8"'
 
@@ -264,7 +291,7 @@ check "build (fakes): rc 0" "$TMP/b1" eval '[[ $brc == 0 ]]'
 printf '%s\n' 'dependencies:' '  espressif/usb_device_uac: "==1.3.2"' '  espressif/tinyusb: "==0.19.0~3"' \
   '  espressif/cmake_utilities: "==1.4.1"' >"$TMP/m.exp"
 check "build: selftest manifest = the three exact pins" "$O/selftest/main/idf_component.yml" cmp -s "$TMP/m.exp" "$O/selftest/main/idf_component.yml"
-printf '%s\n' 'dependencies:' '  espressif/mdns: "*"' '  espressif/esp_tinyusb: "*"' >"$TMP/mx.exp"
+printf '%s\n' 'dependencies:' '  espressif/mdns: "==1.16.1"' '  espressif/esp_tinyusb: "==3.0.1"' >"$TMP/mx.exp"
 check "build: selftest-extra manifest = mdns, esp_tinyusb" "$O/selftest-extra/main/idf_component.yml" cmp -s "$TMP/mx.exp" "$O/selftest-extra/main/idf_component.yml"
 check "build: selftest main.c heartbeat + uac; extra main.c mdns_init + tinyusb.h" - eval \
   'grep -qF "selftest: alive %u" "$O/selftest/main/main.c" && grep -qF "uac_device_init" "$O/selftest/main/main.c" \
@@ -285,8 +312,8 @@ runbuild "$TMP/b2" FAKE_SYNC_SKIP=espressif/tinyusb
 check "build: a pin the sync did not mirror -> build fails naming it" "$TMP/b2" eval \
   '[[ $brc != 0 ]] && grep -qF "pinned versions missing" "$TMP/b2" && grep -qF "espressif/tinyusb 0.19.0~3" "$TMP/b2"'
 runbuild "$TMP/b3" FAKE_SYNC_SKIP=espressif/mdns
-check "build: an unpinned extra not mirrored -> warning only (verify's offline solve is the check)" "$TMP/b3" eval \
-  '[[ $brc == 0 ]] && grep -qF "warning: no metadata" "$TMP/b3" && grep -qF espressif/mdns "$TMP/b3"'
+check "build: a pinned extra the sync did not mirror -> build fails naming it" "$TMP/b3" eval \
+  '[[ $brc != 0 ]] && grep -qF "pinned versions missing" "$TMP/b3" && grep -qF "espressif/mdns 1.16.1" "$TMP/b3"'
 runbuild "$TMP/b4" FAKE_HEAD=0000000000000000000000000000000000000000
 check "build: tag at another commit than IDF_COMMIT -> fails" "$TMP/b4" eval '[[ $brc != 0 ]] && grep -qF "not IDF_COMMIT" "$TMP/b4"'
 

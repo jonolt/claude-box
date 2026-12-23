@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: esp-idf
-# @version: 6
+# @version: 7
 # @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
 # @path: /opt/esp-idf/bin
 # @git-safe: /opt/esp-idf/idf
@@ -55,8 +55,14 @@
 #   flash:  idf -p /dev/ttyUSB0 flash            (works without a terminal, measured 2026-12-23)
 #   log:    timeout 30 idf -p /dev/ttyUSB0 monitor --no-reset </dev/null
 #           without a terminal idf monitor reads and prints but never exits (use timeout); by
-#           default it RESETS the chip on start, --no-reset keeps the running app (measured, D-50).
-#           The wrapper prints a one-line hint to stderr when monitor runs without a terminal.
+#           default it RESETS the chip on start, --no-reset keeps the running app (measured, D-50,
+#           and smoke 9e in 3 runs). The wrapper prints a one-line hint to stderr when monitor runs
+#           without a terminal.
+#   pyserial: open the port with pyserial's defaults and never set dtr/rts False on the DevKitC-1
+#           (CP2102N): measured, that open resets the chip (smoke 9c' and v6's 9c, with and
+#           without a flash before it, 2026-12-23); the default open did not (D-50 test 4).
+#           Mechanism recalled, not checked: Linux asserts DTR+RTS on open, clearing them one by
+#           one leaves RTS alone asserted for a moment, and the auto-reset circuit pulls EN low.
 #   One program per port at a time: a reader holding the port (monitor, picocom, pyserial) breaks
 #   a flash started meanwhile – stop the reader first.
 # Caches go to the session home (ccache, component manager cache). Builds write only to the
@@ -70,12 +76,20 @@
 #      plugins"), then from that reviewed copy run: sudo claude-box-setup --plugins-only
 #   3. check the new BUILD-INFO (its dependencies.lock parts and the mirror file list).
 # Every '"==X"' pin must be in the mirror's metadata (build and verify fail otherwise).
-# Pinning EXTRA_DEPS after host build 4 (their versions were unknown when this file was written,
-# so they start as "*" – the latest in range at build time, moving on every --update rebuild):
-#   in /opt/esp-idf/BUILD-INFO, part "--- selftest-extra/dependencies.lock", read 'version:' of
-#   espressif/mdns, espressif/esp_tinyusb and of every other namespace/name entry there (e.g.
-#   espressif/tinyusb as esp_tinyusb resolved it); replace "*" by "==<version>" and add the others
-#   as pinned lines in EXTRA_DEPS (as tinyusb and cmake_utilities are in SELFTEST_DEPS); bump @version.
+# EXTRA_DEPS were "*" in v6 and are pinned since v7 to what host build 4 resolved (its log: the
+#   selftest-extra solve "Processing 3 dependencies": esp_tinyusb 3.0.1, mdns 1.16.1, idf 6.1.1 –
+#   no further registry component; the sync "Found 5 component version(s)", 5 new files: mdns
+#   1.16.1, esp_tinyusb 3.0.1, usb_device_uac 1.3.2, cmake_utilities 1.4.1, tinyusb 0.19.0~3).
+#   To move a pin: read 'version:' in BUILD-INFO's "--- selftest-extra/dependencies.lock" part
+#   after a build with "*", add any new namespace/name entry there as its own pinned line.
+# Observed, not explained (host build 4, the offline solve in verify): the main project's
+#   "Processing 6 dependencies" lists cmake_utilities 1.4.1 and tinyusb 0.19.0~3 twice each. Both
+#   are pinned direct dependencies AND dependencies of usb_device_uac. The download loop prints
+#   one line per entry of solution.dependencies (idf_component_manager/dependencies.py:552-570),
+#   built from one entry per solver decision, i.e. per (name, source) package
+#   (version_solver/version_solver.py:154-171) – so the two requirements may carry sources that
+#   compare different. Inference from the source, not checked; same version both times, the build
+#   passes.
 #
 # Trust: build downloads ESP-IDF from github.com (tag pinned below; the commit is recorded in
 # BUILD-INFO's first line and pinned in IDF_COMMIT, so a moved tag fails the build instead of
@@ -101,10 +115,10 @@ SELFTEST_DEPS=(
 # Further components a firmware may need, in their own project selftest-extra/ (resolved and
 # built apart from usb_device_uac: esp_tinyusb brings its own TinyUSB descriptors and config and
 # may want another tinyusb version than the pin above – kept out of selftest's solve and link).
-# "*": resolved at image build time; pin them after host build 4 (see the header).
+# Pinned to host build 4's resolution (see the header); esp_tinyusb 3.0.1 pulled in no tinyusb.
 EXTRA_DEPS=(
-  'espressif/mdns: "*"'
-  'espressif/esp_tinyusb: "*"'
+  'espressif/mdns: "==1.16.1"'
+  'espressif/esp_tinyusb: "==3.0.1"'
 )
 GUARD_TEXT='idf: menuconfig needs a terminal'
 HINT_TEXT='idf: monitor without a terminal'
@@ -131,7 +145,7 @@ for _idf_a in "$@"; do
   esac
 done
 if [ "$_idf_mon" = 1 ] && ! [ -t 0 ]; then
-  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip." >&2
+  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip (pyserial: default open, never dtr/rts=False – resets)." >&2
 fi
 unset _idf_a _idf_mon
 EOF
@@ -226,8 +240,10 @@ judge_hint() {
   echo "no monitor hint on stderr"; return 1
 }
 
-# count_banners FILE – boot banners (= the chip was reset); count_heartbeat FILE – heartbeat lines
-count_banners() { local n; n=$(grep -c -E 'ESP-ROM:|rst:0x' "$1" 2>/dev/null); echo "${n:-0}"; }
+# count_banners FILE – boots seen (= the chip was reset): one boot prints both an 'ESP-ROM:' and
+# an 'rst:0x' line, so the larger of the two counts (v6 counted both lines: its "boot banners 2" was
+# probably one boot); count_heartbeat FILE – heartbeat lines
+count_banners() { local a b; a=$(grep -c 'ESP-ROM:' "$1" 2>/dev/null); b=$(grep -c 'rst:0x' "$1" 2>/dev/null); a=${a:-0} b=${b:-0}; echo $(( a > b ? a : b )); }
 count_heartbeat() { local n; n=$(grep -c 'selftest: alive [0-9]' "$1" 2>/dev/null); echo "${n:-0}"; }
 
 # selftest_files DIR KIND DEP… – write a selftest project (KIND: uac | extra)
@@ -484,15 +500,21 @@ sm_judge() {  # sm_judge NAME CMD… – PASS/FAIL by CMD's status, its stdout a
   if txt=$("$@"); then sm_res PASS "$name" "$txt"; else sm_res FAIL "$name" "$txt"; fi
 }
 sm_sec() { echo "===== $1" >> "$SM_LOG"; }
-# sm_cap PORT SECONDS FILE – pyserial read without asserting DTR/RTS (no auto-reset), input buffer
-# dropped after open (D-50: a capture right after flashing showed the flash's own reset)
+# sm_cap PORT SECONDS FILE [MODE] – pyserial read; the input buffer is dropped after open.
+# MODE default: pyserial's default open, DTR/RTS untouched (D-50 test 4, measured on the
+#   DevKitC-1/CP2102N: 0 boots).
+# MODE off: DTR and RTS set False before open – v6's 9c. Measured: it resets the chip (one boot),
+#   with and without a flash before it (D-59, user run without --flash 2026-12-23). Mechanism
+#   recalled, not checked: the port opens with DTR+RTS asserted, they are cleared one by one, for a
+#   moment RTS alone is asserted, which the auto-reset circuit turns into EN low = reset.
 sm_cap() {
-  timeout $(( $2 + 10 )) /usr/bin/python3 -I - "$1" "$2" > "$3" 2>&1 <<'EOF'
+  timeout $(( $2 + 10 )) /usr/bin/python3 -I - "$1" "$2" "${4:-default}" > "$3" 2>&1 <<'EOF'
 import serial, sys, time
-port, secs = sys.argv[1], float(sys.argv[2])
+port, secs, mode = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 s = serial.Serial()
 s.port, s.baudrate, s.timeout = port, 115200, 0.5
-s.dtr = False; s.rts = False     # applied on open: lines not asserted
+if mode == "off":
+    s.dtr = False; s.rts = False
 s.open()
 s.reset_input_buffer()
 end = time.time() + secs
@@ -565,6 +587,9 @@ smoke() {
   sm_sec "8 sdkconfig.defaults vs an existing sdkconfig (D-opus.3)"
   smoke_defaults "$W/t3"
 
+  sm_sec "10 an edited lock offline (R2-opus.4)"
+  smoke_lock "$W/t4"
+
   if [ -n "$port" ]; then smoke_serial "$port" "$flash" "$W/t1"; else sm_res SKIP "9 serial" "no PORT given"; fi
 
   (( keep )) || { cd "$SMOKE_ROOT" && rm -rf "$W"; }
@@ -617,6 +642,54 @@ EOF
   rm -rf "$d"
 }
 
+# lock_get FILE COMPONENT KEY – the value of "KEY:" inside COMPONENT's block of a dependencies.lock
+# lock_set FILE COMPONENT KEY VALUE – set it (in place). ASSUMPTION: lock layout as in host build
+# locks and idf-component-manager's tests/fixtures/locks/dependencies.lock (component keys at
+# indent 2 below 'dependencies:', their fields deeper).
+lock_get() {
+  awk -v c="  $2:" -v k="$3:" '$0 == c { inb = 1; next } /^[^ ]/ || /^  [^ ]/ { inb = 0 }
+    inb && $1 == k { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' "$1"
+}
+lock_set() {
+  local t
+  t=$(awk -v c="  $2:" -v k="$3:" -v val="$4" '$0 == c { inb = 1; print; next } /^[^ ]/ || /^  [^ ]/ { inb = 0 }
+    inb && $1 == k { match($0, /^[[:space:]]*/); $0 = substr($0, 1, RLENGTH) k " " val } { print }' "$1") \
+    && printf '%s\n' "$t" > "$1"
+}
+
+# smoke_lock DIR – R2-opus.4: a committed lock that names a version the mirror lacks. A box-made
+# lock (lock-less offline set-target) gets usb_device_uac's version edited 1.3.2 -> 1.3.1 and
+# managed_components removed, then an offline 'idf reconfigure' (timeout 120): once with the
+# lock's registry_url as the box wrote it, once with https://components.espressif.com (a lock
+# made outside the box). MEAS only: rc, whether the manager re-solved, the version locked after,
+# the last error line.
+smoke_lock() {
+  local d=$1 h=$1-home url k u rc out solve v last
+  cp -r --no-preserve=mode "$P/selftest" "$d"
+  rm -f "$d/dependencies.lock"; mkdir -p "$h"
+  (cd "$d" && HOME=$h idf set-target "$TARGET") >> "$SM_LOG" 2>&1
+  if [ "$(lock_get "$d/dependencies.lock" espressif/usb_device_uac version 2>/dev/null)" != 1.3.2 ]; then
+    sm_res FAIL "10 edited lock" "the box-made lock has no usb_device_uac 1.3.2"; rm -rf "$d" "$h"; return
+  fi
+  url=$(lock_get "$d/dependencies.lock" espressif/usb_device_uac registry_url)
+  cp "$d/dependencies.lock" "$d/lock.box"
+  for k in a b; do
+    cp "$d/lock.box" "$d/dependencies.lock"
+    lock_set "$d/dependencies.lock" espressif/usb_device_uac version 1.3.1
+    if [ "$k" = a ]; then u=${url:-none}; else u=https://components.espressif.com
+      lock_set "$d/dependencies.lock" espressif/usb_device_uac registry_url "$u"; fi
+    rm -rf "$d/managed_components" "$d/build/log"
+    rc=0; out=$(cd "$d" && HOME=$h timeout 120 idf reconfigure 2>&1) || rc=$?
+    out+=$'\n'$(cat "$d"/build/log/idf_py_* 2>/dev/null)
+    printf '%s\n' "$out" >> "$SM_LOG"
+    solve=no; grep -qi 'solving dependencies' <<<"$out" && solve=yes
+    v=$(lock_get "$d/dependencies.lock" espressif/usb_device_uac version 2>/dev/null)
+    last=$(grep -iE 'error|not found|cannot|failed' <<<"$out" | tail -1 | cut -c1-120)
+    sm_res MEAS "10$k lock usb_device_uac 1.3.1, registry_url $u" "rc=$rc, re-solved: $solve, lock now: ${v:-?}, last error: ${last:--}"
+  done
+  rm -rf "$d" "$h"
+}
+
 smoke_defaults() {  # smoke_defaults DIR – does sdkconfig.defaults change an existing sdkconfig?
   local d=$1 a b c
   cp -r --no-preserve=mode "$P/selftest" "$d"
@@ -655,30 +728,33 @@ smoke_serial() {  # smoke_serial PORT FLASH PROJECT – PROJECT: the built selft
       124) sm_res FAIL "9b flash" "hung (timeout 180 s)"; return ;;
       *) sm_res FAIL "9b flash" "rc=$rc"; return ;;
     esac
-    sleep 3                                   # let the app boot after the flash's own reset
+    sleep 3                                   # let the app boot after the flash's own reset (the capture also drops the input buffer)
   else
     sm_res SKIP "9b flash" "no --flash: the chip keeps its firmware"
   fi
   rc=0; sm_cap "$port" 5 "$t/cap.txt" || rc=$?; cat "$t/cap.txt" >> "$SM_LOG"
   b=$(count_banners "$t/cap.txt"); h=$(count_heartbeat "$t/cap.txt")
   if [ "$rc" != 0 ]; then sm_res FAIL "9c pyserial 5 s" "capture failed (rc=$rc): $(tail -1 "$t/cap.txt" | cut -c1-80)"
-  elif [ "$b" = 0 ]; then sm_res PASS "9c pyserial 5 s, no reset" "boot banners 0"; else sm_res FAIL "9c pyserial 5 s, no reset" "boot banners $b"; fi
+  elif [ "$b" = 0 ]; then sm_res PASS "9c pyserial 5 s (default open), no reset" "boots 0"; else sm_res FAIL "9c pyserial 5 s (default open), no reset" "boots $b"; fi
   if (( flash )); then
     if (( h >= 3 )); then sm_res PASS "9d heartbeat via pyserial" "$h lines"; else sm_res FAIL "9d heartbeat via pyserial" "$h lines (expected >= 3)"; fi
   else
-    sm_res MEAS "9d heartbeat via pyserial" "$h lines (only the v6 selftest prints them)"
+    sm_res MEAS "9d heartbeat via pyserial" "$h lines (only the v6+ selftest prints them)"
   fi
   rc=0
   (cd "$t" && timeout 10 idf -p "$port" monitor --no-reset </dev/null) > "$t/mon.txt" 2>&1 || rc=$?
   cat "$t/mon.txt" >> "$SM_LOG"
   b=$(count_banners "$t/mon.txt"); h=$(count_heartbeat "$t/mon.txt")
   if [ "$rc" != 124 ] && [ "$rc" != 0 ]; then sm_res FAIL "9e monitor --no-reset" "rc=$rc (expected 124: runs until the timeout): $(tail -1 "$t/mon.txt" | cut -c1-80)"
-  elif [ "$b" = 0 ]; then sm_res PASS "9e monitor --no-reset, no boot banner" "rc=$rc"; else sm_res FAIL "9e monitor --no-reset" "boot banners $b (rc=$rc)"; fi
+  elif [ "$b" = 0 ]; then sm_res PASS "9e monitor --no-reset, no boot banner" "rc=$rc"; else sm_res FAIL "9e monitor --no-reset" "boots $b (rc=$rc)"; fi
   if (( flash )); then
     if (( h >= 5 )); then sm_res PASS "9f heartbeat via monitor" "$h lines"; else sm_res FAIL "9f heartbeat via monitor" "$h lines (expected >= 5)"; fi
   else
     sm_res MEAS "9f heartbeat via monitor" "$h lines, rc=$rc (124 = ran until timeout)"
   fi
+  # last, as it resets the chip (measured): documents the trap
+  rc=0; sm_cap "$port" 5 "$t/cap-off.txt" off || rc=$?; cat "$t/cap-off.txt" >> "$SM_LOG"
+  sm_res MEAS "9c' pyserial dtr/rts False before open (resets the chip; expected boots 1)" "rc=$rc, boots $(count_banners "$t/cap-off.txt"), heartbeat lines $(count_heartbeat "$t/cap-off.txt")"
 }
 
 case "${1-}" in
