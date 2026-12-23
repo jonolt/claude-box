@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: esp-idf
-# @version: 4
+# @version: 5
 # @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
 # @path: /opt/esp-idf/bin
 # @git-safe: /opt/esp-idf/idf
@@ -30,6 +30,9 @@
 # (IDF_COMPONENT_LOCAL_STORAGE_URL). A component that is not in the mirror – or a version of it
 # that is not (e.g. a project's own dependencies.lock or idf_component.yml asks for another
 # version than the one BUILD-INFO lists) – fails to resolve offline; there is no fallback.
+# The wrappers set IDF_COMPONENT_REGISTRY_URL (if unset) to a dead local address, so a missing
+# component reports "not found" instead of "no internet"; export your own to use a real registry.
+# 'idf menuconfig' refuses to run without a terminal (it would hang): use sdkconfig.defaults.
 # Caches go to the session home (ccache, component manager cache). Builds write only to the
 # project folder in /work.
 #
@@ -52,12 +55,28 @@
 set -euo pipefail
 P=/opt/esp-idf
 IDF_TAG=v6.1.1
-IDF_COMMIT=""          # empty: take the tag as it is (recorded in BUILD-INFO); set it to pin
+IDF_COMMIT=051e4c4eb20346e043cdd47bc388fde75ff8af63   # v6.1.1 as host build 2 recorded it in BUILD-INFO;
+                                                      # empty: take the tag as it is
 TARGET=esp32s3
 # Registry components to mirror. Ranges are resolved at build time against IDF_TAG.
 SELFTEST_DEPS=(
   'espressif/usb_device_uac: "*"'
 )
+
+idf_tty_guard() {  # the idf wrapper's first lines: menuconfig without a terminal draws its
+  # screen and blocks until killed (measured: a session's 'idf menuconfig </dev/null' hit the
+  # timeout). Only menuconfig is guarded; confserver talks JSON over pipes by design.
+  cat <<'EOF'
+for a in "$@"; do
+  if [ "$a" = menuconfig ] && ! { [ -t 0 ] && [ -t 1 ]; }; then
+    echo "idf: menuconfig needs a terminal (stdin and stdout); without one it hangs – not started." >&2
+    echo "idf: set options in sdkconfig.defaults (or 'idf set-target', then edit sdkconfig) and run 'idf reconfigure';" >&2
+    echo "idf: or run 'idf menuconfig' yourself in a real terminal." >&2
+    exit 2
+  fi
+done
+EOF
+}
 
 idf_env() {  # the run-time environment, shared by the wrappers' template and verify
   cat <<'EOF'
@@ -76,6 +95,14 @@ export IDF_COMPONENT_CHECK_NEW_VERSION=0
 # local_storage_url before storage_url and registry_url (its docs: config_file.rst, "URL
 # Precedence During Version Solving")
 export IDF_COMPONENT_LOCAL_STORAGE_URL=file:///opt/esp-idf/mirror
+# Offline-only image: point the registry at a dead local port. With the default registry the
+# manager maps it to https://components-file.espressif.com and fails a missing component with
+# "Cannot establish a connection … Are you connected to the internet?"; any other registry that
+# is unreachable is skipped silently, so the error becomes "Component … not found"
+# (idf-component-manager 3.1.3, registry/multi_storage_client.py:56-69; measured in a session).
+# Set only if unset: to use a real registry, export IDF_COMPONENT_REGISTRY_URL yourself before
+# calling the wrapper. Not set in build(): the image build resolves online.
+export IDF_COMPONENT_REGISTRY_URL="${IDF_COMPONENT_REGISTRY_URL:-http://127.0.0.1:9}"
 EOF
 }
 
@@ -162,7 +189,7 @@ EOF
   check_mirror "$st/dependencies.lock"
 
   # wrappers
-  { echo '#!/bin/bash'; echo 'set -e'; idf_env; echo 'exec idf.py "$@"'; } > "$P/bin/idf"
+  { echo '#!/bin/bash'; echo 'set -e'; idf_tty_guard; idf_env; echo 'exec idf.py "$@"'; } > "$P/bin/idf"
   # recalled, not checked against esptool's docs: esptool 5 installs 'esptool' (esptool.py only as
   # a deprecated alias) and esptool 4 'esptool.py' – so take whichever the IDF env has
   { echo '#!/bin/bash'; echo 'set -e'; idf_env
@@ -231,7 +258,25 @@ verify() {
     dep=${d%%:*}; dep=${dep//\"/}; dep=${dep//\'/}
     grep -qF -- "$dep" dependencies.lock || { echo "esp-idf: offline resolution lacks $dep" >&2; exit 1; }
   done
+  # a dependency the mirror lacks must fail fast with "not found", not with "no internet"
+  # (the error text may be only in build/log/idf_py_*_output_*, so read those too)
+  local out rc
+  echo '  espressif/led_strip: "*"' >> main/idf_component.yml
+  rm -rf dependencies.lock managed_components build/log
+  rc=0; out=$(HOME=/work/solve-home timeout 120 idf reconfigure 2>&1) || rc=$?
+  out+=$(cat build/log/idf_py_* 2>/dev/null || true)
+  case $rc in
+    0)   echo "esp-idf: reconfigure with an unmirrored dependency succeeded" >&2; exit 1 ;;
+    124) echo "esp-idf: reconfigure with an unmirrored dependency hung (timeout 120 s)" >&2; exit 1 ;;
+  esac
+  [[ $out == *"not found"* && $out != *components-file.espressif.com* ]] \
+    || { printf '%s\n' "$out" | tail -20 >&2; echo "esp-idf: missing-dependency error does not say 'not found' or names components-file.espressif.com" >&2; exit 1; }
   cd /work && rm -rf /work/solve /work/solve-home
+  # menuconfig without a terminal must be refused, not hang
+  rc=0; timeout 20 idf menuconfig </dev/null >/dev/null 2>&1 || rc=$?
+  case $rc in
+    0|124) echo "esp-idf: 'idf menuconfig </dev/null' returned $rc (expected a refusal)" >&2; exit 1 ;;
+  esac
   # 2. offline build of the selftest project with its shipped lock: toolchain + mirrored components
   cp -r --no-preserve=mode "$P/selftest" /work/selftest
   chmod -R u+w /work/selftest
