@@ -98,6 +98,8 @@ PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image (setu
 PLUGIN_DIR=$CONF/plugins              # image plugins, one file each (setup step 7; start checks their sha256)
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (as setup)
 WORK_ROOT=/srv/claude-work            # shared working directory (setup step 4b)
+REVIEWED_ROOT=/srv/claude-reviewed    # your reviewed repos – only you, no claude (as setup step 4d;
+                                      # named in the plugin-file abort's reinstall line)
 INBOX_ROOT=/srv/claude-work-inbox     # shared, read-only inbox folder (setup step 4c)
 OLD_INBOX_ROOT=/srv/claude-work-images  # old name (only for the notice below)
 # Limits for the Claude container – against fork bombs and full RAM on the host
@@ -130,6 +132,39 @@ as_claude() {
 # Abort with message
 abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
 setup_missing() { abort "$1 – first: sudo claude-box-setup"; }
+# Warn: every start line that begins with '! ' goes through warn (its lines as given, the first
+# one starting with '! ') and is counted – warn_pause (before the device re-check) then waits for
+# Enter, because Claude's screen would clear the warnings at once (tests/warn-mock.sh).
+warnings=0
+warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
+# drain_typeahead – discard input that is already waiting (typed during the checks above, e.g.
+# an Enter pressed during the self-test, which would otherwise answer the pause unseen): reads
+# lines until none arrives within 0.5 s (longer than a key-repeat interval, so a held or
+# repeatedly pressed Enter is drained, not taken as the answer). Stops at end of input or a read
+# error too – the real read in warn_pause then sees the same end and aborts (fail closed). After
+# 1000 lines that kept arriving it aborts ("input keeps arriving") instead of going on to the real
+# read (fail closed: never a confirmation taken from a stream that does not stop).
+# ASSUMPTION: in a terminal's canonical mode a half-typed line (no Enter yet) is not readable,
+# so it is not drained and ends up in the real read – non-empty, so the pause aborts (safe side).
+drain_typeahead() {
+  local k
+  for ((k = 0; k < 1000; k++)); do IFS= read -r -t 0.5 _ || return 0; done
+  echo; abort "✗ ABORT: input keeps arriving – Claude not started"
+}
+# warn_pause – no warning: returns at once (reads nothing). Otherwise a summary, the typeahead
+# is drained, then ONLY an empty line (plain Enter) starts Claude; any other reply, end of input
+# or a read error aborts (fail closed); Ctrl-C ends the script through the EXIT trap. The
+# confirmation read has no timeout.
+warn_pause() {
+  local reply q
+  (( warnings )) || return 0
+  echo
+  echo "$warnings warning(s) above (lines starting with '!') – read them now: Claude clears the screen when it starts."
+  drain_typeahead
+  printf '%s' "Enter (empty line): start Claude · anything else or Ctrl-C: abort "
+  IFS= read -r reply || { echo; abort "✗ ABORT: no confirmation (end of input) – Claude not started"; }
+  [[ -z $reply ]] || { printf -v q '%q' "$reply"; abort "✗ ABORT: $q is not Enter (an empty line) – Claude not started"; }
+}
 
 # Use policy files (and $CONF itself) only if root alone can change them: owner
 # root, NOT writable for group/others (same rule as setup step 0), no symlink,
@@ -159,12 +194,12 @@ root_policy() {
 # line (as setup's manifest_image reads it), does not name that image or lists other plugins than its
 # mapping line now (the line changed, and no setup run has rebuilt the project since – e.g. it
 # stopped at an earlier project); and when a plugin file of the line is gone, fails root_policy or
-# no longer has the sha256 in the record (root edited or deleted it; setup rebuilds or aborts).
+# no longer has the sha256 in the record (root edited, deleted or made it unreadable; setup rebuilds or aborts).
 # Remedies that run setup: setup stops at the first mapped project that fails, so the projects after
 # it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
 project_image_entry() {
   local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 i pf h
-  local -a rsha=()
+  local -a rsha=() reinst=()
   local -A seen=()
   local LC_ALL=C   # the ranges in re_map as in setup
   local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
@@ -271,12 +306,45 @@ project_image_entry() {
         h=$(sha256sum < "$pf") || h=""
         h=${h%% *}
       fi
-      [[ -n $h && $h == "${rsha[i]-}" ]] \
-        || abort "✗ ABORT: project '$proj': plugin file $p changed or removed since the image was built – re-run setup, or fix the file" \
-                 "$pf must exist, be a root-owned file nobody else can write and readable by you (its folder too)," \
-                 "and have the sha256 in $mf: ${rsha[i]:-(none – record truncated or edited?)}" \
-                 "nothing started (no fallback to the base image) – run: sudo claude-box-setup --plugins-only" \
-                 "(a mode fix: sudo chown root:root $pf && sudo chmod 644 $pf)"
+      if [[ -z $h || $h != "${rsha[i]-}" ]]; then
+        # The remedies are pasted as the login user (not in a root shell); each command uses sudo where
+        # it needs root – still they must be safe as printed:
+        # - Mode fix: this abort also fires when $PLUGIN_DIR is group/other-writable, so $pf may be a
+        #   planted symlink (or hardlink) – chown follows symlinks and GNU chmod always does. Hence:
+        #   inspect first; the guard requires a real folder and a regular file, both root's, the file
+        #   with one link; the folder is fixed first (755: nobody else can change its entries after
+        #   that), only then is the file checked and fixed, so the file check cannot be raced.
+        #   chown -h never follows a link (belt and braces: the guard already excludes them).
+        #   ASSUMPTION: $CONF itself is root's and not writable by others (start checks it with
+        #   root_policy at the top) – else $PLUGIN_DIR itself could be swapped after the guard.
+        # - Reinstall: only from the reviewed copy (setup's REVIEWED_ROOT, only you, no claude), never
+        #   the work folder (the sandbox writes it); the recorded sha256 is checked before install.
+        #   Without a recorded sha256 there is nothing to check against: no install line at all.
+        if [[ -n ${rsha[i]-} ]]; then
+          reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
+                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it installs only if the sha256 matches:" \
+                  "echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/")
+        else
+          reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
+                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…)," \
+                  "then: sudo claude-box-setup --plugins-only")
+        fi
+        abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
+              "nothing started (no fallback to the base image). Needed, as setup installs them:" \
+              "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
+              "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
+              "${rsha[i]:-(none – record truncated or edited?)}" \
+              "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
+              "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
+              "if either is a symlink or not root's file: remove it and reinstall (see 'Removed by mistake' below); else run" \
+              "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
+              "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
+              "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
+              "Removed on purpose: delete '$p' from the line '$proj: …' in $PROJECT_PLUGINS (the whole line if it is" \
+              "the only plugin: the project then uses the base image), then: sudo claude-box-setup --plugins-only" \
+              "${reinst[@]}" \
+              "(setup stops at the first mapped project that fails – fix it or remove its line first)"
+      fi
       i=$((i + 1))
     done
   fi
@@ -727,7 +795,7 @@ if [[ -n $team ]]; then
   as_claude test -r "$team_dir/preamble.md" -a -x "$team_dir/agents" \
     || setup_missing "--team: $team_dir is not readable for '$U' (setup step 4e sets the ACL)"
   echo "Team: $team (spec $team_version, sha256 ${team_sha:0:12}…, ${#team_agents[@]} agents) – verified"
-  [[ -n $project ]] || echo "! --team without a project name: /work is ephemeral – the team's decision log (/work/.team/) is lost at the end."
+  [[ -n $project ]] || warn "! --team without a project name: /work is ephemeral – the team's decision log (/work/.team/) is lost at the end."
 fi
 
 # Clearly mark the terminal window as a sandbox (OSC 0 = window/tab title). Shell-independent;
@@ -922,11 +990,11 @@ match_serial() {  # match_serial SYSROOT [quiet] – sets serial_names (ttyUSBn/
         :
       elif (( ${#odd[@]} )); then
         for sn in "${odd[@]}"; do
-          echo "  --serial: $id is not connected – skipped; a ${id:0:9} with serial number '$sn' contains characters udev rewrites –"
-          echo "    it cannot be pinned; use claude-box-start --list-serial"
+          warn "! --serial: $id is not connected – skipped; a ${id:0:9} with serial number '$sn' contains characters udev rewrites –" \
+               "    it cannot be pinned; use claude-box-start --list-serial"
         done
       else
-        echo "  --serial: $id is not connected – skipped"
+        warn "! --serial: $id is not connected – skipped"
       fi
       continue
     fi
@@ -1063,7 +1131,11 @@ done < <(entries "$CONF/forwards")
 #   --dns    the proxy's only DNS server
 #
 # Several sessions are coordinated by two locks (flock):
-#   fd 8 "start"   – exclusive, short: checking/starting or stopping the proxy always one after another
+#   fd 8 "start"   – exclusive: one start at a time, from the first-session decision through the
+#                    proxy start, the self-test, the warning pause (warn_pause) and the re-checks,
+#                    released right before the final podman run; also taken by cleanup() to stop
+#                    the proxy (bounded: at most 5 s, else the proxy is left running –
+#                    cleanup_start_lock). A second start meanwhile waits (wait_start_lock says so).
 #   fd 9 "sitzung" – shared, as long as a session is running
 #   End: whoever (under "start") gets "sitzung" exclusively is the last session
 #   and stops the proxy. That way no session takes the network away from another.
@@ -1088,8 +1160,20 @@ if [[ -n $project ]]; then
                "End the running session, or start a different project."
 fi
 
+# wait_start_lock MESSAGE – take the start lock (fd 8) exclusively: at once if it is free (also
+# when this process already holds it – flock on our own open lock succeeds at once); otherwise
+# print MESSAGE first, then block. Never waits silently: another start may sit at its warning
+# prompt for as long as its user takes. Ctrl-C while blocked ends the script (flock and the shell
+# get SIGINT); at the first call the EXIT trap is still restore_terminal only (cleanup is set
+# below), so nothing waits for the lock again. Returns flock's status.
+wait_start_lock() {
+  flock -xn 8 && return 0
+  echo "$1"
+  flock -x 8
+}
 exec 8>>"$lockdir/claude-box.start.lock" 9>>"$lockdir/claude-box.sitzung.lock"
-flock -x 8
+wait_start_lock "Waiting: another claude-box start is in progress (maybe at its warning prompt) – this one continues once that one starts Claude or ends. Ctrl-C: give up." \
+  || abort "✗ ABORT: cannot take the start lock $lockdir/claude-box.start.lock"
 # First session of this batch? Under the start lock (i.e. without competition), check whether
 # the shared lock can currently be taken exclusively – then no other session is running.
 # Only the first one cleans the home (box-entry via BOX_WIPE); --recover suppresses that.
@@ -1101,7 +1185,8 @@ if (( first && ! recover )); then box_wipe=1; else box_wipe=0; fi
 claude_run=/run/user/$(id -u "$U")
 session_dir_ok() { [[ $1 =~ ^$claude_run/claude-box-session\.[A-Za-z0-9]{8}$ ]]; }
 # First session of a batch: no other session runs (and none can start – fd 8 is held until
-# the proxy is up), so session dirs still there are leftovers of a killed start – remove them.
+# right before our podman run), so session dirs still there are leftovers of a killed start –
+# remove them.
 if (( first )); then
   # Listed as "$U": its runtime dir is 0700, a glob as the host user would see nothing.
   while IFS= read -r d; do
@@ -1113,8 +1198,35 @@ cleanup() {
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
   fi
-  flock -x 8
-  if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+  # The project lock (fd 7) next: this session's use of the project folder is over, and the
+  # start-lock wait below must not keep a new session of this project out. Nothing after this
+  # line needs fd 7 (as_claude closes it for its children anyway).
+  if [[ -n $project ]]; then exec 7>&-; fi
+  # Proxy: stopped only by the last session, decided under the start lock (fd 8), with a bounded
+  # wait (cleanup_start_lock) – never an unbounded one: another start may sit at its warning prompt
+  # for as long as its user takes, and this ended session's terminal must not hang on it.
+  if cleanup_start_lock && flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+}
+# cleanup_start_lock – cleanup's take of the start lock (fd 8): at once if free (also when this
+# process holds it already: exit before the release, e.g. abort or Ctrl-C at the pause); otherwise
+# say so and wait at most 5 s. Returns non-zero (proxy left running, one line says why) on timeout
+# or a flock error. Skipping is safe: whoever holds fd 8 is a start (it takes the shared session
+# lock fd 9 right after fd 8 and uses or reuses the proxy; if it aborts, its own cleanup – lock
+# already held – stops the proxy when it is the last) or another ending session's cleanup (it
+# holds fd 8 only for its quick check and stop, so the 5 s cover it: two sessions ending together
+# still stop the proxy – the second one sees fd 9 free once the first has exited).
+cleanup_start_lock() {
+  flock -xn 8 && return 0
+  echo "Waiting (at most 5 s): another claude-box start or session end holds the start lock."
+  local rc=0
+  flock -x -w 5 8 || rc=$?
+  (( rc == 0 )) && return 0
+  if (( rc == 1 )); then
+    echo "Proxy left running – another start is in progress and will reuse it."
+  else
+    echo "Proxy left running – cannot take the start lock (flock exit $rc)."
+  fi
+  return 1
 }
 trap 'restore_terminal; cleanup' EXIT
 
@@ -1140,12 +1252,14 @@ else
      || [[ $(as_claude podman inspect -f '{{range .HostConfig.Dns}}{{.}}{{end}}' "$PROXY") != "$dns" ]] \
      || [[ $(as_claude podman inspect -f '{{.Image}}' "$PROXY") != \
            "$(as_claude podman image inspect -f '{{.Id}}' "$PROXY_IMAGE")" ]]; then
-    echo "! Note: the running proxy no longer matches $CONF/, the DNS server ($dns) or the proxy image."
-    echo "  Changes only take effect once all Claude sessions have ended and it is started again."
+    warn "! Note: the running proxy no longer matches $CONF/, the DNS server ($dns) or the proxy image." \
+         "  Changes only take effect once all Claude sessions have ended and it is started again."
   fi
 fi
-# Proxy is running – other sessions may start now (our shared lock keeps it alive)
-flock -u 8
+# Proxy is running (our shared lock keeps it alive). The start lock (fd 8) stays held through the
+# self-test, the pause and the re-checks: a start that came now would decide "not first" (no
+# wipe) while this one may still wipe the shared home or abort – it waits instead (released
+# right before the podman run below).
 echo "Network: proxy only, allowed: $(entries "$CONF/allowed-domains" | tr '\n' ' ')"
 
 # Self-test in the internal network (runs in the Claude image, which ships curl, bash and getent).
@@ -1320,32 +1434,73 @@ fi
 # it under /inbox. You put images, files and bundles for the box on the host in
 # $INBOX_ROOT (clipboard paste does not work in the container) and clean them up there – the
 # container can only read (ro,noexec,nosuid,nodev), write nothing into it (so also
-# no symlink), execute nothing. Without a folder '$U' can read AND search (-r and -x: listing
-# alone does not open the files), /inbox is not mounted and a note says why. Whether the path
-# exists is asked as you AND as '$U': a parent folder one of you cannot search hides it from that
-# one only.
+# no symlink), execute nothing. Without a folder '$U' can read AND search (listing alone does not
+# open the files), /inbox is not mounted and a note says why. Whether the path exists is asked as
+# you AND as '$U': a parent folder one of you cannot search hides it from that one only.
+# Access is probed by DOING it as '$U', not by asking test -r/-x: coreutils' test answered "no"
+# for an ACL-only folder (user:claude:r-x) that '$U' could list (host, 2026-12-22). 'ls -A DIR/.'
+# needs both: resolving 'DIR/.' needs search (x) on DIR, listing it needs read (r) – plain
+# 'ls DIR' would list a read-only folder without x. Only if the listing fails, 'stat DIR/.'
+# (search only) tells the two notes apart; any failure means: not mounted.
 inbox_mount=()
 if as_claude test -d "$INBOX_ROOT"; then
-  if ! as_claude test -r "$INBOX_ROOT"; then
-    echo "! Note: $INBOX_ROOT is not readable for '$U' – /inbox will not be mounted (sudo claude-box-setup)."
-  elif ! as_claude test -x "$INBOX_ROOT"; then
-    echo "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
-  else
+  if as_claude ls -A -- "$INBOX_ROOT/." >/dev/null 2>&1; then
     inbox_mount=(-v "$INBOX_ROOT:/inbox:ro,nosuid,nodev,noexec")
     echo "Inbox: $INBOX_ROOT (host) → /inbox (container, read-only)"
+  elif as_claude stat -c '' -- "$INBOX_ROOT/." >/dev/null 2>&1; then
+    warn "! Note: $INBOX_ROOT is not readable for '$U' – /inbox will not be mounted (sudo claude-box-setup)."
+  else
+    warn "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
   fi
 elif [[ -e $INBOX_ROOT || -L $INBOX_ROOT ]] || as_claude test -e "$INBOX_ROOT" || as_claude test -L "$INBOX_ROOT"; then
-  echo "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
+  warn "! Note: $INBOX_ROOT is not a folder '$U' can open – /inbox will not be mounted (sudo claude-box-setup)."
 elif [[ -d $OLD_INBOX_ROOT ]]; then
   # only when the new name exists for neither of you (setup refuses to rename onto an existing one)
-  echo "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
+  warn "! Note: $OLD_INBOX_ROOT is now called $INBOX_ROOT (/inbox instead of /images) – rename with: sudo claude-box-setup"
 else
-  echo "! Note: $INBOX_ROOT does not exist or cannot be reached by '$U' – /inbox will not be mounted (sudo claude-box-setup)."
+  warn "! Note: $INBOX_ROOT does not exist or cannot be reached by '$U' – /inbox will not be mounted (sudo claude-box-setup)."
 fi
 if (( recover )); then
-  echo "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly"
-  echo "  hijacked) session remain in effect – e.g. CLAUDE.md, .bashrc, skills/,"
-  echo "  commands/, agents/. Hooks, MCP servers and permissions are still locked by managed-settings."
+  warn "! --recover: the home volume is NOT cleaned. Leftovers of an earlier (possibly" \
+       "  hijacked) session remain in effect – e.g. CLAUDE.md, .bashrc, skills/," \
+       "  commands/, agents/. Hooks, MCP servers and permissions are still locked by managed-settings."
+fi
+# The passthrough notices name the nodes of the first search (above); the re-check after the
+# pause aborts if any of them changed, so they name exactly what is passed through.
+if (( usb )); then
+  warn "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it." \
+       "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
+fi
+if (( serial )); then
+  for i in "${!serial_nodes[@]}"; do
+    # A native-USB port (the chip's own ttyACM) that re-enumerates leaves the box only the dead old
+    # node (observed with an nRF board after a reset, 2026-12-14) – say so where it matters.
+    acm_note=""
+    [[ ${serial_nodes[i]} != /dev/ttyACM* ]] \
+      || acm_note="  If ${serial_nodes[i]} is the chip's own (native) USB port: a reset re-enumerated an nRF board and the port was lost (observed 2026-12-14); expected also for flashing or bootloader entry from the box (ESP32 USB-Serial-JTAG not tested) – then restart the session."
+    warn "! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container – Claude can flash the chip behind it." \
+         ${acm_note:+"$acm_note"}
+  done
+fi
+# Any warning above: wait for Enter (warn_pause). It sits BEFORE the re-checks below – the device
+# re-checks, the project folder re-check and the team re-verification all run after it, so the
+# pause never lies between one of THESE checks and the podman run that relies on it. Not
+# re-checked after the pause: the network self-test, the proxy-match note, the inbox decision and
+# the plugin-image decision (project_image_entry / plugin_image_use, all above): a rebuild by root
+# during the pause still runs the old verified image ID (podman run uses $image_id, not a name);
+# if that image was removed meanwhile, podman run --pull=never fails (fail closed, no fallback).
+# No other session stops the proxy while this one holds the shared session lock (fd 9); if the
+# proxy still dies during the pause, the container has no network (fail closed). The start lock
+# (fd 8) is held through the pause and the re-checks, so no other start passes its first-session
+# (home wipe) decision meanwhile – it waits, and says so (wait_start_lock).
+# The inbox mount stays as decided above.
+warn_pause
+# The project folder again (see 'Protection against redirection' above): the pause can be long.
+if [[ -n $project ]]; then
+  real=$(realpath -e -- "$path" 2>/dev/null) \
+    || abort "✗ ABORT: $path could not be resolved – nothing mounted"
+  [[ ! -L $path && $real == "$WORK_ROOT/$project" ]] \
+    || abort "✗ ABORT: $path is redirected (symlink or different path) – nothing mounted"
 fi
 if (( usb )); then
   # Check again: if the device has re-enumerated since above, it would have a different
@@ -1355,8 +1510,6 @@ if (( usb )); then
   [[ $usb_node == "$usb_prev" ]] \
     || abort "✗ ABORT: --usb: $usb_id has re-enumerated ($usb_prev → $usb_node) – please start again"
   usb_dev=(--device "$usb_node:$usb_node:rw")
-  echo "! --usb: $usb_id ($usb_node) is in the container – Claude can flash firmware onto it."
-  echo "  If the device re-enumerates (reset, app ↔ DFU), it is gone: restart the session."
 fi
 if (( serial )); then
   serial_prev="${serial_found[*]} = ${serial_nodes[*]}"
@@ -1366,11 +1519,6 @@ if (( serial )); then
                "(re-enumerated, plugged in or unplugged) – please start again"
   for i in "${!serial_nodes[@]}"; do
     serial_dev+=(--device "${serial_nodes[i]}:${serial_nodes[i]}:rw")
-    echo "! --serial: ${serial_found[i]} (${serial_nodes[i]}, ${serial_infos[i]}) is in the container – Claude can flash the chip behind it."
-    # A native-USB port (the chip's own ttyACM) that re-enumerates leaves the box only the dead old
-    # node (observed with an nRF board after a reset, 2026-12-14) – say so where it matters.
-    [[ ${serial_nodes[i]} != /dev/ttyACM* ]] \
-      || echo "  If ${serial_nodes[i]} is the chip's own (native) USB port: a reset re-enumerated an nRF board and the port was lost (observed 2026-12-14); expected also for flashing or bootloader entry from the box (ESP32 USB-Serial-JTAG not tested) – then restart the session."
   done
 fi
 # Terminal: Podman's -it default is TERM=xterm without COLORTERM – Claude Code then uses a
@@ -1494,6 +1642,11 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
+# Release the start lock (held since the first-session decision): other starts may go on now.
+# Known remaining window (pre-existing): a start that takes the lock now sees this session's
+# shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
+# still be wiping the shared home (BOX_WIPE=1) – its container can start during that wipe.
+flock -u 8
 as_claude podman run --rm -it --pull=never --tz=local \
   --network "$NET" \
   "${term_env[@]}" \
