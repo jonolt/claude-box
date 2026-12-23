@@ -159,7 +159,10 @@ Enter before Claude starts and clears the screen. Input typed before the prompt 
 during the self-test) is discarded first. Only an empty line (plain Enter) continues; any other
 reply, Ctrl-C or end of input aborts without starting the container. The device, project-folder
 and team re-checks run after that pause, right before `podman run`; the network self-test, the
-proxy-match note and the `/inbox` decision run before it. Test: `bash tests/warn-mock.sh`.
+proxy-match note and the `/inbox` decision run before it. A start holds the start lock from its
+first-session (home wipe) decision until right before `podman run`, so a second start meanwhile –
+e.g. while the first sits at this prompt – prints `Waiting: another claude-box start is in progress …`
+and waits (Ctrl-C gives up). Test: `bash tests/warn-mock.sh`.
 
 ## Session file
 

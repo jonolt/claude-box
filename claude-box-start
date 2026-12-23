@@ -1131,7 +1131,10 @@ done < <(entries "$CONF/forwards")
 #   --dns    the proxy's only DNS server
 #
 # Several sessions are coordinated by two locks (flock):
-#   fd 8 "start"   – exclusive, short: checking/starting or stopping the proxy always one after another
+#   fd 8 "start"   – exclusive: one start at a time, from the first-session decision through the
+#                    proxy start, the self-test, the warning pause (warn_pause) and the re-checks,
+#                    released right before the final podman run; also taken by cleanup() to stop
+#                    the proxy. A second start meanwhile waits (wait_start_lock says so).
 #   fd 9 "sitzung" – shared, as long as a session is running
 #   End: whoever (under "start") gets "sitzung" exclusively is the last session
 #   and stops the proxy. That way no session takes the network away from another.
@@ -1156,8 +1159,20 @@ if [[ -n $project ]]; then
                "End the running session, or start a different project."
 fi
 
+# wait_start_lock MESSAGE – take the start lock (fd 8) exclusively: at once if it is free (also
+# when this process already holds it – flock on our own open lock succeeds at once); otherwise
+# print MESSAGE first, then block. Never waits silently: another start may sit at its warning
+# prompt for as long as its user takes. Ctrl-C while blocked ends the script (flock and the shell
+# get SIGINT); at the first call the EXIT trap is still restore_terminal only (cleanup is set
+# below), so nothing waits for the lock again. Returns flock's status.
+wait_start_lock() {
+  flock -xn 8 && return 0
+  echo "$1"
+  flock -x 8
+}
 exec 8>>"$lockdir/claude-box.start.lock" 9>>"$lockdir/claude-box.sitzung.lock"
-flock -x 8
+wait_start_lock "Waiting: another claude-box start is in progress (maybe at its warning prompt) – this one continues once that one starts Claude or ends. Ctrl-C: give up." \
+  || abort "✗ ABORT: cannot take the start lock $lockdir/claude-box.start.lock"
 # First session of this batch? Under the start lock (i.e. without competition), check whether
 # the shared lock can currently be taken exclusively – then no other session is running.
 # Only the first one cleans the home (box-entry via BOX_WIPE); --recover suppresses that.
@@ -1169,7 +1184,8 @@ if (( first && ! recover )); then box_wipe=1; else box_wipe=0; fi
 claude_run=/run/user/$(id -u "$U")
 session_dir_ok() { [[ $1 =~ ^$claude_run/claude-box-session\.[A-Za-z0-9]{8}$ ]]; }
 # First session of a batch: no other session runs (and none can start – fd 8 is held until
-# the proxy is up), so session dirs still there are leftovers of a killed start – remove them.
+# right before our podman run), so session dirs still there are leftovers of a killed start –
+# remove them.
 if (( first )); then
   # Listed as "$U": its runtime dir is 0700, a glob as the host user would see nothing.
   while IFS= read -r d; do
@@ -1181,7 +1197,12 @@ cleanup() {
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
   fi
-  flock -x 8
+  # Held already if we exit before the release (abort, Ctrl-C at the pause): returns at once.
+  # Otherwise (our session ended) another start may hold it, maybe at its prompt: say why we
+  # wait. No deadlock – that start waits only for its user, never for us; it holds the session
+  # lock too, so the proxy stays for it, and whoever ends last stops the proxy. (Old behaviour
+  # kept: on a flock error go on without the lock.)
+  wait_start_lock "Waiting: another claude-box start is in progress (maybe at its warning prompt) – the proxy is stopped afterwards if this was the last session." || true
   if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
 }
 trap 'restore_terminal; cleanup' EXIT
@@ -1212,8 +1233,10 @@ else
          "  Changes only take effect once all Claude sessions have ended and it is started again."
   fi
 fi
-# Proxy is running – other sessions may start now (our shared lock keeps it alive)
-flock -u 8
+# Proxy is running (our shared lock keeps it alive). The start lock (fd 8) stays held through the
+# self-test, the pause and the re-checks: a start that came now would decide "not first" (no
+# wipe) while this one may still wipe the shared home or abort – it waits instead (released
+# right before the podman run below).
 echo "Network: proxy only, allowed: $(entries "$CONF/allowed-domains" | tr '\n' ' ')"
 
 # Self-test in the internal network (runs in the Claude image, which ships curl, bash and getent).
@@ -1444,7 +1467,9 @@ fi
 # during the pause still runs the old verified image ID (podman run uses $image_id, not a name);
 # if that image was removed meanwhile, podman run --pull=never fails (fail closed, no fallback).
 # No other session stops the proxy while this one holds the shared session lock (fd 9); if the
-# proxy still dies during the pause, the container has no network (fail closed).
+# proxy still dies during the pause, the container has no network (fail closed). The start lock
+# (fd 8) is held through the pause and the re-checks, so no other start passes its first-session
+# (home wipe) decision meanwhile – it waits, and says so (wait_start_lock).
 # The inbox mount stays as decided above.
 warn_pause
 # The project folder again (see 'Protection against redirection' above): the pause can be long.
@@ -1594,6 +1619,11 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
+# Release the start lock (held since the first-session decision): other starts may go on now.
+# Known remaining window (pre-existing): a start that takes the lock now sees this session's
+# shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
+# still be wiping the shared home (BOX_WIPE=1) – its container can start during that wipe.
+flock -u 8
 as_claude podman run --rm -it --pull=never --tz=local \
   --network "$NET" \
   "${term_env[@]}" \

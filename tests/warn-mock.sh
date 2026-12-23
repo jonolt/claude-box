@@ -3,7 +3,10 @@
 #  tests/warn-mock.sh – checks that every '! ' warning of claude-box-start goes through warn (and is
 #  counted), that warn_pause sits before the re-checks and the podman run, and what warn_pause
 #  does: no warning – reads nothing; input typed before the prompt is drained; only an empty line
-#  (Enter) continues; any other reply, end of input or a read error – aborts.
+#  (Enter) continues; any other reply, end of input or a read error – aborts. (d): the start lock
+#  (fd 8) is held from the first-session decision through the pause and the re-checks and released
+#  right before the podman run; a busy lock prints a waiting message before blocking (functional
+#  test with a second process on a temp lock file, Ctrl-C while waiting included).
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/warn-mock.sh      (exit 0 = all PASS)
 #
@@ -188,6 +191,75 @@ check "c: warn_pause drains the typeahead right before printing the prompt, then
   eval "grep -A1 -x '  drain_typeahead' '$TMP/c.def' | grep -qF \"printf '%s' \\\"\$PROMPT\" \
         && (( \$(grep -n -x '  drain_typeahead' '$TMP/c.def' | cut -d: -f1) < \$(grep -n 'IFS= read -r reply' '$TMP/c.def' | cut -d: -f1) ))"
 check "c: warn_pause's confirmation read has no timeout (-t)" "$TMP/c.def" eval "! grep -qE 'read [^|]*-t' '$TMP/c.def'"
+
+# ---- (d) the start lock (fd 8) is held through the pause and the re-checks
+# code lines only (comments dropped), with their line numbers
+grep -nvE '^[[:space:]]*#' "$START" >"$TMP/d.code"
+grep -E '^[0-9]+:.*flock -u 8' "$TMP/d.code" >"$TMP/d.unlock" || true
+l_unlock=$(cut -d: -f1 "$TMP/d.unlock" | head -1)
+l_first=$(line '^if flock -xn 9; then first=1; else first=0; fi$')
+l_md=$(line '\| as_claude tee "\$session_dir/CLAUDE\.md" >/dev/null')
+l_exec8=$(line '^exec 8>>"\$lockdir/claude-box\.start\.lock" ')
+l_acq=$(line '^wait_start_lock "Waiting: another claude-box start is in progress')
+l_trap=$(line "^trap 'restore_terminal; cleanup' EXIT$")
+echo "     | lines: exec8=$l_exec8 acquire=$l_acq first=$l_first trap=$l_trap pause=$l_pause session-file=$l_md unlock=${l_unlock:-?} podman-run=$l_run"
+check "d: exactly one 'flock -u 8' in the code" "$TMP/d.unlock" eval "(( \$(wc -l <'$TMP/d.unlock') == 1 ))"
+check "d: the release is after warn_pause and after every re-check (usb, serial, project, team, preamble)" - \
+  eval "(( ${l_unlock:-0} > $l_pause && ${l_unlock:-0} > ${l_usb:-0} && ${l_unlock:-0} > $l_ser \
+        && ${l_unlock:-0} > ${l_proj:-0} && ${l_unlock:-0} > ${l_team:-0} && ${l_unlock:-0} > $l_cp ))"
+check "d: the release is after the session file is written and right before the final podman run" - \
+  eval "(( $l_md > 0 && ${l_unlock:-0} > $l_md && ${l_unlock:-0} + 1 == $l_run ))"
+awk -F: -v a="$l_first" -v b="$l_pause" '$1 > a && $1 < b && /flock -u 8/' "$TMP/d.code" >"$TMP/d.early"
+check "d: no 'flock -u 8' between the first-session decision and warn_pause" "$TMP/d.early" \
+  eval "(( $l_first > 0 )) && [[ ! -s '$TMP/d.early' ]]"
+check "d: the start lock is taken (wait_start_lock) after opening fd 8 and before the first-session decision" - \
+  eval "(( $l_exec8 > 0 && $l_acq > $l_exec8 && $l_first > $l_acq ))"
+check "d: the cleanup EXIT trap is set only after the start lock is taken (Ctrl-C while waiting runs no cleanup)" - \
+  eval "(( $l_trap > $l_acq ))"
+extract wait_start_lock >"$TMP/d.def"
+check "d: wait_start_lock tries 'flock -xn 8' first, then prints its message, then blocks with 'flock -x 8'" "$TMP/d.def" \
+  eval "(( \$(grep -n 'flock -xn 8 && return 0' '$TMP/d.def' | cut -d: -f1) < \$(grep -n -x '  echo \"\$1\"' '$TMP/d.def' | cut -d: -f1) \
+        && \$(grep -n -x '  echo \"\$1\"' '$TMP/d.def' | cut -d: -f1) < \$(grep -n -x '  flock -x 8' '$TMP/d.def' | cut -d: -f1) ))"
+grep -E '^[0-9]+:.*flock -x 8' "$TMP/d.code" | grep -vE '^[0-9]+:  flock -x 8$' >"$TMP/d.bare" || true
+check "d: no blocking 'flock -x 8' outside wait_start_lock" "$TMP/d.bare" eval "[[ ! -s '$TMP/d.bare' ]] && (( \$(grep -cE '^[0-9]+:  flock -x 8$' '$TMP/d.code') == 1 ))"
+awk '/^cleanup\(\) \{/ { on = 1 } on { print } on && /^}$/ { exit }' "$START" >"$TMP/d.cleanup"
+check "d: cleanup takes fd 8 through wait_start_lock (message, never a silent wait), before its proxy-stop check" "$TMP/d.cleanup" \
+  eval "(( \$(grep -n 'wait_start_lock \"Waiting: ' '$TMP/d.cleanup' | cut -d: -f1) < \$(grep -n 'flock -xn 9' '$TMP/d.cleanup' | cut -d: -f1) ))"
+# functional: the extracted wait_start_lock on a temp lock file, with a second process holding it
+LOCK=$TMP/start.lock; : >"$LOCK"
+# waiter MSG – opens fd 8 on $LOCK as start does, takes the lock, prints 'got'
+waiter() { bash -c 'source "$1"; exec 8>>"$2"; wait_start_lock "$3" || exit 7; echo got; if [[ ${4:-} ]]; then wait_start_lock "again" && echo "got again"; fi' _ "$TMP/d.def" "$LOCK" "$@"; }
+waiter "Waiting: busy" >"$TMP/d.f1" 2>&1; rc=$?
+check "d (functional): a free lock is taken at once, no waiting message" "$TMP/d.f1" \
+  eval "(( $rc == 0 )) && has '$TMP/d.f1' got && hasnt '$TMP/d.f1' 'Waiting'"
+waiter "Waiting: busy" twice >"$TMP/d.f2" 2>&1; rc=$?
+check "d (functional): taking it again while this process holds it returns at once (cleanup during the hold)" "$TMP/d.f2" \
+  eval "(( $rc == 0 )) && has '$TMP/d.f2' 'got again' && hasnt '$TMP/d.f2' 'Waiting' && ! grep -qx again '$TMP/d.f2'"
+# a holder (as at the warning prompt) – exec sleep: no forked child keeps the lock after the kill
+( exec 8>>"$LOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
+for _ in $(seq 50); do flock -n -x "$LOCK" true || break; sleep 0.1; done
+waiter "Waiting: busy" >"$TMP/d.f3" 2>&1 & w=$!
+sleep 1
+cp "$TMP/d.f3" "$TMP/d.f3.during"
+kill "$holder"; wait "$holder" 2>/dev/null
+timeout 5 tail --pid="$w" -f /dev/null; wait "$w"; rc=$?
+check "d (functional): a held lock -> waiting message at once, no 'got' while held" "$TMP/d.f3.during" \
+  eval "has '$TMP/d.f3.during' 'Waiting: busy' && hasnt '$TMP/d.f3.during' got"
+check "d (functional): ... and the waiter gets the lock once the holder lets go" "$TMP/d.f3" \
+  eval "(( $rc == 0 )) && has '$TMP/d.f3' got"
+# Ctrl-C while waiting: SIGINT to the waiter's process group (own session; SIGINT reset to default,
+# as in a terminal – a background job would ignore it) ends it, its EXIT trap runs, no lock taken
+( exec 8>>"$LOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
+for _ in $(seq 50); do flock -n -x "$LOCK" true || break; sleep 0.1; done
+setsid env --default-signal=INT bash -c 'source "$1"; trap "echo exit-trap" EXIT; exec 8>>"$2"; wait_start_lock "Waiting: busy" || exit 7; echo got' \
+  _ "$TMP/d.def" "$LOCK" >"$TMP/d.f4" 2>&1 & w=$!
+for _ in $(seq 50); do has "$TMP/d.f4" 'Waiting: busy' && break; sleep 0.1; done
+sleep 0.3
+kill -INT -- "-$w" 2>/dev/null
+timeout 5 tail --pid="$w" -f /dev/null; wait "$w"; rc=$?
+kill "$holder"; wait "$holder" 2>/dev/null
+check "d (functional): Ctrl-C (SIGINT to the group) while waiting -> exits non-zero, EXIT trap runs, no 'got'" "$TMP/d.f4" \
+  eval "(( $rc != 0 )) && has '$TMP/d.f4' 'Waiting: busy' && has '$TMP/d.f4' exit-trap && hasnt '$TMP/d.f4' got"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
