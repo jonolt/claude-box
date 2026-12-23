@@ -6,7 +6,9 @@
 #  (Enter) continues; any other reply, end of input or a read error – aborts. (d): the start lock
 #  (fd 8) is held from the first-session decision through the pause and the re-checks and released
 #  right before the podman run; a busy lock prints a waiting message before blocking (functional
-#  test with a second process on a temp lock file, Ctrl-C while waiting included).
+#  test with a second process on a temp lock file, Ctrl-C while waiting included); cleanup releases
+#  the project lock (fd 7) first and waits for fd 8 at most 5 s, else leaves the proxy running
+#  (functional: free, released after 1 s, held throughout).
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/warn-mock.sh      (exit 0 = all PASS)
 #
@@ -223,8 +225,40 @@ check "d: wait_start_lock tries 'flock -xn 8' first, then prints its message, th
 grep -E '^[0-9]+:.*flock -x 8' "$TMP/d.code" | grep -vE '^[0-9]+:  flock -x 8$' >"$TMP/d.bare" || true
 check "d: no blocking 'flock -x 8' outside wait_start_lock" "$TMP/d.bare" eval "[[ ! -s '$TMP/d.bare' ]] && (( \$(grep -cE '^[0-9]+:  flock -x 8$' '$TMP/d.code') == 1 ))"
 awk '/^cleanup\(\) \{/ { on = 1 } on { print } on && /^}$/ { exit }' "$START" >"$TMP/d.cleanup"
-check "d: cleanup takes fd 8 through wait_start_lock (message, never a silent wait), before its proxy-stop check" "$TMP/d.cleanup" \
-  eval "(( \$(grep -n 'wait_start_lock \"Waiting: ' '$TMP/d.cleanup' | cut -d: -f1) < \$(grep -n 'flock -xn 9' '$TMP/d.cleanup' | cut -d: -f1) ))"
+check "d: cleanup releases the project lock (fd 7, only with a project) before it takes the start lock" "$TMP/d.cleanup" \
+  eval "l7=\$(grep -n -x '  if \[\[ -n \$project \]\]; then exec 7>&-; fi' '$TMP/d.cleanup' | cut -d: -f1); \
+        l8=\$(grep -n 'cleanup_start_lock && flock -xn 9; then as_claude podman stop' '$TMP/d.cleanup' | cut -d: -f1); \
+        [[ -n \$l7 && -n \$l8 ]] && (( l7 < l8 ))"
+check "d: cleanup never blocks unbounded on fd 8 (no wait_start_lock, no 'flock -x 8')" "$TMP/d.cleanup" \
+  eval "! grep -qE 'wait_start_lock|flock -x 8' '$TMP/d.cleanup'"
+check "d: the proxy is stopped only if cleanup_start_lock succeeded and fd 9 is free" "$TMP/d.cleanup" \
+  eval "(( \$(grep -c 'podman stop' '$TMP/d.cleanup') == 1 )) \
+        && grep 'podman stop' '$TMP/d.cleanup' | grep -qF 'if cleanup_start_lock && flock -xn 9; then'"
+extract cleanup_start_lock >"$TMP/d.cdef"
+check "d: cleanup_start_lock tries 'flock -xn 8' first, then prints a line, then waits at most 5 s" "$TMP/d.cdef" \
+  eval "a=\$(grep -n 'flock -xn 8 && return 0' '$TMP/d.cdef' | cut -d: -f1); b=\$(grep -n '^  echo \"Waiting' '$TMP/d.cdef' | cut -d: -f1); \
+        c=\$(grep -n -x '  flock -x -w 5 8 || rc=\$?' '$TMP/d.cdef' | cut -d: -f1); \
+        [[ -n \$a && -n \$b && -n \$c ]] && (( a < b && b < c ))"
+# functional: the extracted cleanup_start_lock on a temp lock file (the production 5 s timeout)
+CLOCK=$TMP/cstart.lock; : >"$CLOCK"
+cwaiter() { bash -c 'source "$1"; exec 8>>"$2"; s=$SECONDS; if cleanup_start_lock; then echo "stop-check after $((SECONDS - s))s"; else echo "skipped after $((SECONDS - s))s"; fi' _ "$TMP/d.cdef" "$CLOCK"; }
+cwaiter >"$TMP/d.c1" 2>&1
+check "d (functional): cleanup lock free -> taken at once, no message" "$TMP/d.c1" \
+  eval "has '$TMP/d.c1' 'stop-check after 0s' && hasnt '$TMP/d.c1' Waiting && hasnt '$TMP/d.c1' 'Proxy left'"
+( exec 8>>"$CLOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
+for _ in $(seq 50); do flock -n -x "$CLOCK" true || break; sleep 0.1; done
+( sleep 1; kill "$holder" ) & killer=$!
+cwaiter >"$TMP/d.c2" 2>&1
+wait "$killer"; wait "$holder" 2>/dev/null
+check "d (functional): cleanup lock held, released after 1 s -> message, then proceeds to the stop check" "$TMP/d.c2" \
+  eval "has '$TMP/d.c2' 'Waiting (at most 5 s)' && grep -qE 'stop-check after [12]s' '$TMP/d.c2' && hasnt '$TMP/d.c2' 'Proxy left'"
+( exec 8>>"$CLOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
+for _ in $(seq 50); do flock -n -x "$CLOCK" true || break; sleep 0.1; done
+timeout 15 bash -c "$(declare -f cwaiter); TMP='$TMP' CLOCK='$CLOCK'; cwaiter" >"$TMP/d.c3" 2>&1; rc=$?
+kill "$holder"; wait "$holder" 2>/dev/null
+check "d (functional): cleanup lock held throughout -> gives up after ~5 s, proxy left running (one line)" "$TMP/d.c3" \
+  eval "(( $rc == 0 )) && has '$TMP/d.c3' 'Waiting (at most 5 s)' && grep -qE 'skipped after [56]s' '$TMP/d.c3' \
+        && (( \$(grep -c 'Proxy left running – another start is in progress and will reuse it.' '$TMP/d.c3') == 1 ))"
 # functional: the extracted wait_start_lock on a temp lock file, with a second process holding it
 LOCK=$TMP/start.lock; : >"$LOCK"
 # waiter MSG – opens fd 8 on $LOCK as start does, takes the lock, prints 'got'

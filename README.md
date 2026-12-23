@@ -162,7 +162,9 @@ and team re-checks run after that pause, right before `podman run`; the network 
 proxy-match note and the `/inbox` decision run before it. A start holds the start lock from its
 first-session (home wipe) decision until right before `podman run`, so a second start meanwhile –
 e.g. while the first sits at this prompt – prints `Waiting: another claude-box start is in progress …`
-and waits (Ctrl-C gives up). Test: `bash tests/warn-mock.sh`.
+and waits (Ctrl-C gives up). A session that ends meanwhile waits at most 5 s for that lock, then
+leaves the shared proxy running for the waiting start (`Proxy left running – …`). Test:
+`bash tests/warn-mock.sh`.
 
 ## Session file
 

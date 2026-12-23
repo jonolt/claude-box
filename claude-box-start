@@ -1134,7 +1134,8 @@ done < <(entries "$CONF/forwards")
 #   fd 8 "start"   – exclusive: one start at a time, from the first-session decision through the
 #                    proxy start, the self-test, the warning pause (warn_pause) and the re-checks,
 #                    released right before the final podman run; also taken by cleanup() to stop
-#                    the proxy. A second start meanwhile waits (wait_start_lock says so).
+#                    the proxy (bounded: at most 5 s, else the proxy is left running –
+#                    cleanup_start_lock). A second start meanwhile waits (wait_start_lock says so).
 #   fd 9 "sitzung" – shared, as long as a session is running
 #   End: whoever (under "start") gets "sitzung" exclusively is the last session
 #   and stops the proxy. That way no session takes the network away from another.
@@ -1197,13 +1198,35 @@ cleanup() {
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
   fi
-  # Held already if we exit before the release (abort, Ctrl-C at the pause): returns at once.
-  # Otherwise (our session ended) another start may hold it, maybe at its prompt: say why we
-  # wait. No deadlock – that start waits only for its user, never for us; it holds the session
-  # lock too, so the proxy stays for it, and whoever ends last stops the proxy. (Old behaviour
-  # kept: on a flock error go on without the lock.)
-  wait_start_lock "Waiting: another claude-box start is in progress (maybe at its warning prompt) – the proxy is stopped afterwards if this was the last session." || true
-  if flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+  # The project lock (fd 7) next: this session's use of the project folder is over, and the
+  # start-lock wait below must not keep a new session of this project out. Nothing after this
+  # line needs fd 7 (as_claude closes it for its children anyway).
+  if [[ -n $project ]]; then exec 7>&-; fi
+  # Proxy: stopped only by the last session, decided under the start lock (fd 8), with a bounded
+  # wait (cleanup_start_lock) – never an unbounded one: another start may sit at its warning prompt
+  # for as long as its user takes, and this ended session's terminal must not hang on it.
+  if cleanup_start_lock && flock -xn 9; then as_claude podman stop -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+}
+# cleanup_start_lock – cleanup's take of the start lock (fd 8): at once if free (also when this
+# process holds it already: exit before the release, e.g. abort or Ctrl-C at the pause); otherwise
+# say so and wait at most 5 s. Returns non-zero (proxy left running, one line says why) on timeout
+# or a flock error. Skipping is safe: whoever holds fd 8 is a start (it takes the shared session
+# lock fd 9 right after fd 8 and uses or reuses the proxy; if it aborts, its own cleanup – lock
+# already held – stops the proxy when it is the last) or another ending session's cleanup (it
+# holds fd 8 only for its quick check and stop, so the 5 s cover it: two sessions ending together
+# still stop the proxy – the second one sees fd 9 free once the first has exited).
+cleanup_start_lock() {
+  flock -xn 8 && return 0
+  echo "Waiting (at most 5 s): another claude-box start or session end holds the start lock."
+  local rc=0
+  flock -x -w 5 8 || rc=$?
+  (( rc == 0 )) && return 0
+  if (( rc == 1 )); then
+    echo "Proxy left running – another start is in progress and will reuse it."
+  else
+    echo "Proxy left running – cannot take the start lock (flock exit $rc)."
+  fi
+  return 1
 }
 trap 'restore_terminal; cleanup' EXIT
 
