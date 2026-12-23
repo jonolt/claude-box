@@ -87,12 +87,15 @@ Mitigation, enforced by `claude-box-review`:
   yet (first install), it aborts before changing anything – run plain `sudo claude-box-setup`
   first, then the device command again. A plugin file is not read in a device-only run. Combined
   with `--update` or `--plugins-only`, the device options are applied and the images are built as
-  before.
+  before. There is no single run for "cached full build + device change": `--update` rebuilds
+  without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
+  `sudo claude-box-setup`, then the device command (or the other way round).
 - **Run log:** every setup run (any options, also an abort or Ctrl-C) writes a copy of its terminal
   output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (folder `root:root 0750`, file `0600`:
   read it with `sudo less`). Line 1: start time (ISO 8601 with zone), setup's sha256 and path, the
   options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
-  Ctrl-C). Step 7 prints `[HH:MM:SS]` lines per project when the sys, bodies and final builds,
+  Ctrl-C). The terminal's last line names the file: `log: /var/log/claude-box/setup-….log` (also
+  after an abort and in a device-only run). Step 7 prints `[HH:MM:SS]` lines per project when the sys, bodies and final builds,
   the image checks and the verify start, and when the image is recorded. The newest 20 logs are
   kept, older ones (only files named exactly like that) are deleted. Setup aborts before changing
   anything if `/var/log/claude-box` is a symlink, not a folder, not root's or writable by others.

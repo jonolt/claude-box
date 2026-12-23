@@ -229,8 +229,8 @@ check "17 log: last line = end time, duration, done" "$F1" eval \
   "tail -1 '$F1' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, done\$'"
 check "17 log: stdout, stderr and the EXIT hooks' output are in the log, before the last line" "$F1" eval \
   "[[ \$(sed -n '2,\$p' '$F1' | head -n -1) == \$'out line\nerr line\nhook ran' ]]"
-check "17 log: terminal output unchanged (no start/end line on the terminal)" "$TMP/l1.term" eval \
-  "[[ \$(cat '$TMP/l1.term') == \$'out line\nerr line\nhook ran' ]]"
+check "17 log: terminal output unchanged (no start/end line), then 'log: <path>' as its last line" "$TMP/l1.term" eval \
+  "[[ \$(cat '$TMP/l1.term') == \$'out line\nerr line\nhook ran\nlog: $F1' ]] && hasnt '$F1' 'log: '"
 bash "$TMP/logh.sh" "$D1" ok >"$TMP/l1b.term" 2>&1
 check "17 log: no options -> 'options: (none)'" - eval "head -1 '$(newlog "$D1")' | grep -q 'options: (none)\$'"
 
@@ -240,6 +240,8 @@ bash "$TMP/logh.sh" "$D2" abort >"$TMP/l2.term" 2>&1; rc=$?; F2=$(newlog "$D2")
 check "17 log: abort -> rc 1, the abort message in the log, last line 'ABORT 1'" "$F2" eval \
   "[[ \$rc == 1 ]] && has '$F2' '✗ ABORT: test abort' && has '$F2' '    hint line' && has '$F2' 'hook ran' \
    && tail -1 '$F2' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 1\$' && [[ \$('$REAL_STAT' -c %a '$F2') == 600 ]]"
+check "17 log: abort -> the terminal's last line is 'log: <path>', after the abort message" "$TMP/l2.term" eval \
+  "[[ \$(tail -1 '$TMP/l2.term') == 'log: $F2' ]] && has '$TMP/l2.term' '✗ ABORT: test abort'"
 mkparent "$TMP/l3"; D3=$TMP/l3/var/log/claude-box
 bash "$TMP/logh.sh" "$D3" rc3 >"$TMP/l3.term" 2>&1; rc=$?; F3=$(newlog "$D3")
 check "17 log: exit 3 -> setup's exit status stays 3, last line 'ABORT 3'" "$F3" eval \
@@ -257,6 +259,21 @@ check "17 log: Ctrl-C -> rc 130, '✗ interrupted' and the cleanup hook logged, 
    && tail -1 '$F4' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130\$'"
 check "17 log: Ctrl-C -> the terminal still got the messages after the signal" "$TMP/l4.term" eval \
   "has '$TMP/l4.term' '✗ interrupted' && has '$TMP/l4.term' 'hook ran'"
+
+# 5c2. device-only run with the log: the tail of setup (section 3) behind log_start
+mkparent "$TMP/l13"; D13=$TMP/l13/var/log/claude-box
+tailrun 1 0 >/dev/null 2>&1   # (re)writes $TMP/tailrun.sh for devices_only=1
+{ echo 'set -euo pipefail'; echo "PATH='$TMP/stub':\$PATH"; cat "$TMP/log.sh"
+  echo 'trap on_signal INT TERM HUP'
+  echo "LOG_DIR='$D13' self_path='$TMP/logh.sh'; exit_hooks=()"
+  echo 'log_start --usb-serial 10c4:ea60:X1'
+  sed 1d "$TMP/tailrun.sh"; } >"$TMP/devlog.sh"
+rm -f "$TMP/tail.log"
+TMPDIR=$TMP bash "$TMP/devlog.sh" >"$TMP/l13.term" 2>&1; rc=$?; F13=$(newlog "$D13")
+check "17 log: device-only run -> rc 0, no podman call, terminal ends with the devices-only line and 'log: <path>'" "$TMP/l13.term" eval \
+  "[[ \$rc == 0 && ! -e '$TMP/tail.log' && \$(cat '$TMP/l13.term') == \$'  devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)\nStart with: claude-box-start\nlog: $F13' ]]"
+check "17 log: device-only run -> logged, last line done" "$F13" eval \
+  "has '$F13' '  devices only – proxy, base and plugin images unchanged' && tail -1 '$F13' | grep -q ', done\$' && head -1 '$F13' | grep -q 'options: --usb-serial 10c4:ea60:X1\$'"
 
 # 5d. the terminal side goes away early ('| head -1'): tee -p keeps logging, setup is not killed
 mkparent "$TMP/l5"; D5=$TMP/l5/var/log/claude-box

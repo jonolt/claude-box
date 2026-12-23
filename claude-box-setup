@@ -1134,7 +1134,8 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 #   file    0600 (umask 077), created with noclobber (O_EXCL: no existing file or symlink is opened)
 #   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
 #           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
-#           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130)
+#           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130);
+#           the terminal's last line is 'log: <path>' (not in the file)
 #   keep    the newest $LOG_KEEP files named exactly setup-<8 digits>-<6 digits>.log; nothing else
 #           in the folder is touched, symlinks are never followed or removed
 # How: stdout and stderr of setup go into ONE pipe to 'tee -p -a FILE' (exec > >(…) 2>&1); tee
@@ -1206,7 +1207,8 @@ log_start() {
   trap on_exit_all EXIT
 }
 # log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
-# write the rest (at most 5 s), then the last line, straight into the file
+# write the rest (at most 5 s), then the last line, straight into the file; the terminal gets one
+# more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only)
 log_end() {
   local rc=$1 i=0 res=done
   [[ -n $log_file ]] || return 0
@@ -1214,6 +1216,7 @@ log_end() {
   while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
   (( rc == 0 )) || res="ABORT $rc"
   printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" >> "$log_file" 2>/dev/null || true
+  echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
 }
 # The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
 # last line. No second Ctrl-C, hangup or TERM cuts it short; the exit status stays setup's.
