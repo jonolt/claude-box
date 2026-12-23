@@ -73,6 +73,22 @@ Mitigation, enforced by `claude-box-review`:
 3. **You** review the full diff and run `sudo claude-box-setup` to install — never merge or
    install from inside the sandbox.
 
+## Setup runs
+
+- `sudo claude-box-setup` (no options) runs every step and builds the proxy, base and plugin
+  images (from the podman cache); `--update` rebuilds them without cache, `--plugins-only` builds
+  only the plugin images.
+- **Device-only run:** `--usb-dfu …` and/or `--usb-serial …` (also `off`) **alone** run the checks
+  and steps 1–6c (user, folders, network settings, the udev rules) and then stop – no proxy, base
+  or plugin image is built or changed, `/etc/claude-box/project-images` and the build records stay
+  as they are, and setup ends with
+  `devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)`.
+  It needs an installed box: if user `claude`, the base image or the proxy image does not exist
+  yet (first install), it aborts before changing anything – run plain `sudo claude-box-setup`
+  first, then the device command again. A plugin file is not read in a device-only run. Combined
+  with `--update` or `--plugins-only`, the device options are applied and the images are built as
+  before.
+
 ## USB-DFU passthrough (optional, off by default)
 
 An optional mode passes a single USB device through for firmware (DFU) work. It is **disabled

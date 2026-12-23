@@ -88,6 +88,9 @@
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
+#  --usb-dfu/--usb-serial ALONE is a device-only run: steps 1–6c, no image is built or changed
+#  (needs an installed box). With --update, --plugins-only or --base-only the images are built as
+#  that option says, and the device options are applied as well.
 #
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
 # =============================================================================
@@ -1163,8 +1166,14 @@ done
 #                       Repeat the option for several boards (at most 4): the given list REPLACES
 #                       the enabled one as a whole – always name all boards you want.
 #   --usb-serial off    remove the serial enablement; without the option: keep it
+#   DEVICE-ONLY RUN: only --usb-dfu and/or --usb-serial (also 'off') given – steps 0–6c as always,
+#   then setup stops: the proxy, base and plugin images (step 7) and $PROJECT_IMAGES stay as they
+#   are. It needs an installed box (user, base and proxy image) – else it aborts before step 1.
+#   Together with --update, --plugins-only or --base-only, or without options: that run as
+#   described above, with the device options applied in steps 6b/6c.
 # Everything is checked here BEFORE setup changes anything.
 build_flags=()
+other_opts=0     # 1 = an option other than --usb-dfu/--usb-serial was given (a new option must set it too)
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
 serial_args=()   # --usb-serial values: empty = keep existing enablement; (off) = remove; otherwise the new list
 show_updates=0
@@ -1175,9 +1184,9 @@ if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
 [[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --update)    build_flags=(--no-cache) ;;
-    --plugins-only) plugins_only=1 ;;
-    --base-only)    base_only=1 ;;
+    --update)    build_flags=(--no-cache); other_opts=1 ;;
+    --plugins-only) plugins_only=1; other_opts=1 ;;
+    --base-only)    base_only=1; other_opts=1 ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
@@ -1191,6 +1200,11 @@ while [[ $# -gt 0 ]]; do
 done
 (( ! (plugins_only && base_only) )) \
   || abort "--plugins-only and --base-only exclude each other (nothing changed) – $allowed"
+# Device-only run (see the options above): device options given, nothing else. --update,
+# --plugins-only and --base-only each set other_opts, so with any of them the device options are
+# applied (steps 6b/6c) in an otherwise normal run of that mode.
+devices_only=0
+if (( ! other_opts )) && [[ -n $usb_arg || ${#serial_args[@]} -gt 0 ]]; then devices_only=1; fi
 if (( show_updates )); then show_updates; exit 0; fi
 pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)" \
                  "get the values: sudo $self_path --show-updates" \
@@ -1282,6 +1296,24 @@ pv=$(podman --version | awk '{print $NF}')
 check_4c
 check_4d
 check_4e
+
+# Device-only run: it builds no image, so the box must be installed already – the user and both
+# images 'start' needs, checked as 'start' checks them (podman image exists, as claude). Read-only;
+# before step 1, so a first install aborts before anything is changed. A podman that cannot answer
+# (e.g. no runtime dir yet) counts as missing – fail closed, the hint is the same.
+devices_only_ok() {
+  local img
+  id "$U" &>/dev/null \
+    || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
+             "run first: sudo claude-box-setup   (without options), then this command again"
+  for img in "$IMAGE" "$PROXY_IMAGE"; do
+    as_claude podman image exists "$img" \
+      || abort "✗ ABORT: device options alone build no images, but $img does not exist (first install?)" \
+               "run first: sudo claude-box-setup   (without options; it keeps the stored devices), then this command again"
+  done
+  return 0
+}
+if (( devices_only )); then devices_only_ok; fi
 
 # Image removal (step 7) works on IDs, never on names: the KEEP set is every ID in $PROJECT_IMAGES
 # (proj_image) and the base image (base_id). A cached rebuild can give a build the ID of a live
@@ -1468,10 +1500,16 @@ trap on_exit EXIT
 # read at all, so a broken plugin file or mapping line does not block a base rebuild. Nothing is
 # built from them in this run; start checks them itself (T7b), the next run without --base-only
 # checks them here again. (PROJECTS stays empty.)
-snap=$(mktemp -d)
-if (( base_only )); then
+# A device-only run has no step 7 either: the mapping, the plugin files and $PROJECT_IMAGES are not
+# read (a broken one cannot block it) and no snapshot folder is made. (--base-only with device
+# options is NOT device-only: it builds proxy and base, so it takes the --base-only branch.)
+if (( devices_only )); then
+  :
+elif (( base_only )); then
+  snap=$(mktemp -d)
   echo "  plugins: --base-only – $PROJECT_PLUGINS and the plugin files not read (step 7 is skipped)"
 else
+  snap=$(mktemp -d)
   plugins_snapshot "$snap"
   (( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
   # $PROJECT_IMAGES as step 7 reads it (read_project_images, same test): a bad one aborts HERE,
@@ -2111,6 +2149,15 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   serial_report
 else
   echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"
+fi
+
+# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no
+# cleanup of stale build containers or images, $PROJECT_IMAGES and the build records untouched).
+# The EXIT trap still removes the temp files of steps 5–6c.
+if (( devices_only )); then
+  echo "  devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)"
+  echo "Start with: claude-box-start"
+  exit 0
 fi
 
 # Build images (part of setup, but already runs as "claude", not as root)
