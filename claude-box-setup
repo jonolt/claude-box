@@ -88,7 +88,8 @@
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
-#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (root, 0600; the last 20 kept).
+#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (root, 0600; the last 20 kept;
+#  a full or read-only /var/log: a warning, the run goes on unlogged).
 #  --usb-dfu/--usb-serial ALONE is a device-only run: steps 1–6c, no image is built or changed
 #  (needs an installed box). With --update, --plugins-only or --base-only the images are built as
 #  that option says, and the device options are applied as well.
@@ -1175,6 +1176,13 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 #           just before, only root can create in the checked folder, and the opened fd must be a
 #           regular file owned by root, mode 600, the same file as the name in the held folder.
 #           A file that fails that check after creation is removed again (no stub is left).
+#   no log  if the folder is missing and cannot be created, or the file cannot be created or its
+#           line 1 not written (full disk, no inodes left, read-only /var/log), setup WARNS and runs
+#           on without a log (D-85 Q2: a device-revoking run like --usb-dfu off must not be blocked);
+#           a file whose line 1 failed is removed again; the terminal's last line is then
+#           'run not logged: <reason>'. If the disk runs full later, tee reports it and the last
+#           line says 'log: <path> – INCOMPLETE …'. An UNSAFE folder state (above) still aborts, as
+#           do a missing 'tee -p' and an unreadable setup (hash) – those runs leave no log.
 #   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
 #           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
 #           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130);
@@ -1199,16 +1207,22 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 # writes the last line anyway (later output may follow it).
 LOG_DIR=/var/log/claude-box
 LOG_KEEP=20
-log_file="" log_tee="" log_t0="" log_out="" log_err="" log_fd="" log_dfd=""
+log_file="" log_tee="" log_t0="" log_out="" log_err="" log_fd="" log_dfd="" log_why="" log_nolog=""
 exit_hooks=()   # functions the EXIT trap runs, in order, before the log's last line (on_exit_all)
-# log_dir_ok – create the folder if missing; true if parent and folder are as above (by path)
+# log_dir_ok – create the folder if missing; rc 0 if parent and folder are as above (by path),
+# 1 if not (unsafe: setup aborts), 2 if the folder is missing and cannot be created (e.g. a
+# read-only or full /var/log: setup runs unlogged, D-85 Q2; the reason is in $log_why)
 log_dir_ok() {
-  local parent=${LOG_DIR%/*}
+  local parent=${LOG_DIR%/*} m
   [[ -n $parent && ! -L $parent && -d $parent && $(stat -c %u "$parent") == 0 \
      && -z $(find "$parent" -maxdepth 0 -perm /002) ]] || return 1
   if [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
-    # chown -h: a symlink swapped in after the mkdir is not followed (root_policy then refuses it)
-    mkdir -m 0750 -- "$LOG_DIR" && chown -h root:root -- "$LOG_DIR" || return 1
+    if m=$(mkdir -m 0750 -- "$LOG_DIR" 2>&1); then
+      # chown -h: a symlink swapped in after the mkdir is not followed (root_policy then refuses it)
+      chown -h root:root -- "$LOG_DIR" || return 1
+    elif [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
+      log_why="cannot create $LOG_DIR (${m##*: })"; return 2
+    fi   # else: created meanwhile by someone else – root_policy below decides
   fi
   root_policy d "$LOG_DIR"
 }
@@ -1237,13 +1251,25 @@ log_prune() {
   return 0
 }
 # log_create PATH – create PATH (a name in the held folder) with noclobber and umask 077 and open
-# it for appending as $log_fd; true if the fd is a regular file owned by root, mode 600, and is PATH.
-# On a failed check the file just created is removed again (it is ours: same file as the fd).
+# it for appending as $log_fd. rc 0 if the fd is a regular file owned by root, mode 600, and is PATH;
+# rc 1 if that check fails (unsafe: setup aborts) – the file just created is removed again (it is
+# ours: same file as the fd); rc 2 if the create itself fails (ENOSPC, EROFS, no inode, an existing
+# name: nothing was opened; setup runs unlogged, D-85 Q2) – bash's error text goes to $log_why.
+# The text is caught in an anonymous pipe (exec {e}<> <(:), both ends held: no temp file, which a
+# full disk could not hold either); without the pipe it goes to the terminal.
 log_create() {
-  local p=$1 c um
+  local p=$1 c um e="" m=""
   local -
+  { exec {e}<> <(:); } 2>/dev/null || e=""
   um=$(umask); umask 077; set -o noclobber
-  { exec {c}>"$p"; } || { umask "$um"; return 1; }
+  if [[ -n $e ]]; then
+    { exec {c}>"$p"; } 2>&"$e" || {
+      umask "$um"; IFS= read -r -t 1 m <&"$e" || true; exec {e}>&-
+      log_why="cannot create $LOG_DIR/${p##*/} (${m##*: })"; return 2; }
+    exec {e}>&-
+  else
+    { exec {c}>"$p"; } || { umask "$um"; log_why="cannot create $LOG_DIR/${p##*/} (error above)"; return 2; }
+  fi
   umask "$um"
   exec {log_fd}>>"/proc/self/fd/$c"; exec {c}>&-   # O_APPEND, like tee's -a: no write overwrites another
   if [[ -f /proc/self/fd/$log_fd && /proc/self/fd/$log_fd -ef $p \
@@ -1254,15 +1280,19 @@ log_create() {
 }
 # log_start ARG… (setup's options) – create the file, write line 1, start tee, set the EXIT trap
 log_start() {
-  local sha opts i n p
-  log_dir_ok && log_dir_open || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
-                      "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
-                      "a symlink or a foreign folder there is not used; remove it, then run setup again"
+  local sha opts i n p r=0 m
+  log_dir_ok || r=$?
+  (( r == 2 )) || { (( r == 0 )) && log_dir_open; } \
+    || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
+             "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
+             "a symlink or a foreign folder there is not used; remove it, then run setup again"
   tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 \
     || abort "✗ ABORT: 'tee -p' does not work (GNU coreutils tee needed for the run log $LOG_DIR)"
   sha=$(sha256sum < "$self_path") && sha=${sha:0:64} && [[ $sha =~ ^[0-9a-f]{64}$ ]] \
     || abort "✗ ABORT: cannot hash $self_path (for the run log)"
   if (( $# )); then opts=$(printf ' %q' "$@"); else opts=" (none)"; fi
+  log_t0=$(date +%s)
+  (( r == 0 )) || { log_unlogged; return 0; }
   log_prune
   # One name per second: a run in the same second (it fails at setup's lock anyway) waits a second
   for i in 1 2 3; do
@@ -1270,10 +1300,17 @@ log_start() {
     [[ -e $p || -L $p ]] || break
     n=""; sleep 1
   done
-  log_t0=$(date +%s)
-  [[ -n $n ]] && log_create "$p" \
-    && printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" >&"$log_fd" \
-    || abort "✗ ABORT: cannot create the run log in $LOG_DIR"
+  [[ -n $n ]] || { log_why="no free log name in $LOG_DIR (another run each second?)"; log_unlogged; return 0; }
+  r=0; log_create "$p" || r=$?
+  (( r != 1 )) || abort "✗ ABORT: the new run log $LOG_DIR/$n is not a regular file owned by root with mode 600 (removed again)" \
+                        "check: ls -la $LOG_DIR"
+  (( r == 0 )) || { log_unlogged; return 0; }
+  # line 1; a failed write (full disk) removes the file again – no empty stub – and runs unlogged
+  if ! m=$(printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" 2>&1 >&"$log_fd"); then
+    if [[ /proc/self/fd/$log_fd -ef $p ]]; then rm -f -- "$p" || true; fi
+    exec {log_fd}>&-; log_fd=""
+    log_why="cannot write $LOG_DIR/$n (${m##*: })"; log_unlogged; return 0
+  fi
   exec {log_dfd}<&-; log_dfd=""   # the folder fd is not needed any more (not handed to children)
   log_file=$LOG_DIR/$n
   exec {log_out}>&1 {log_err}>&2
@@ -1283,17 +1320,33 @@ log_start() {
   log_tee=$!
   trap on_exit_all EXIT
 }
+# log_unlogged – the log cannot be created or written ($log_why): warn, run on WITHOUT a log (D-85
+# Q2: a full or read-only /var/log must not block e.g. 'setup --usb-dfu off'); the EXIT trap still
+# runs the hooks, and the terminal's last line is 'run not logged: <reason>'. An unsafe folder state
+# is not handled here – that still aborts (log_start).
+log_unlogged() {
+  if [[ -n ${log_dfd:-} ]]; then exec {log_dfd}<&-; log_dfd=""; fi
+  log_nolog=${log_why:-unknown reason}
+  echo "! Warning: run log: $log_nolog – setup goes on WITHOUT a run log" >&2
+  trap on_exit_all EXIT
+}
 # log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
 # write the rest (at most 5 s), then the last line, through the log's fd; the terminal gets one
-# more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only)
+# more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only), or
+# 'log: <path> – INCOMPLETE …' if the last line could not be written (e.g. the disk ran full), or
+# 'run not logged: <reason>' (log_unlogged)
 log_end() {
-  local rc=$1 i=0 res=done
+  local rc=$1 i=0 res=done m
+  if [[ -n ${log_nolog:-} ]]; then echo "run not logged: $log_nolog" 2>/dev/null || true; return 0; fi
   [[ -n $log_file ]] || return 0
   exec 1>&"$log_out" 2>&"$log_err"
   while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
   (( rc == 0 )) || res="ABORT $rc"
-  printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" >&"$log_fd" 2>/dev/null || true
-  echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
+  if m=$(printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" 2>&1 >&"$log_fd"); then
+    echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
+  else
+    echo "log: $log_file – INCOMPLETE: its last line could not be written (${m##*: })" 2>/dev/null || true
+  fi
 }
 # The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
 # last line. No second Ctrl-C, hangup or TERM cuts it short; the exit status stays setup's.
@@ -1327,8 +1380,8 @@ done
 
 [[ $EUID -eq 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] \
   || abort "Please run as a normal user like this: sudo $self_path"
-# From here on every run is logged (SETUP RUN LOG above) – before the options are read, so a
-# wrong option is logged too
+# From here on every run is logged, or ends with "run not logged: <reason>" (SETUP RUN LOG above) –
+# before the options are read, so a wrong option is logged too
 log_start "$@"
 
 # Options:

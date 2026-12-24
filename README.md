@@ -98,12 +98,15 @@ Mitigation, enforced by `claude-box-review`:
   before. There is no single run for "cached full build + device change": `--update` rebuilds
   without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
   `sudo claude-box-setup`, then the device command (or the other way round).
-- **Run log:** every setup run (any options, also an abort or Ctrl-C) writes a copy of its terminal
+- **Run log:** every setup run (any options, also an abort or Ctrl-C; exceptions below) writes a copy of its terminal
   output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (folder `root:root 0750`, file `0600`:
   read it with `sudo less`). Line 1: start time (ISO 8601 with zone), setup's sha256 and path, the
   options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
   Ctrl-C). The terminal's last line names the file: `log: /var/log/claude-box/setup-….log` (also
-  after an abort and in a device-only run). Step 7 prints `[HH:MM:SS]` lines per project when the
+  after an abort and in a device-only run). The installed setup has no VERSION file, so line 1
+  names the script by sha256; to find its commit, in your reviewed copy:
+  `sha256sum claude-box-setup` (the checked-out commit), or for older ones
+  `git log --format=%h -- claude-box-setup | while read -r c; do git show "$c:claude-box-setup" | sha256sum | grep -q '^<sha256> ' && echo "$c"; done`. Step 7 prints `[HH:MM:SS]` lines per project when the
   sys, bodies and final builds, the image checks and the verify start, and when the image is
   recorded. The newest 20 logs are kept, older ones (only files named exactly like that) are
   deleted; aborted runs (also a mistyped option or `--show-updates`) count toward the 20, so a
@@ -119,7 +122,15 @@ Mitigation, enforced by `claude-box-review`:
   can still rename the folder away (the logs then sit under another name, and the `log:` line names
   the old path) or move **another** folder that is root's and writable by root alone into its place
   before a run – setup then writes and prunes exactly-named `setup-….log` files there.
-  Not logged: a run stopped by the very first checks (script placement, not run via sudo). Setup's
+  If the log cannot be created or written – `/var/log` full, out of inodes or read-only, or the
+  folder missing and not creatable – setup warns (`! Warning: run log: …`) and runs on **without**
+  a log, so e.g. `--usb-dfu off` still works; the terminal's last line is then
+  `run not logged: <reason>` (a file whose first line could not be written is removed again). If
+  the disk runs full during the run, the last line reads `log: <path> – INCOMPLETE: …`. An unsafe
+  folder state (above) still aborts.
+  Not logged (no file, no `log:` line): a run stopped by the very first checks (script placement,
+  not run via sudo), and a run stopped while the log is being set up – an unsafe log folder (above),
+  no working `tee -p`, setup's own file not readable for the hash – or one run unlogged as above. Setup's
   stdout and stderr both reach the terminal through `tee` (same text; `2>` of the caller no longer
   separates them), so programs started by setup see a pipe, not a terminal. If setup's output is
   piped into a reader that quits early (`| head`), setup and the log carry on to the end; a hangup

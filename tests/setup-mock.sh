@@ -222,7 +222,7 @@ check "16 wiring: devices_only is set only in the option block" - \
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).
-LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_dir_open log_prune log_create log_start log_end on_exit_all step_ts)
+LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_dir_open log_prune log_create log_start log_unlogged log_end on_exit_all step_ts)
 : >"$TMP/log.sh"
 for f in "${LOG_FUNCS[@]}"; do
   extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || { echo "FAIL extract: not found: setup:$f"; exit 1; }
@@ -419,6 +419,52 @@ refused "world-writable parent" "$TMP/l10/var/log/claude-box"
 mkparent "$TMP/l11"; ln -s "$TMP/l11/var/log" "$TMP/l11/linklog"; mkdir -m 750 "$TMP/l11/var/log/claude-box"
 refused "parent is a symlink" "$TMP/l11/linklog/claude-box"
 
+# 5f2. the log cannot be created or written (D-85 Q2): setup warns and runs on WITHOUT a log, the
+# terminal's last line is 'run not logged: <reason>'; an unsafe folder still aborts (5f). Test-only
+# means: a folder (or parent) without write permission stands in for a read-only or full /var/log
+# (the create fails: EACCES instead of EROFS/ENOSPC – the same path in setup), and 'ulimit -f'
+# with SIGXFSZ ignored makes writes to the file fail (EFBIG instead of ENOSPC).
+unlogged() {  # unlogged NAME TERM DIR – rc 0, warning, the run itself and the hooks went on, the last line
+  check "17 no log: $1 -> warning, run goes on (rc 0, output, hook), last line 'run not logged: …'" "$2" eval \
+    "[[ \$rc == 0 ]] && grep -q '^! Warning: run log: .* – setup goes on WITHOUT a run log\$' '$2' && has '$2' 'out line' \
+     && has '$2' 'hook ran' && tail -1 '$2' | grep -q '^run not logged: ' && ! grep -q '^log: ' '$2' && [[ -z \$(logs '$3') ]]"
+}
+mkparent "$TMP/l19"; D19=$TMP/l19/var/log/claude-box; chmod 555 "$TMP/l19/var/log"
+bash "$TMP/logh.sh" "$D19" ok >"$TMP/l19.term" 2>&1; rc=$?
+unlogged "folder missing and not creatable" "$TMP/l19.term" "$D19"
+check "17 no log: the reason names the folder and the error" "$TMP/l19.term" eval \
+  "[[ \$(tail -1 '$TMP/l19.term') == 'run not logged: cannot create $D19 (Permission denied)' && ! -e '$D19' ]]"
+chmod 755 "$TMP/l19/var/log"
+mkparent "$TMP/l20"; D20=$TMP/l20/var/log/claude-box; mkdir -m 550 "$D20"
+bash "$TMP/logh.sh" "$D20" ok >"$TMP/l20.term" 2>&1; rc=$?
+unlogged "file not creatable in the folder" "$TMP/l20.term" "$D20"
+check "17 no log: the reason names the file and the error; the folder stays empty" "$TMP/l20.term" eval \
+  "tail -1 '$TMP/l20.term' | grep -qE '^run not logged: cannot create $D20/setup-[0-9]{8}-[0-9]{6}\\.log \\(Permission denied\\)\$' && [[ -z \$(ls -A '$D20') ]]"
+chmod 750 "$D20"
+mkparent "$TMP/l21"; D21=$TMP/l21/var/log/claude-box
+bash -c 'ulimit -f 0; trap "" XFSZ; exec bash "$@"' _ "$TMP/logh.sh" "$D21" ok 2>&1 | cat >"$TMP/l21.term"; rc=${PIPESTATUS[0]}
+unlogged "line 1 cannot be written" "$TMP/l21.term" "$D21"
+check "17 no log: line 1 failed -> the file is removed again (no empty stub), reason 'cannot write'" "$TMP/l21.term" eval \
+  "tail -1 '$TMP/l21.term' | grep -qE '^run not logged: cannot write $D21/setup-[0-9]{8}-[0-9]{6}\\.log \\(File too large\\)\$' && [[ -z \$(ls -A '$D21') ]]"
+# the disk runs full DURING the run: the run goes on, the terminal gets everything, the last line says INCOMPLETE
+mkparent "$TMP/l22"; D22=$TMP/l22/var/log/claude-box
+bash -c 'ulimit -f 1; trap "" XFSZ; exec bash "$@"' _ "$TMP/logh.sh" "$D22" many 2>&1 | cat >"$TMP/l22.term"; rc=${PIPESTATUS[0]}
+F22=$(newlog "$D22")
+check "17 no log: disk full mid-run -> rc 0, terminal complete, 'log: <path> – INCOMPLETE …' last" "$TMP/l22.term" eval \
+  "[[ \$rc == 0 ]] && grep -qx 'line 2000' '$TMP/l22.term' && grep -qx 'after many' '$TMP/l22.term' \
+   && [[ \$(tail -1 '$TMP/l22.term') == 'log: $F22 – INCOMPLETE: its last line could not be written (File too large)' ]] \
+   && head -1 '$F22' | grep -q ' claude-box-setup start, sha256 '"
+# a device-only '--usb-dfu off' still completes when the log folder cannot be written (D-opus.4)
+mkparent "$TMP/l23"; D23=$TMP/l23/var/log/claude-box; mkdir -m 550 "$D23"
+sed -e "s#^LOG_DIR='[^']*' #LOG_DIR='$D23' #" -e 's/^log_start --usb-serial 10c4:ea60:X1$/log_start --usb-dfu off/' "$TMP/devlog.sh" >"$TMP/devlog23.sh"
+grep -qx 'log_start --usb-dfu off' "$TMP/devlog23.sh" && grep -qF "LOG_DIR='$D23' " "$TMP/devlog23.sh" || { echo "FAIL extract: devlog23 rewrite"; exit 1; }
+rm -f "$TMP/tail.log"
+TMPDIR=$TMP bash "$TMP/devlog23.sh" >"$TMP/l23.term" 2>&1; rc=$?
+check "17 no log: device-only --usb-dfu off with an unwritable log folder -> completes (rc 0), devices-only line, 'run not logged'" "$TMP/l23.term" eval \
+  "[[ \$rc == 0 && ! -e '$TMP/tail.log' ]] && has '$TMP/l23.term' '  devices only – proxy, base and plugin images unchanged' \
+   && grep -q '^! Warning: run log: cannot create ' '$TMP/l23.term' && tail -1 '$TMP/l23.term' | grep -q '^run not logged: cannot create ' && [[ -z \$(ls -A '$D23') ]]"
+chmod 750 "$D23"
+
 # 5g. step_ts format
 mkparent "$TMP/l12"; D12=$TMP/l12/var/log/claude-box
 bash "$TMP/logh.sh" "$D12" ts >"$TMP/l12.term" 2>&1
@@ -457,8 +503,9 @@ l_lock=$(line "$SETUP" 'exec 9> /run/claude-box-setup.lock')
 echo "     | lines: root-check=$l_root log_start=$l_ls options=$l_opt lock=$l_lock"
 check "17 wiring: log_start right after the root check, before the options and the lock (tee holds no lock fd)" - \
   eval "[[ -n $l_root && -n $l_ls && -n $l_opt && -n $l_lock ]] && (( l_ls == l_root + 3 && l_ls < l_opt && l_opt < l_lock ))"
-check "17 wiring: the only EXIT trap of setup itself is on_exit_all (facts script's own trap aside)" - eval \
-  "[[ \$(grep -E '(^|[;&|[:space:]])trap .*EXIT' '$SETUP' | grep -v '^[[:space:]]*#' | grep -vF 'podman image unmount') == '  trap on_exit_all EXIT' ]]"
+check "17 wiring: the only EXIT trap of setup itself is on_exit_all, set in log_start and log_unlogged (facts script's own trap aside)" - eval \
+  "[[ \$(grep -E '(^|[;&|[:space:]])trap .*EXIT' '$SETUP' | grep -v '^[[:space:]]*#' | grep -vF 'podman image unmount') == \$'  trap on_exit_all EXIT\n  trap on_exit_all EXIT' ]] \
+   && extract '$SETUP' log_start | grep -qx '  trap on_exit_all EXIT' && extract '$SETUP' log_unlogged | grep -qx '  trap on_exit_all EXIT'"
 check "17 wiring: on_exit runs as an EXIT hook, show_updates' temp file too" - eval \
   "grep -qx 'exit_hooks+=(on_exit) .*' '$SETUP' && grep -qF 'su=\$(mktemp); exit_hooks+=(show_updates_cleanup)' '$SETUP'"
 ts_order() {
