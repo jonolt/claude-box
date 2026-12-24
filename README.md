@@ -140,7 +140,10 @@ skipped with a notice):
     sudo claude-box-setup --usb-serial 2886:8045:3712289D886D0781 --usb-serial 303a:1001:58:E6:C5:19:A1:F8
 
 The box gets serial data and DTR/RTS only – not the raw USB device – so it can read logs and
-flash the chip behind a USB-UART bridge, but not reprogram the bridge. A native-USB port (the
+flash the chip behind a USB-UART bridge, but not reprogram the bridge (measured: flash and log
+capture from a box session through a CP2102N bridge, D-50, D-68; `idf monitor` without a terminal
+never exits and by default resets the chip – use `timeout N idf -p PORT monitor --no-reset
+</dev/null`, D-50, D-68). A native-USB port (the
 chip's own `ttyACM`) is different: a reset re-enumerated an nRF board and the port was lost (see
 below); expected also for flashing or bootloader entry from inside the box – restart the session,
 or flash from the host. ESP32 USB-Serial-JTAG is not tested. The BadUSB caveat above applies to the target chip if it has its own USB port. Your host
@@ -189,8 +192,10 @@ nobody nogroup`, Permission denied) – also when the board, or another device, 
 `ttyACMn` number. So when a board re-enumerates the port is **lost until you restart the
 session**. Expected, not tested: the same for flashing or bootloader entry of a native-USB port
 from inside the box. ESP32 USB-Serial-JTAG (303a:1001) is not tested. The mechanism is probably devtmpfs resetting the removed node (not verified against
-kernel source). Expected, not yet tested: a USB-UART bridge (CP210x/CH340/FTDI) usually stays
-connected when the chip behind it resets or is flashed.
+kernel source). Measured on one bridge only: a CP2102N (10c4:ea60, ESP32-S3 DevKitC-1) stayed usable in the same
+session while the chip behind it was flashed and hard-reset from the box – `idf -p … flash` rc 0 in
+8–9 s, later reads on the same `/dev/ttyUSB0` worked (D-50, D-59, D-68); no re-enumeration was
+logged in those runs. CH340 and FTDI: expected, not tested.
 
 Test the serial-port list and match logic without hardware or root: `bash tests/serial-mock.sh`
 (mock sysfs, stubbed udev; real udev, `/dev` nodes and re-enumeration need the host test).
@@ -573,6 +578,32 @@ the 512-process limit were counted in one session (2026-12-25); forks fail at th
 cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends with 139, also with
 `--read-only` (measured on Ubuntu, podman 5.7.0, D-110).
 
+## Firmware sessions with the esp-idf image
+
+`plugins/esp-idf.plugin` (ESP-IDF v6.1.1 for the ESP32-S3, offline) is built for a project by
+mapping it (`<project>: esp-idf`) and running `sudo claude-box-setup --plugins-only`; the
+project's sessions then run in that image (host build 5, image 2472002cf181, D-67). The plugin
+header is the full reference; the facts a firmware session needs:
+
+- **Tools:** only `idf` (idf.py with the IDF environment) and `idf-esptool` are on PATH.
+- **Smoke:** `bash /opt/esp-idf/.plugin smoke` – offline builds, the mirror check, the tty guards
+  (13 passed, D-59). `bash /opt/esp-idf/.plugin smoke PORT --flash` in a session started with
+  `--serial` adds flashing and serial reads (19 passed, 0 failed on a DevKitC-1 via CP2102N,
+  `/dev/ttyUSB0`, D-68). Output and log stay below `/work/esp-idf-smoke*`.
+- **Serial log:** `timeout 30 idf -p /dev/ttyUSB0 monitor --no-reset </dev/null` – without a
+  terminal `idf monitor` never exits, and without `--no-reset` it resets the chip (D-50, D-68).
+  One program per port at a time.
+- **No menuconfig without a terminal:** `idf menuconfig` blocked until killed (rc 124, D-42) and is
+  now refused with rc 2 and a hint (D-45, D-46). Put options in `sdkconfig.defaults` and run
+  `idf reconfigure` (measured for the flash size, D-59, D-68 smoke 8a).
+- **Components only from the mirror:** the box has no network; registry components come only from
+  the image's mirror, which holds exactly five pinned components (usb_device_uac 1.3.2, tinyusb
+  0.19.0~3, cmake_utilities 1.4.1, esp_tinyusb 3.0.1, mdns 1.16.1; D-67). Any other component
+  fails with `Component "<ns>/<name>" not found` – that is the mirror, not the proxy (D-44 to D-46).
+  A new dependency or a moved version needs a plugin pin and an image rebuild.
+- **BUILD-INFO:** `/opt/esp-idf/BUILD-INFO` lists the IDF tag and commit, target, build date, the
+  resolved `dependencies.lock` files and the mirror's files – check it after every rebuild.
+
 ## Tests
 
 Seven mock suites run without root, podman, network or hardware (each writes only to a mktemp
@@ -602,11 +633,14 @@ Host-only behaviour (podman, real ACLs, sudo, udev, `/dev` nodes) is not covered
   PATH, all image checks without false abort on hello, allowlist/link/text/collision aborts, cached
   re-run, `--update` with parent removal, rmi refusal of an image in use, plain-timeout group kill,
   unmap/archive, a real Ctrl-C (child gets it at once), a 200k-file plugin (checks < 3 s)); NOT
-  exercised: a timed-out facts run, the `--foreground` build kill, a real toolchain plugin.
-  T7b (sessions in the plugin image) is covered by the mock test only, not host-tested.
+  exercised: a timed-out facts run, the `--foreground` build kill. A real toolchain plugin
+  (`esp-idf`: ESP-IDF v6.1.1, its tools, a component mirror, verify) was built on the host five
+  times; builds 2–5 passed every image check and were recorded (D-39, D-41, D-67).
+  T7b: sessions in a plugin image ran on the host (D-42, D-59, D-68); never logged: start's
+  `Image: … (plugin image of project …)` line and the inspect by 64-hex ID of a real plugin image.
   The podman-free parts are covered by `tests/plugin-mock.sh`. Open: the disk-space floor is a
-  heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
-  (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
+  heuristic; the mounted-image checks ran on the multi-GB esp-idf tree (builds 2–5) without a
+  `FACTS_TIMEOUT` abort, but their duration was not logged (D-41, D-67); Ctrl-C during a verify run; whether projects share `claude-box-home`;
   start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
 - T7b freshness: start compares two labels of a plugin image with the base image's –
   `claude-box.pins` (the pins) and `claude-box.base-inputs` (the base build's input files: the base
