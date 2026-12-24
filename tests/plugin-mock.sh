@@ -1384,7 +1384,7 @@ pf_abort() {
   aborted "plugin file $1 is unreadable, removed or changed since its image was built" \
     && grep -qF "Unreadable / wrong mode – inspect first: ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" "$PIE/out" \
-    && grep -qF "reinstalling): sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then reinstall" "$PIE/out" \
+    && grep -qF "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then reinstall" "$PIE/out" \
     && ! grep -qF "rm -r" "$PIE/out" \
     && grep -qF "[ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && [ -f $PIE/pd/$1.plugin ] && [ ! -L $PIE/pd/$1.plugin ] && [ \"\$(stat -c %u:%h -- $PIE/pd/$1.plugin)\" = 0:1 ] && sudo chown -h root:root $PIE/pd/$1.plugin && sudo chmod 644 $PIE/pd/$1.plugin || echo 'not (fully) changed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && ! grep -qF "see ls -ld above" "$PIE/out" \
@@ -1631,7 +1631,27 @@ check "T7b: record root_policy abort names the guarded mode fix (inspect first, 
    && ! grep -qF 'sudo chown root:root $PIE/man' '$PIE/out'"
 check "T7b: record abort: a symlinked or foreign record/folder is moved aside (mktemp -d in /root), never 'rm -r' (G5 Franks@sonnet.5)" "$PIE/out" eval \
   "grep -qF \"if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:\" '$PIE/out' \
-   && grep -qF 'sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then: sudo claude-box-setup --plugins-only' '$PIE/out' && ! grep -qF 'rm -r' '$PIE/out'"
+   && grep -qF '  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only' '$PIE/out' && ! grep -qF 'rm -r' '$PIE/out'"
+# the printed move-aside, run for real (as you; G5 Franks@opus.3/@sonnet.2): /root/claude-box-aside ->
+# $TMP/aside/… (TEST ONLY), <it> -> a scratch file; sudo runs the program and logs its name. A failing
+# mktemp must stop the line before mv (the old "$(mktemp …)/" form became 'mv <it> /'); both aborts
+# print the same command
+AS=$(grep -oF 'd=$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> "$d/"' "$PIE/out" | head -1)
+aside() {  # aside – runs $AS on $TMP/aside/it (MKFAIL=1: the stubbed 'sudo mktemp' fails); sets ao (output), arc
+  local l=${AS//\/root\/claude-box-aside/"$TMP/aside/root/claude-box-aside"}; l=${l//"<it>"/"$TMP/aside/it"}
+  rm -rf -- "$TMP/aside"; mkdir -p "$TMP/aside/root"; : >"$TMP/aside/it"; : >"$TMP/aside.calls"
+  ao=$( sudo() { echo "$1" >>"$TMP/aside.calls"
+                 if [[ $1 == mktemp && -n ${MKFAIL:-} ]]; then echo "mktemp: stub failure" >&2; return 1; fi; "$@"; }
+        eval "$l" 2>&1 ); arc=$?
+}
+aside
+check "T7b: printed move-aside: mktemp works -> <it> moved into the new /root folder, nothing else" - eval \
+  '[[ -n $AS ]] && (( arc == 0 )) && [[ ! -e $TMP/aside/it && $(ls "$TMP"/aside/root/claude-box-aside.*/) == it ]] && [[ $(tr "\n" " " <"$TMP/aside.calls") == "mktemp mv " ]]'
+MKFAIL=1 aside
+check "T7b: printed move-aside: mktemp fails -> mv not called, <it> stays (G5 Franks@opus.3/@sonnet.2)" - eval \
+  '(( arc != 0 )) && [[ -e $TMP/aside/it && $(tr "\n" " " <"$TMP/aside.calls") == "mktemp " ]]'
+check "T7b: both move-aside hints in start print the same guarded command, no '\$(sudo mktemp' inside a mv target" - eval \
+  '[[ $(grep -cF "d=\\\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \\\"\\\$d/\\\"" "$START") == 2 ]] && ! grep -qF "<it> \\\"\\\$(sudo mktemp" "$START"'
 ML=$(grep -m1 -F "[ -d $PIE/man ]" "$PIE/out" | sed 's/^    //')
 mfix() {  # mfix DIR FILE – runs the printed record fix with $PIE/man -> DIR, $PIE/man/snapdevice -> FILE
   local l=${ML//"$PIE/man/snapdevice"/$2}; l=${l//"$PIE/man"/$1}
