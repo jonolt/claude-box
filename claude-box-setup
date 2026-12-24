@@ -268,9 +268,19 @@ access_probe_check() {
         "control: a folder of '$U' (mode 700) gave $( ((pos)) && echo "access" || echo "NO access") ($pw) – expected access" \
         "control: a root-only folder (mode 700) gave $( ((neg)) && echo "ACCESS" || echo "no access") ($nw) – expected none" \
         "ls:   $(ls --version 2>&1 | head -1 || true)" \
-        "test: $(env test --version 2>&1 | head -1 || true)" \
+        "test: $(test_version)" \
         "sudo: $(sudo --version 2>&1 | head -1 || true)" \
         "setup needs: ls exit status 2 when it cannot open a folder, and 'sudo -u $U' working – please report these lines"
+}
+# test_version – for the abort above: the 'test' program sudo runs, and its coreutils version. 'test'
+# itself has no --version (POSIX: one argument is just a non-empty string – GNU test 9.7 prints
+# nothing, measured in the box); GNU's '[' has one. Anything without "coreutils" in it (an
+# error text, nothing) reads '(no version)'.
+test_version() {
+  local v
+  v=$(env '[' --version 2>&1 | head -1) || true
+  [[ $v == *coreutils* ]] || v="(no version)"
+  echo "$(type -P test || echo "'test' not found"), $v"
 }
 # If the folder is missing, everything is fine (step 4d creates it). If "$U" does not exist yet
 # (first install), only the access probe is skipped – step 4d catches up on it.

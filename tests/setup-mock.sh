@@ -613,7 +613,7 @@ extract "$SETUP" log_fds_close >"$TMP/lfc.sh"
 # the runtime control (D-81 (4)), TEST ONLY rewritten: its temp folder goes below $TMP, and the
 # root-only folder gets mode 000 (the test user owns it – mode 700 would give it access; 000 is
 # what "root's, 700" is for '$U' on the host)
-{ extract "$SETUP" access_probe_cleanup; extract "$SETUP" access_probe_check; } \
+{ extract "$SETUP" access_probe_cleanup; extract "$SETUP" access_probe_check; extract "$SETUP" test_version; } \
   | sed -e "s#mktemp -d /tmp/claude-box-probe#mktemp -d $TMP/claude-box-probe#" \
         -e 's#^  mkdir -m 700 -- "$access_probe_dir/own" "$access_probe_dir/root"$#  mkdir -m 700 -- "$access_probe_dir/own"; mkdir -m 000 -- "$access_probe_dir/root"#' >"$TMP/apc.sh"
 check "4 isolation: can_access_as, check_4d, check_4_home, access_probe_check extracted (control rewrite applied)" - eval \
@@ -675,7 +675,14 @@ check "4 control: ls always 'denied' (and test always no) -> 4d aborts 'unreliab
   "(( rc == 1 )) && has '$TMP/iso.out' 'the access probe is unreliable on this host' \
    && has '$TMP/iso.out' \"a folder of '\$(id -un)' (mode 700) gave NO access ('ls -A' and 'ls -d DIR/.' exit status 2, 'test -r'/'-x' false) – expected access\" \
    && grep -q '^    ls:   ' '$TMP/iso.out' && grep -q '^    test: ' '$TMP/iso.out' && grep -q '^    sudo: ' '$TMP/iso.out' \
+   && grep -qE '^    test: /[^ ]*/test, (.*coreutils.*|\(no version\))\$' '$TMP/iso.out' \
    && hasnt '$TMP/iso.out' 'can read or enter' && [[ -z \$(ls -d $TMP/claude-box-probe.* 2>/dev/null) ]]"
+# the "test:" line is never empty (GNU test has no --version): the path, and coreutils' version via
+# '[' or '(no version)' – here once with a '[' that prints an error instead (no coreutils in it)
+mkdir -p "$TMP/nobr"; printf '#!/bin/sh\necho "[: missing ]" >&2; exit 2\n' >"$TMP/nobr/["; chmod 755 "$TMP/nobr/["
+tv1=$( source "$TMP/apc.sh"; test_version ); tv2=$( source "$TMP/apc.sh"; PATH=$TMP/nobr:$PATH; test_version )
+check "4 control: test_version names test's path and a coreutils version, or '(no version)' for a '[' without one" - eval \
+  "[[ \$tv1 =~ ^/[^\ ]*/test,\ .*coreutils && \$tv2 =~ ^/[^\ ]*/test,\ \\(no\ version\\)\$ ]]"
 LS=allow iso 0 check_4_home "$TMP/iso000"; rc=$?
 check "4 control: ls always 'ok' -> step 4 aborts 'unreliable' (root-only folder gave ACCESS, ls rc 0) instead of passing or blaming the home" "$TMP/iso.out" eval \
   "(( rc == 1 )) && has '$TMP/iso.out' 'the access probe is unreliable on this host' \
