@@ -82,7 +82,7 @@ pins_ok() {
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 H40=$(printf '4%.0s' {1..40}) H64=$(printf 'a6%.0s' {1..32})
-pin() { sed -e "s/^NCS_COMMIT=\"\"/NCS_COMMIT=\"$1\"/" -e "s/^SDK_SUM_SHA256=\"\"/SDK_SUM_SHA256=\"$2\"/" "$PLUGIN" >"$TMP/pinned"; }
+pin() { sed -e "s/^NCS_COMMIT=\"[0-9a-f]*\"/NCS_COMMIT=\"$1\"/" -e "s/^SDK_SUM_SHA256=\"[0-9a-f]*\"/SDK_SUM_SHA256=\"$2\"/" "$PLUGIN" >"$TMP/pinned"; }  # whatever the pins hold now
 check "pins: filled pins (40-hex commit, 64-hex sum) pass; one filled, the other empty pass" - eval \
   'pin "$H40" "$H64" && pins_ok "$TMP/pinned" && pin "$H40" "" && pins_ok "$TMP/pinned" && pin "" "$H64" && pins_ok "$TMP/pinned"'
 check "pins: a 39-hex or 64-hex commit, a 63-hex or upper-case sum, a 64-hex string on another line -> fail" - eval \
