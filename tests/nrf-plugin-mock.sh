@@ -268,6 +268,8 @@ printf '%s\n' "nothex  zephyr-sdk_linux-x86_64_minimal.tar.xz" >"$TMP/sum2"; pri
 check "sum_pick: a non-hex hash or a name with / -> status 1" - eval '! sum_pick "$TMP/sum2" linux-x86_64 minimal 2>/dev/null && ! sum_pick "$TMP/sum3" linux-x86_64 minimal 2>/dev/null'
 printf '%s\n' 'VERSION_MAJOR = 4' 'VERSION_MINOR = 4' 'PATCHLEVEL = 99' 'VERSION_TWEAK = 0' 'EXTRAVERSION =' >"$TMP/V"
 printf '%s\n' 'VERSION_MAJOR = 4' 'PATCHLEVEL = 1' >"$TMP/V2"
+printf '%s\n' 'VERSION_MAJOR = 3' 'VERSION_MINOR = 4' 'PATCHLEVEL = 3' 'VERSION_TWEAK = 0' 'EXTRAVERSION =' 'VERSION_METADATA = lts' >"$TMP/NV"
+check "zephyr_version: the nrf/VERSION format of the facts bundle (ncs-VERSION, VERSION_METADATA = lts) -> 3.4.3" - eval '[[ $(zephyr_version "$TMP/NV") == 3.4.3 ]]'
 check "zephyr_version: 4.4.99; a missing key or file -> status 1" - eval \
   '[[ $(zephyr_version "$TMP/V") == 4.4.99 ]] && ! zephyr_version "$TMP/V2" && ! zephyr_version "$TMP/nope"'
 check "judge_default: 0+ok pass, 0+bad fail, 3+bad pass, 3 without bad fail, other rc pass with a note" - eval \
@@ -324,11 +326,15 @@ cat >"$B/venv-west" <<EOF
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
 case \$1 in
   init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; echo "nrf-req" >"\$d/nrf/scripts/requirements.txt"
-        [ -n "\${FAKE_NRFV-}" ] && echo "\$FAKE_NRFV" >"\$d/nrf/VERSION"; exit 0 ;;
-  update) mkdir -p zephyr/scripts/build; v=\${FAKE_ZV:-4.4.0}
+        # nrf/VERSION as in the facts bundle (ncs-VERSION: 'KEY = value' lines); FAKE_NRFV_RAW: the file's whole text
+        v=\${FAKE_NRFV:-3.4.3}
+        if [ -n "\${FAKE_NRFV_RAW+x}" ]; then [ -n "\$FAKE_NRFV_RAW" ] && printf '%s\n' "\$FAKE_NRFV_RAW" >"\$d/nrf/VERSION"
+        else printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\nVERSION_TWEAK = 0\nEXTRAVERSION =\nVERSION_METADATA = lts\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >"\$d/nrf/VERSION"; fi
+        exit 0 ;;
+  update) mkdir -p zephyr/scripts/build; v=\${FAKE_ZV:-4.4.2}
           printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >zephyr/VERSION
           [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-req" >zephyr/scripts/requirements.txt
-          [ -n "\${FAKE_SDKV-}" ] && echo "\$FAKE_SDKV" >zephyr/SDK_VERSION
+          [ -n "\${FAKE_NOSDKV-}" ] || echo "\${FAKE_SDKV:-1.0.1}" >zephyr/SDK_VERSION
           echo "# uf2conv" >zephyr/scripts/build/uf2conv.py
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
           exit 0 ;;
@@ -359,8 +365,8 @@ check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--de
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
 check "build: pip install west, then both requirements files in one call" "$TMP/b1.log" eval \
   'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements.txt -r $O/ncs/nrf/scripts/requirements.txt" "$TMP/b1.log"'
-check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.0, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
-  '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.0" "$O/BUILD-INFO" \
+check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
+  '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
    && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
@@ -435,11 +441,21 @@ check "build: NCS_COMMIT pinned and equal -> rc 0, BUILD-INFO line 1 names it" "
   '[[ $brc == 0 && $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]]'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
+runbuild "$TMP/b7b" "" FAKE_ZV=4.4.7
+check "build: Zephyr 4.4.7 (another 4.4.x) passes (ZEPHYR_EXPECT 4.4)" "$TMP/b7b" eval '[[ $brc == 0 ]] && grep -qxF "zephyr 4.4.7" "$O/BUILD-INFO"'
 runbuild "$TMP/b8" "" FAKE_NRFV=3.4.2
-check "build: nrf/VERSION other than 3.4.3 -> fails; 3.4.3 passes" "$TMP/b8" eval \
-  '[[ $brc != 0 ]] && grep -qF "says 3.4.2, not 3.4.3" "$TMP/b8" && { runbuild "$TMP/b8b" "" FAKE_NRFV=3.4.3; [[ $brc == 0 ]]; }'
+cp "$B/log" "$TMP/b8.log"
+check "build: nrf/VERSION (KEY = value lines) other than 3.4.3 -> fails right after west init, before west update; 3.4.3 passes" "$TMP/b8" eval \
+  '[[ $brc != 0 ]] && grep -qF "says 3.4.2, not 3.4.3" "$TMP/b8" && ! grep -qF "west update" "$TMP/b8.log" && { runbuild "$TMP/b8b" "" FAKE_NRFV=3.4.3; [[ $brc == 0 ]]; }'
+runbuild "$TMP/b8c" "" FAKE_NRFV_RAW=3.4.3
+check "build: nrf/VERSION as one bare line '3.4.3' (not the real format) -> fails, names the format" "$TMP/b8c" eval \
+  '[[ $brc != 0 ]] && grep -qF "nrf/VERSION missing or not in the expected format" "$TMP/b8c"'
+runbuild "$TMP/b8d" "" FAKE_NRFV_RAW=
+check "build: no nrf/VERSION -> fails" "$TMP/b8d" eval '[[ $brc != 0 ]] && grep -qF "nrf/VERSION missing" "$TMP/b8d"'
 runbuild "$TMP/b9" "" FAKE_SDKV=0.17.4
 check "build: zephyr/SDK_VERSION other than 1.0.1 -> fails" "$TMP/b9" eval '[[ $brc != 0 ]] && grep -qF "names SDK 0.17.4" "$TMP/b9"'
+runbuild "$TMP/b9b" "" FAKE_NOSDKV=1
+check "build: no zephyr/SDK_VERSION -> fails" "$TMP/b9b" eval '[[ $brc != 0 ]] && grep -qF "zephyr/SDK_VERSION missing" "$TMP/b9b"'
 mkrel 1.0.0
 runbuild "$TMP/b10"
 check "build: the SDK's sdk_version file says another version -> fails" "$TMP/b10" eval '[[ $brc != 0 ]] && grep -qF "sdk_version says 1.0.0" "$TMP/b10"'
@@ -512,7 +528,7 @@ check "verify: BUILD-INFO line 1 names another tag -> fails naming the line" "$T
   '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: nrf v3.4.2 1111" "$TMP/v9" && ! grep -qF selftest.uf2 "$TMP/v9"'
 chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1d' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
 runverify "$TMP/v9b"
-check "verify: BUILD-INFO line 1 missing (file starts with the zephyr line) -> fails" "$TMP/v9b" eval '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: zephyr 4.4.0" "$TMP/v9b"'
+check "verify: BUILD-INFO line 1 missing (file starts with the zephyr line) -> fails" "$TMP/v9b" eval '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: zephyr 4.4.2" "$TMP/v9b"'
 chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV/BUILD-INFO"
 runverify "$TMP/v10"
 rm -f "$OV/x"; chmod a-w "$OV"

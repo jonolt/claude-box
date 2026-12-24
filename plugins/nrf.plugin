@@ -32,8 +32,10 @@
 # not checked here – so build() checks them and FAILS LOUDLY:
 #   - the tag v3.4.3 must exist (west init --mr fails otherwise); its commit is recorded in
 #     BUILD-INFO's first line; NCS_COMMIT pins it once known (empty: take the tag as it is);
-#   - the workspace's zephyr/VERSION must be ZEPHYR_EXPECT (4.4);
-#   - nrf/VERSION and zephyr/SDK_VERSION, if the tree has them, must say 3.4.3 and 1.0.1;
+#   - nrf/VERSION and zephyr/VERSION are 'KEY = value' lines (VERSION_MAJOR, VERSION_MINOR,
+#     PATCHLEVEL, …; facts bundle D-97: ncs-VERSION:1-3 says 3/4/3, zephyr/VERSION:1-3 says 4/4/2):
+#     nrf/VERSION must give 3.4.3, zephyr/VERSION ZEPHYR_EXPECT.x (4.4.x); zephyr/SDK_VERSION is one
+#     line, must say 1.0.1 (facts zephyr/SDK_VERSION:1). All three files must exist;
 #   - the SDK release's own checksum file sha256.sum must download; the two assets are picked
 #     from it by name (exactly one each: linux-<arch> + minimal, linux-<arch> + arm-zephyr-eabi,
 #     .tar.xz), and each download must match its line (sha256sum -c). No hash is written here
@@ -307,8 +309,9 @@ sum_pick() {
   printf '%s\n' "$out"
 }
 
-# zephyr_version FILE – "MAJOR.MINOR.PATCHLEVEL" from a zephyr VERSION file ('KEY = value' lines);
-# status 1 if a part is missing. ASSUMPTION (recalled): that format and those three keys.
+# zephyr_version FILE – "MAJOR.MINOR.PATCHLEVEL" from a VERSION file of 'KEY = value' lines (the
+# format of both zephyr/VERSION and nrf/VERSION: facts bundle D-97, zephyr/VERSION:1-3 and
+# ncs-VERSION:1-3); status 1 if a part is missing.
 zephyr_version() {
   awk -F'=' '{ k = $1; v = $2; gsub(/[[:space:]]/, "", k); gsub(/[[:space:]]/, "", v); x[k] = v }
              END { if (x["VERSION_MAJOR"] == "" || x["VERSION_MINOR"] == "" || x["PATCHLEVEL"] == "") exit 1
@@ -455,18 +458,15 @@ build() {
   # the pin right after init, before the long 'west update' (NRF-4, finding 8)
   head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
   [ -z "$NCS_COMMIT" ] || [ "$head" = "$NCS_COMMIT" ] || fail "$NCS_TAG is commit $head, not NCS_COMMIT $NCS_COMMIT"
+  v=$(zephyr_version "$P/ncs/nrf/VERSION") || fail "$P/ncs/nrf/VERSION missing or not in the expected format (VERSION_MAJOR/VERSION_MINOR/PATCHLEVEL lines)"
+  [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
   ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
   [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
   zv=$(zephyr_version "$P/ncs/zephyr/VERSION") || fail "$P/ncs/zephyr/VERSION missing or not in the expected format"
-  [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT as relayed – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
-  if [ -f "$P/ncs/nrf/VERSION" ]; then
-    v=$(tr -d '[:space:]' < "$P/ncs/nrf/VERSION")
-    [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
-  fi
-  if [ -f "$P/ncs/zephyr/SDK_VERSION" ]; then
-    v=$(tr -d '[:space:]' < "$P/ncs/zephyr/SDK_VERSION")
-    [ "$v" = "$SDK_VERSION" ] || fail "this Zephyr names SDK $v (zephyr/SDK_VERSION), not $SDK_VERSION"
-  fi
+  [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT.x (facts D-97: 4.4.2) – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
+  [ -f "$P/ncs/zephyr/SDK_VERSION" ] || fail "$P/ncs/zephyr/SDK_VERSION missing"
+  v=$(tr -d '[:space:]' < "$P/ncs/zephyr/SDK_VERSION")
+  [ "$v" = "$SDK_VERSION" ] || fail "this Zephyr names SDK $v (zephyr/SDK_VERSION), not $SDK_VERSION"
 
   # 4. the Python requirements of zephyr and nrf
   local -a req=()
