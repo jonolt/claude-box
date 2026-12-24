@@ -235,7 +235,7 @@ install_hints() {
   # Every printed command names its sources by ABSOLUTE path in your reviewed copy ($q =
   # $repo, %q-quoted) and runs git with -C: pasted from any cwd – also from a sandbox-writable
   # /srv/claude-work/<project> – it never installs or compares the files of that directory.
-  local q; printf -v q %q "$repo"
+  local q src; printf -v q %q "$repo"
   # Merge guard (G5 Franks@opus.3): this block is printed by 'log', BEFORE the merge. Pasted then,
   # install would copy the unmerged tree and cmp would compare that same old HEAD (a vacuous
   # pass). So EVERY command line starts with $g: it runs only if the reviewed commit is in your
@@ -250,7 +250,10 @@ install_hints() {
   fi
   echo "  # each command line checks first that ${commit:0:12} is merged (pasted before the merge: only a ✗ line)"
   if (( ${#scripts[@]} )); then
-    echo "  ${g}sudo install -m 755$(printf " ${q//%/%%}/%s" "${scripts[@]}") /usr/local/bin/"
+    # $q is joined by a loop, never put into a printf FORMAT: %q output can hold backslashes, which
+    # a format turns into escapes ('\\' -> '\', '\n' -> a newline) – the path would change
+    src=""; for p in "${scripts[@]}"; do src+=" $q/$p"; done
+    echo "  ${g}sudo install -m 755$src /usr/local/bin/"
     for p in "${scripts[@]}"; do echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
   fi
   # A host script outside the known set: it would run as you or as root on the host – one install
@@ -262,7 +265,8 @@ install_hints() {
   done
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
-    echo "  ${g}sudo install -o root -g root -m 644$(printf " ${q//%/%%}/plugins/%s.plugin" "${plugins[@]}") /etc/claude-box/plugins/"
+    src=""; for name in "${plugins[@]}"; do src+=" $q/plugins/$name.plugin"; done
+    echo "  ${g}sudo install -o root -g root -m 644$src /etc/claude-box/plugins/"
     for name in "${plugins[@]}"; do
       echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done

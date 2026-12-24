@@ -312,13 +312,20 @@ for f in "$TMP"/*.raw "$TMP/odd.out"; do
     eval "[[ ! -s '$f.rel' ]]"
 done
 
-HREPO='/x y/p%s' hints scripts >"$TMP/qrepo.txt"
-Gq=$(guard scripts '/x\ y/p%s')
+# a repo path with a space, '%' and a backslash: %q gives '/x\ y/p%s\\nq'; that must reach every
+# line unchanged (a printf FORMAT would turn '\\n' into '\n' or a newline)
+HREPO='/x y/p%s\nq' hints scripts >"$TMP/qrepo.txt"
+Qr='/x\ y/p%s\\nq'
+Gq=$(guard scripts "$Qr")
 qrepo_ok() {
-  hasline "$TMP/qrepo.txt" "  ${Gq}sudo install -m 755 /x\ y/p%s/claude-box-review /x\ y/p%s/claude-box-start /usr/local/bin/" \
-    && hasline "$TMP/qrepo.txt" "  ${Gq}cmp <(git -C /x\ y/p%s show HEAD:claude-box-start) /usr/local/bin/claude-box-start"
+  hasline "$TMP/qrepo.txt" "  ${Gq}sudo install -m 755 $Qr/claude-box-review $Qr/claude-box-start /usr/local/bin/" \
+    && hasline "$TMP/qrepo.txt" "  ${Gq}cmp <(git -C $Qr show HEAD:claude-box-start) /usr/local/bin/claude-box-start"
 }
-check "a: D-opus.1: the repo path is %q-quoted in sources, git -C and the guard (space, %)" "$TMP/qrepo.txt" qrepo_ok
+HREPO='/x y/p%s\nq' hints plugins >"$TMP/qrepo-pl.txt"
+Gqp=$(guard plugins "$Qr")
+check "a: D-opus.1: repo path with a backslash, %q-quoted unchanged in the plugin install line" "$TMP/qrepo-pl.txt" \
+  hasline "$TMP/qrepo-pl.txt" "  ${Gqp}sudo install -o root -g root -m 644 $Qr/plugins/esp-idf.plugin $Qr/plugins/new-one.plugin /etc/claude-box/plugins/"
+check "a: D-opus.1: the repo path is %q-quoted in sources, git -C and the guard (space, %, backslash)" "$TMP/qrepo.txt" qrepo_ok
 
 # ---- (a2) EXECUTE the printed lines (sudo and cmp stubbed: they only log their arguments) in a
 # clone R2 of the scratch repo whose path the hints name – before and after merging the branch
