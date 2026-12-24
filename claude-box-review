@@ -227,20 +227,24 @@ install_hints() {
         fi ;;
     esac
   done <"$workdir/hints"
+  # Every printed command names its sources by ABSOLUTE path in your reviewed copy ($q =
+  # $repo, %q-quoted) and runs git with -C: pasted from any cwd – also from a sandbox-writable
+  # /srv/claude-work/<project> – it never installs or compares the files of that directory.
+  local q; printf -v q %q "$repo"
   echo "After the merge (from $repo):"
   if (( ${#scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
     echo "  nothing to install – no host script or plugin file changed"
     return 0
   fi
   if (( ${#scripts[@]} )); then
-    echo "  sudo install -m 755 ${scripts[*]} /usr/local/bin/"
-    for p in "${scripts[@]}"; do echo "  cmp <(git show HEAD:$p) /usr/local/bin/$p"; done
+    echo "  sudo install -m 755$(printf " ${q//%/%%}/%s" "${scripts[@]}") /usr/local/bin/"
+    for p in "${scripts[@]}"; do echo "  cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
   fi
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
-    echo "  sudo install -o root -g root -m 644$(printf ' plugins/%s.plugin' "${plugins[@]}") /etc/claude-box/plugins/"
+    echo "  sudo install -o root -g root -m 644$(printf " ${q//%/%%}/plugins/%s.plugin" "${plugins[@]}") /etc/claude-box/plugins/"
     for name in "${plugins[@]}"; do
-      echo "  cmp <(git show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
+      echo "  cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done
   fi
   for name in "${gone_plugins[@]}"; do
