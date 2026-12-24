@@ -231,20 +231,28 @@ install_hints() {
   # $repo, %q-quoted) and runs git with -C: pasted from any cwd – also from a sandbox-writable
   # /srv/claude-work/<project> – it never installs or compares the files of that directory.
   local q; printf -v q %q "$repo"
+  # Merge guard (G5 Franks@opus.3): this block is printed by 'log', BEFORE the merge. Pasted then,
+  # install would copy the unmerged tree and cmp would compare that same old HEAD (a vacuous
+  # pass). So EVERY command line starts with $g: it runs only if the reviewed commit is in your
+  # copy's HEAD, and otherwise prints a ✗ line and does nothing. A guard per line, not one leading
+  # guard line: lines get pasted one by one, and a failed first line does not stop the next.
+  [[ $commit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || abort "✗ ABORT: install_hints: not a commit hash: $commit"
+  local g="{ git -C $q merge-base --is-ancestor $commit HEAD || ! echo '✗ not merged yet – run the merge command first' >&2; } && "
   echo "After the merge (from $repo):"
   if (( ${#scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
     echo "  nothing to install – no host script or plugin file changed"
     return 0
   fi
+  echo "  # each command line checks first that ${commit:0:12} is merged (pasted before the merge: only a ✗ line)"
   if (( ${#scripts[@]} )); then
-    echo "  sudo install -m 755$(printf " ${q//%/%%}/%s" "${scripts[@]}") /usr/local/bin/"
-    for p in "${scripts[@]}"; do echo "  cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
+    echo "  ${g}sudo install -m 755$(printf " ${q//%/%%}/%s" "${scripts[@]}") /usr/local/bin/"
+    for p in "${scripts[@]}"; do echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
   fi
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
-    echo "  sudo install -o root -g root -m 644$(printf " ${q//%/%%}/plugins/%s.plugin" "${plugins[@]}") /etc/claude-box/plugins/"
+    echo "  ${g}sudo install -o root -g root -m 644$(printf " ${q//%/%%}/plugins/%s.plugin" "${plugins[@]}") /etc/claude-box/plugins/"
     for name in "${plugins[@]}"; do
-      echo "  cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
+      echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done
   fi
   for name in "${gone_plugins[@]}"; do
@@ -266,7 +274,7 @@ install_hints() {
   elif (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
     cmd="sudo claude-box-setup --plugins-only$rm        # plugin files changed: rebuilds the plugin images"
   fi
-  [[ -z $cmd ]] || echo "  $cmd"
+  [[ -z $cmd ]] || echo "  $g$cmd"
   if (( team )); then
     echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"
     echo "  #   same spec is 'up to date'). To regenerate a team you use, as you (not root):"
