@@ -71,9 +71,24 @@ check "header text: build only / no flash wrapper, SWD rule, --recover, offline 
 check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
   'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
    && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
-check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty (recorded, not invented)" - eval \
-  'grep -qx "NCS_TAG=v3.4.3" "$PLUGIN" && grep -qx "ZEPHYR_EXPECT=4.4 .*" "$PLUGIN" && grep -qx "SDK_VERSION=1.0.1" "$PLUGIN" \
-   && grep -qE "^NCS_COMMIT=\"\" " "$PLUGIN" && grep -qE "^SDK_SUM_SHA256=\"\" " "$PLUGIN" && ! grep -qE "[0-9a-f]{64}" "$PLUGIN"'
+# pins_ok FILE: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; NCS_COMMIT empty or 40-hex, SDK_SUM_SHA256 empty
+# or 64-hex (filled from BUILD-INFO after the first host build, finding 10); a 64-hex string on no
+# other line (no hash written from memory)
+pins_ok() {
+  grep -qx "NCS_TAG=v3.4.3" "$1" && grep -qx "ZEPHYR_EXPECT=4.4 .*" "$1" && grep -qx "SDK_VERSION=1.0.1" "$1" \
+    && [[ $(grep -c "^NCS_COMMIT=" "$1") == 1 && $(grep -c "^SDK_SUM_SHA256=" "$1") == 1 ]] \
+    && grep -qE '^NCS_COMMIT="([0-9a-f]{40})?"( |$)' "$1" && grep -qE '^SDK_SUM_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
+    && ! grep -vE '^SDK_SUM_SHA256=' "$1" | grep -qE '[0-9a-f]{64}'
+}
+check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
+H40=$(printf '4%.0s' {1..40}) H64=$(printf 'a6%.0s' {1..32})
+pin() { sed -e "s/^NCS_COMMIT=\"\"/NCS_COMMIT=\"$1\"/" -e "s/^SDK_SUM_SHA256=\"\"/SDK_SUM_SHA256=\"$2\"/" "$PLUGIN" >"$TMP/pinned"; }
+check "pins: filled pins (40-hex commit, 64-hex sum) pass; one filled, the other empty pass" - eval \
+  'pin "$H40" "$H64" && pins_ok "$TMP/pinned" && pin "$H40" "" && pins_ok "$TMP/pinned" && pin "" "$H64" && pins_ok "$TMP/pinned"'
+check "pins: a 39-hex or 64-hex commit, a 63-hex or upper-case sum, a 64-hex string on another line -> fail" - eval \
+  '! { pin "${H40:1}" ""; pins_ok "$TMP/pinned"; } && ! { pin "$H64" ""; pins_ok "$TMP/pinned"; } \
+   && ! { pin "" "${H64:1}"; pins_ok "$TMP/pinned"; } && ! { pin "" "${H64^^}"; pins_ok "$TMP/pinned"; } \
+   && ! { pin "" ""; echo "# $H64" >>"$TMP/pinned"; pins_ok "$TMP/pinned"; }'
 check "case: build and verify dispatch, nothing else (no flash/smoke command)" - eval \
   'grep -qxF "  build|verify) \"\$1\" ;;" "$PLUGIN" && [[ $(grep -c "^  [a-z|]*) " "$PLUGIN") == 1 ]]'
 
