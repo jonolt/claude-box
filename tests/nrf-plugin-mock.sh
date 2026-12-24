@@ -471,9 +471,9 @@ mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b +
 echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc6000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
-runverify() {  # runverify OUT [ENV…]
+runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper)
   local o=$1; shift; rm -rf "$TMP/work"; mkdir -p "$TMP/work" "$TMP/vhome"
-  ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="$V:$OV/bin:$PATH" bash -c \
+  ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
   vrc=$?
 }
@@ -504,6 +504,27 @@ check "verify: default build writes no zephyr.uf2 -> the wrapper exits 4, report
   '[[ $vrc == 0 ]] && grep -qF "default build: builds, but no zephyr.uf2 (wrapper exit 4)" "$TMP/v7b"'
 runverify "$TMP/v8" FAKE_GIT_REFUSE=1
 check "verify: git refuses the workspace (safe.directory) -> fails" "$TMP/v8" eval '[[ $vrc != 0 ]] && grep -qF "safe.directory" "$TMP/v8"'
+# NRF-4 finding 11: negative cases for verify's own checks
+chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$OV/BUILD-INFO" "$TMP/bi.keep"
+sed -i '1s/.*/nrf v3.4.2 1111111111111111111111111111111111111111/' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+runverify "$TMP/v9"
+check "verify: BUILD-INFO line 1 names another tag -> fails naming the line" "$TMP/v9" eval \
+  '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: nrf v3.4.2 1111" "$TMP/v9" && ! grep -qF selftest.uf2 "$TMP/v9"'
+chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1d' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+runverify "$TMP/v9b"
+check "verify: BUILD-INFO line 1 missing (file starts with the zephyr line) -> fails" "$TMP/v9b" eval '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: zephyr 4.4.0" "$TMP/v9b"'
+chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV/BUILD-INFO"
+runverify "$TMP/v10"
+rm -f "$OV/x"; chmod a-w "$OV"
+check "verify: /opt/nrf writable -> fails before any build" "$TMP/v10" eval '[[ $vrc != 0 ]] && grep -qF "$OV is writable" "$TMP/v10" && ! grep -qF selftest.uf2 "$TMP/v10"'
+runverify "$TMP/v10b"
+check "verify: back read-only with the original BUILD-INFO -> rc 0 (the cases above restored the image)" "$TMP/v10b" eval '[[ $vrc == 0 ]]'
+PW=$TMP/pw; mkdir -p "$PW"; sed 's/^    exit 3$/    exit 0/' "$OV/bin/west-ncs" >"$PW/west-ncs"; chmod 755 "$PW/west-ncs"
+check "mock: the patched wrapper differs from the built one only in its exit 3" - eval \
+  '[[ $(diff "$OV/bin/west-ncs" "$PW/west-ncs" | grep -c "^[<>]") == 2 ]] && ! grep -qx "    exit 3" "$PW/west-ncs"'
+VPRE=$PW runverify "$TMP/v11" FAKE_NSB_BASE=0x0
+check "verify: a wrapper patched to exit 0 on a wrong UF2, --no-sysbuild image at 0x0 -> verify's own track-2 check fails" "$TMP/v11" eval \
+  '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v11" && grep -qF "track 2: UF2 check failed" "$TMP/v11" && ! grep -qF -- "--no-sysbuild failed" "$TMP/v11"'
 
 echo "nrf-plugin-mock.sh: bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
