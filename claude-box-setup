@@ -325,8 +325,9 @@ registry_digest() {
 }
 
 # --show-updates: read-only. Upstream values for the PINS, printed ready to paste. Runs as root
-# (step 0 demands sudo) but only reads from the network. The downloaded installer is kept (a new
-# file in /var/tmp, its path printed): read THAT file, not a second download – a server could
+# (step 0 demands sudo) but only reads from the network. The installer is downloaded to a temp
+# file in /tmp (removed by the EXIT hook); only if its sha256 DIFFERS from the pin is it kept – a
+# new file in /var/tmp, its path printed: read THAT file, not a second download – a server could
 # send another one the second time. curl -q: no ~/.curlrc (sudo may keep the caller's HOME).
 show_updates_cleanup() { if [[ -n ${su:-} ]]; then rm -f -- "$su"; fi; }
 show_updates() {

@@ -218,7 +218,7 @@ session**. Expected, not tested: the same for flashing or bootloader entry of a 
 from inside the box. ESP32 USB-Serial-JTAG (303a:1001) is not tested. The mechanism is probably devtmpfs resetting the removed node (not verified against
 kernel source). Measured on one bridge only: a CP2102N (10c4:ea60, ESP32-S3 DevKitC-1) stayed usable in the same
 session while the chip behind it was flashed and hard-reset from the box – `idf -p … flash` rc 0 in
-8–9 s, later reads on the same `/dev/ttyUSB0` worked (D-50, D-59, D-68); no re-enumeration was
+8–9 s, later reads on the same `/dev/ttyUSB0` worked (per decision log D-50, D-59, D-68); no re-enumeration was
 logged in those runs. CH340 and FTDI: expected, not tested.
 
 Test the serial-port list and match logic without hardware or root: `bash tests/serial-mock.sh`
@@ -288,7 +288,8 @@ you in a session; setup never calls it – see *Smoke tests* below).
 under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never in the work folder
 `/srv/claude-work/<project>`, which the sandbox can write – with mode 644:
 `sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/` (owned by root, readable by
-everyone, writable by root alone). **Reinstalling** a file a project's image was built from (it was
+everyone, writable by root alone; run by root, this is the same as the
+`sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). **Reinstalling** a file a project's image was built from (it was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
 check the sha256 recorded in `/etc/claude-box/project-manifests/<project>`
 (`plugin: <name> <version> sha256 <hex>`) before installing, in the same reviewed folder –
@@ -481,7 +482,8 @@ rules:
   `HOME`/`TMPDIR` into that folder.
 - It prints one line per test, starting with `PASS` or `FAIL`. `MEAS` (measured, not judged) and
   `SKIP` (not run, with the reason) are allowed for tests that cannot be judged here; they never
-  count as passed. The last line is `SUMMARY: <n> passed, <m> failed`.
+  count as passed. The last line starts with `SUMMARY: <n> passed, <m> failed` (a plugin may
+  add to it: esp-idf appends ` (details: <its log>)`).
 - Exit status: 0 if no test failed, 1 if any `FAIL`, 2 if the test could not run (bad arguments,
   `/work` not writable). Status 2 always comes with a message on stderr.
 - Every check asserts the **exact** expected outcome: the exact exit status and the tool's own
@@ -610,11 +612,13 @@ mapping it (`<project>: esp-idf`) and running `sudo claude-box-setup --plugins-o
 project's sessions then run in that image (host build 5, image 2472002cf181, D-67). The plugin
 header is the full reference; the facts a firmware session needs:
 
-- **Tools:** only `idf` (idf.py with the IDF environment) and `idf-esptool` are on PATH.
+- **Tools:** the plugin's own commands are `idf` (idf.py with the IDF environment) and
+  `idf-esptool` (`/opt/esp-idf/bin`); its `@apt` packages (cmake, ninja-build, ccache, picocom,
+  sox, clang-format, python3, …) are on the system PATH as usual.
 - **Smoke:** `bash /opt/esp-idf/.plugin smoke` – offline builds, the mirror check, the tty guards
-  (13 passed, D-59). `bash /opt/esp-idf/.plugin smoke PORT --flash` in a session started with
-  `--serial` adds flashing and serial reads (19 passed, 0 failed on a DevKitC-1 via CP2102N,
-  `/dev/ttyUSB0`, D-68). Output and log stay below `/work/esp-idf-smoke*`.
+  (13 passed per decision log D-59). `bash /opt/esp-idf/.plugin smoke PORT --flash` in a session
+  started with `--serial` adds flashing and serial reads (19 passed, 0 failed on a DevKitC-1 via
+  CP2102N, `/dev/ttyUSB0`, per decision log D-68; no run log of these is in the repo). Output and log stay below `/work/esp-idf-smoke*`.
 - **Serial log:** `timeout 30 idf -p /dev/ttyUSB0 monitor --no-reset </dev/null` – without a
   terminal `idf monitor` never exits, and without `--no-reset` it resets the chip (D-50, D-68).
   One program per port at a time.
