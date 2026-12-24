@@ -246,24 +246,29 @@ install_hints() {
   for name in "${gone_plugins[@]}"; do
     echo "  # plugins/$name.plugin is deleted by this change. If a project uses it: first, as root, remove '$name'"
     echo "  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the"
-    echo "  #   project then uses the base image); the setup run below rebuilds, then remove the file:"
+    echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the"
+    echo "  #   installed file is removed (one command, joined by &&):"
   done
+  local cmd="" rm=""
+  if (( ${#gone_plugins[@]} )); then
+    rm=" && sudo rm --$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")"
+  fi
   if (( setup )); then
     if (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
-      echo "  sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images"
+      cmd="sudo claude-box-setup$rm        # setup changed: rebuilds the image and the plugin images"
     else
-      echo "  sudo claude-box-setup        # setup changed: rebuilds the image"
+      cmd="sudo claude-box-setup        # setup changed: rebuilds the image"
     fi
   elif (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
-    echo "  sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images"
+    cmd="sudo claude-box-setup --plugins-only$rm        # plugin files changed: rebuilds the plugin images"
   fi
-  for name in "${gone_plugins[@]}"; do
-    echo "  sudo rm -- /etc/claude-box/plugins/$name.plugin        # only after that setup run succeeded"
-  done
+  [[ -z $cmd ]] || echo "  $cmd"
   if (( team )); then
     echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"
     echo "  #   same spec is 'up to date'). To regenerate a team you use, as you (not root):"
     echo "  #   claude-box-team build <SPEC.md> --rebuild        (then: claude-box-team list)"
+    echo "  #   A change to the MANIFEST format also needs the matching verify_team change in claude-box-start"
+    echo "  #   (its own copy of verify_team) – check both in this review."
   fi
   for p in "${notes[@]}"; do echo "  $p"; done
 }

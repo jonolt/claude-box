@@ -80,10 +80,11 @@ an *After the merge* block, run from your reviewed copy: for a changed top-level
 `plugins/<name>.plugin` `sudo install -o root -g root -m 644 plugins/<name>.plugin /etc/claude-box/plugins/`
 (only plugins a project uses), a `cmp` against the installed copy and `sudo claude-box-setup
 --plugins-only` (or the one full setup run, if setup changed too); for a deleted plugin file: remove
-the plugin from its project's line in `/etc/claude-box/project-plugins` first, the setup run, then
-`sudo rm -- /etc/claude-box/plugins/<name>.plugin`. A changed `claude-box-team` gets a note: teams
-built before keep the old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as
-you). File names come from the sandbox: a `plugins/….plugin` path whose name setup would refuse
+the plugin from its project's line in `/etc/claude-box/project-plugins` first, then one command
+`sudo claude-box-setup --plugins-only && sudo rm -- /etc/claude-box/plugins/<name>.plugin` (the file
+goes only if setup succeeded). A changed `claude-box-team` gets a note: teams built before keep the
+old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
+MANIFEST format needs the matching `verify_team` change in `claude-box-start` (check both). File names come from the sandbox: a `plugins/….plugin` path whose name setup would refuse
 (`[a-z0-9][a-z0-9-]{0,31}`), a top-level `claude-box-*` name outside `claude-box-[a-z]+`, a
 symlink and a deleted script are never put into a command – they are
 listed as `#` lines, shell-quoted. Test: `bash tests/review-mock.sh`.

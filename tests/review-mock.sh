@@ -63,6 +63,7 @@ case_branch team        'echo v2 >>claude-box-team'
 case_branch scripts     'echo v2 >>claude-box-start; echo v2 >>claude-box-review; mkdir -p tools; echo x >tools/claude-box-team'
 case_branch plugins     'echo v2 >>plugins/esp-idf.plugin; echo new >plugins/new-one.plugin'
 case_branch gone        'git rm -q plugins/hello.plugin'
+case_branch gone2       'git rm -q plugins/hello.plugin plugins/esp-idf.plugin'
 case_branch setup-plug  'echo v2 >>claude-box-setup; echo v2 >>plugins/hello.plugin'
 case_branch setup-gone  'echo v2 >>claude-box-setup; git rm -q plugins/esp-idf.plugin'
 case_branch setup-only  'echo v2 >>claude-box-setup'
@@ -103,6 +104,8 @@ After the merge (from /srv/claude-reviewed/proj):
   # claude-box-team changed: teams built before keep the old builder's files (a build with the
   #   same spec is 'up to date'). To regenerate a team you use, as you (not root):
   #   claude-box-team build <SPEC.md> --rebuild        (then: claude-box-team list)
+  #   A change to the MANIFEST format also needs the matching verify_team change in claude-box-start
+  #   (its own copy of verify_team) – check both in this review.
 EOF
 expect "start + review: both installed; a claude-box-team below a folder does not count" scripts <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -122,9 +125,9 @@ expect "deleted plugin: unmap first, --plugins-only, then rm (no install line)" 
 After the merge (from /srv/claude-reviewed/proj):
   # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, then remove the file:
-  sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
-  sudo rm -- /etc/claude-box/plugins/hello.plugin        # only after that setup run succeeded
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
+  #   installed file is removed (one command, joined by &&):
+  sudo claude-box-setup --plugins-only && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only)" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -141,9 +144,21 @@ After the merge (from /srv/claude-reviewed/proj):
   cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
   # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, then remove the file:
-  sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
-  sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # only after that setup run succeeded
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
+  #   installed file is removed (one command, joined by &&):
+  sudo claude-box-setup && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
+EOF
+expect "two deleted plugins: one setup && rm command naming both files" gone2 <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
+  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
+  #   installed file is removed (one command, joined by &&):
+  # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
+  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
+  #   installed file is removed (one command, joined by &&):
+  sudo claude-box-setup --plugins-only && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
