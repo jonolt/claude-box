@@ -86,8 +86,11 @@ Mitigation, enforced by `claude-box-review`:
   option, any other option makes it a normal run – run the checks
   and steps 1–6c (user, folders, network settings, the udev rules) and then stop – no proxy, base
   or plugin image is built or changed, `/etc/claude-box/project-images` and the build records stay
-  as they are, and setup ends with
-  `devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)`.
+  as they are; setup then prints
+  `devices only – proxy, base and plugin images unchanged (base image built <time>; rebuild: sudo claude-box-setup)`,
+  `Start with: claude-box-start` and, as every logged run, `log: <path>` as the last line. The
+  build time (podman's `Created`, `unknown` if unreadable) shows a base image older than your last
+  change to setup.
   It needs an installed, current box and aborts before changing anything otherwise, each with its
   own hint: user `claude` missing; claude's runtime dir `/run/user/<uid>` missing (linger) or
   `podman info` failing as claude (reported as such, not as a missing image); the base or proxy

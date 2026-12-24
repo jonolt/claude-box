@@ -115,16 +115,22 @@ dook() {
         "podman image exists $MISS") return 1 ;;
         "podman image exists "*) return 0 ;;
         *'claude-box.pins'*" localhost/claude-box") printf '%s\n' "$BPINS" ;;
+        *'{{.Created}}'*" localhost/claude-box") (( ${NOCREATED:-0} )) && return 125; printf '2026-12-20 10:11:12.5 +0000 UTC\e[2J%s\n' "$(printf 'x%.0s' {1..60})" ;;
         *) return 9 ;;
       esac
     }
-    devices_only_ok; echo "OK" ) >"$TMP/d" 2>&1
+    devices_only_ok; echo "OK"; echo "created=$base_created" ) >"$TMP/d" 2>&1
   rc=$?
 }
 dook
 check "16 check: all present, pins equal -> passes; asks info, both images, the base pins label" "$TMP/d" eval \
-  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ \$(cut -d' ' -f2-4 '$TMP/dook.log') == \$'podman info --format\npodman image exists\npodman image exists\npodman image inspect' ]] \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ \$(cut -d' ' -f2-4 '$TMP/dook.log') == \$'podman info --format\npodman image exists\npodman image exists\npodman image inspect\npodman image inspect' ]] \
    && grep -qx 'as_claude podman image exists localhost/claude-box' '$TMP/dook.log' && grep -qx 'as_claude podman image exists localhost/claude-box-proxy' '$TMP/dook.log'"
+check "16 check: the base image's build time is read for the 'devices only' line (printable only, at most 40 characters)" "$TMP/d" eval \
+  "grep -qx 'created=2026-12-20 10:11:12.5 +0000 UTC\\[2Jxxxxxx' '$TMP/d' && tail -1 '$TMP/dook.log' | grep -qF \"{{.Created}}\""
+NOCREATED=1 dook
+check "16 check: build time unreadable -> still passes, empty (the line then says 'unknown')" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && grep -qx 'created=' '$TMP/d'"
 dook MISS=localhost/claude-box
 check "16 check: base image missing -> abort with the hint to run plain setup first" "$TMP/d" eval \
   "[[ \$rc == 1 ]] && hasnt '$TMP/d' OK && has '$TMP/d' 'localhost/claude-box does not exist (first install?)' && has '$TMP/d' 'run first: sudo claude-box-setup   (without options'"
@@ -179,7 +185,7 @@ stale_build_containers() { echo "stale_build_containers" >>"\$LOG"; exit 97; }
 U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy ALPINE_REF=a DEBIAN_REF=d
 NET_SUBNET=10.89.99.0/24 PROXY_IP=10.89.99.2 CONF='$TMP/conf' PROJECT_IMAGES='$TMP/conf/project-images'
 PROJECT_PLUGINS='$TMP/conf/project-plugins' PROJECT_MANIFESTS='$TMP/conf/project-manifests'
-build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2
+build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_created='2026-12-20 10:11:12 +0000 UTC'
 declare -A proj_image=() PROJ_PLUGINS=()
 EOF
     cat "$TMP/tail.sh"
@@ -188,7 +194,7 @@ EOF
 }
 tailrun 1 0 >"$TMP/t1" 2>&1; rc=$?
 check "16 device-only: stops after 6c with rc 0 and the 'devices only' line, then 'Start with'" "$TMP/t1" eval \
-  "[[ \$rc == 0 && \$(cat '$TMP/t1') == \$'  devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)\nStart with: claude-box-start' ]]"
+  "[[ \$rc == 0 && \$(cat '$TMP/t1') == \$'  devices only – proxy, base and plugin images unchanged (base image built 2026-12-20 10:11:12 +0000 UTC; rebuild: sudo claude-box-setup)\nStart with: claude-box-start' ]]"
 check "16 device-only: no podman call at all (no build, no run, no inspect, no step-7 cleanup)" "$TMP/t1" eval "[[ ! -e '$TMP/tail.log' ]]"
 check "16 device-only: project-images untouched" - cmp -s "$TMP/pi.before" "$TMP/conf/project-images"
 tailrun 0 0 >"$TMP/t2" 2>&1; rc=$?
@@ -367,7 +373,7 @@ tailrun 1 0 >/dev/null 2>&1   # (re)writes $TMP/tailrun.sh for devices_only=1
 rm -f "$TMP/tail.log"
 TMPDIR=$TMP bash "$TMP/devlog.sh" >"$TMP/l13.term" 2>&1; rc=$?; F13=$(newlog "$D13")
 check "17 log: device-only run -> rc 0, no podman call, terminal ends with the devices-only line and 'log: <path>'" "$TMP/l13.term" eval \
-  "[[ \$rc == 0 && ! -e '$TMP/tail.log' && \$(cat '$TMP/l13.term') == \$'  devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)\nStart with: claude-box-start\nlog: $F13' ]]"
+  "[[ \$rc == 0 && ! -e '$TMP/tail.log' && \$(cat '$TMP/l13.term') == \$'  devices only – proxy, base and plugin images unchanged (base image built 2026-12-20 10:11:12 +0000 UTC; rebuild: sudo claude-box-setup)\nStart with: claude-box-start\nlog: $F13' ]]"
 check "17 log: device-only run -> logged, last line done" "$F13" eval \
   "has '$F13' '  devices only – proxy, base and plugin images unchanged' && tail -1 '$F13' | grep -q ', done\$' && head -1 '$F13' | grep -q 'options: --usb-serial 10c4:ea60:X1\$'"
 

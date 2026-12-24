@@ -1617,8 +1617,14 @@ devices_only_ok() {
     || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built with other pins than this script's" \
              "image: ${bpins@Q}" "pins:  $pins_str" \
              "run plain: sudo claude-box-setup   (rebuilds the images with these pins), $again"
+  # Only the pins are compared: a base image whose Containerfile or fixed rules changed without a
+  # pin bump passes. Its build time goes on the "devices only" line, so an old image shows (G5
+  # Franks@opus.4). Information only – unreadable is "unknown"; printable characters, at most 40.
+  base_created=$(as_claude podman image inspect --format '{{.Created}}' "$IMAGE" 2>/dev/null | head -1 \
+                 | LC_ALL=C tr -cd '[:print:]' | cut -c1-40) || base_created=""
   return 0
 }
+base_created=
 if (( devices_only )); then devices_only_ok; fi
 
 # Image removal (step 7) works on IDs, never on names: the KEEP set is every ID in $PROJECT_IMAGES
@@ -2491,7 +2497,7 @@ fi
 # cleanup of stale build containers or images, $PROJECT_IMAGES and the build records untouched).
 # The EXIT trap still removes the temp files of steps 5–6c.
 if (( devices_only )); then
-  echo "  devices only – proxy, base and plugin images unchanged (rebuild: sudo claude-box-setup)"
+  echo "  devices only – proxy, base and plugin images unchanged (base image built ${base_created:-unknown}; rebuild: sudo claude-box-setup)"
   echo "Start with: claude-box-start"
   exit 0
 fi
