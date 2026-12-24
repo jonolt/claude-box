@@ -191,14 +191,14 @@ root_policy() {
 # the project has two entries in $PROJECT_IMAGES; when it is mapped but has no verified image (no
 # build of it has passed yet – a failed REBUILD keeps the last verified entry); when it has an entry
 # but no mapping line (unmapped by hand, setup not re-run); when its build record has no valid image
-# line (as setup's manifest_image reads it), does not name that image or lists other plugins than its
+# line (as setup's manifest_image reads it; a NUL byte in it counts as none), does not name that image or lists other plugins than its
 # mapping line now (the line changed, and no setup run has rebuilt the project since – e.g. it
 # stopped at an earlier project); and when a plugin file of the line is gone, fails root_policy or
 # no longer has the sha256 in the record (root edited, deleted or made it unreadable; setup rebuilds or aborts).
 # Remedies that run setup: setup stops at the first mapped project that fails, so the projects after
 # it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
 project_image_entry() {
-  local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 i pf h
+  local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 nul=0 i pf h
   local -a rsha=() reinst=()
   local -A seen=()
   local LC_ALL=C   # the ranges in re_map as in setup
@@ -244,7 +244,7 @@ project_image_entry() {
   if (( mapped )) && [[ -z $id ]]; then
     abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
           "in $PROJECT_IMAGES (not built yet, or no build of it has passed yet – a failed rebuild keeps" \
-          "the last verified image) – nothing started" \
+          "the entry of the last verified build) – nothing started" \
           "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)" \
           "setup stops at the first mapped project that fails – if one does, fix it or remove its line first"
   fi
@@ -278,6 +278,12 @@ project_image_entry() {
                "sudo chown root:root $PROJECT_MANIFESTS $mf && sudo chmod 755 $PROJECT_MANIFESTS && sudo chmod 644 $mf   (a symlink: replace it by the file)"
     # The image line exactly as setup's manifest_image reads it: the FIRST line starting 'image: '
     # counts, and it must have the strict form with a tag "$PLUGIN_IMAGE_PREFIX-*:<project>".
+    # A record with a NUL byte anywhere has no valid image line, in both scripts (R4-NUL, D-14):
+    # bash's read drops NUL bytes, setup's grep would treat the file as binary – so both check for
+    # one first ('read -d ""' succeeds only when it finds a NUL) and refuse the record. Setup writes
+    # none; only a hand edit can add one. ($PROJECT_IMAGES and $PROJECT_PLUGINS are read with the
+    # same bash read loop in both scripts, so their NUL handling is the same by construction.)
+    nul=0; IFS= read -r -d '' _ < "$mf" && nul=1
     while IFS= read -r line || [[ -n $line ]]; do
       if (( ! img_seen )) && [[ $line == 'image: '* ]]; then
         img_seen=1
@@ -290,6 +296,7 @@ project_image_entry() {
         if [[ $line =~ ^plugin:\ [a-z0-9-]+\ [^\ ]+\ sha256\ ([0-9a-f]{64})$ ]]; then rsha+=("${BASH_REMATCH[1]}"); else rsha+=(""); fi
       fi
     done < "$mf"
+    (( ! nul )) || rid=""
     [[ -n $rid ]] \
       || abort "✗ ABORT: project '$proj': its build record $mf has no valid image line (truncated or edited?)" \
                "nothing started (no fallback to the base image) – rebuild: sudo claude-box-setup --plugins-only" \

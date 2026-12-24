@@ -1483,6 +1483,20 @@ for c in "$GOOD"$'\n' $'image: deadbeef (x:y)\n'"$GOOD"$'\n' "$GOOD"$'\n'$'image
   [[ $ms == "$ss" && ( $ms == no || ${m%% *} == "$ID1" ) ]] || { nbad=$((nbad + 1)); echo "     parity case $ncase (${c@Q}): setup $ms, start $ss"; }
 done
 check "T7b: record image line: start accepts exactly what setup's manifest_image accepts ($ncase cases)" - eval "(( ncase == 13 && nbad == 0 ))"
+# NUL bytes (R4-NUL, D-14): bash's read drops them, so start once took 'image: …\0' as valid while
+# setup's grep saw a binary file. Now both refuse a record with a NUL anywhere (no valid image line).
+# The cases are written with printf (a bash string cannot hold NUL); each is checked to hold one.
+ncase=0 nbad=0
+for c in "$GOOD\\0\\n" "image: $ID1 (localhost/claude-box-p-0123456789ab:snap\\0device)\\n" "\\0$GOOD\\n" "$GOOD\\n#\\0\\n"; do
+  ncase=$((ncase + 1))
+  { printf "$c"; echo "plugin: esp-idf 1.0 sha256 $(psha esp-idf)"; } >"$PIE/man/snapdevice"
+  [[ $(LC_ALL=C tr -cd '\000' <"$PIE/man/snapdevice" | wc -c) -ge 1 ]] || { nbad=$((nbad + 1)); echo "     NUL case $ncase: no NUL written"; }
+  m=$( T; manifest_image "$PIE/man/snapdevice" snapdevice ) && ms=ok || ms=no
+  pie snapdevice
+  if (( rc == 0 )) && grep -qx "id=$ID1" "$PIE/out"; then ss=ok; elif noimg; then ss=no; else ss=other; fi
+  [[ $ms == no && $ss == no ]] || { nbad=$((nbad + 1)); echo "     NUL case $ncase (${c@Q}): setup $ms, start $ss"; }
+done
+check "T7b: record with a NUL byte: setup's manifest_image and start both refuse it ($ncase cases)" - eval "(( ncase == 4 && nbad == 0 ))"
 img_re() { grep -oE '=~ \^image:(\\ |[^ ])*' "$1" | sort -u; }
 extract "$SETUP" manifest_image >"$TMP/g_mi"; extract "$START" project_image_entry >"$TMP/g_start"
 r1=$(img_re "$TMP/g_start") r2=$(img_re "$TMP/g_mi")

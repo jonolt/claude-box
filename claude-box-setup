@@ -2591,7 +2591,10 @@ fi   # plugins_only
 # image is checked with host tools on the mounted image (image_facts_sh / image_facts_ok) and
 # verified under the conditions of a session BEFORE 'start' may use it: only then is it written
 # into $PROJECT_IMAGES. A failure aborts setup (and removes that project's build tags); projects
-# not built yet keep their last verified image.
+# not built yet keep their entry (their last verified image) – 'start' runs it only while the
+# image's pins label equals the base image's, its build record matches the mapping line and each
+# of its plugin files still passes root_policy with the sha256 recorded at that build
+# (claude-box-start: project_image_entry, plugin_image_use) – else start refuses the project.
 read_project_images() {
   local line
   # a dangling symlink counts as present (as in plugins_snapshot) – root_policy then refuses it
@@ -2787,9 +2790,13 @@ else
   install -d -m 755 -o root -g root "$PROJECT_MANIFESTS"
 fi
 # manifest_image FILE PROJECT – "<ID> <tag>" from a build record's image line (the tag must be
-# a plugin image name of PROJECT); fails otherwise
+# a plugin image name of PROJECT); fails otherwise. A record with a NUL byte anywhere has no valid
+# image line – checked here ('read -d ""' succeeds only when it finds a NUL) instead of left to
+# grep's binary-file handling, which differs between grep implementations; claude-box-start's
+# project_image_entry applies the same rule (R4-NUL, D-14; tests/plugin-mock.sh parity cases).
 manifest_image() {
   local l
+  ! IFS= read -r -d '' _ < "$1" 2>/dev/null || return 1
   l=$(grep -m1 '^image: ' "$1" 2>/dev/null) || return 1
   [[ $l =~ ^image:\ ([0-9a-f]{64})\ \(([a-z0-9./-]+:[A-Za-z0-9_][A-Za-z0-9._-]*)\)$ \
      && ${BASH_REMATCH[2]} == "$PLUGIN_IMAGE_PREFIX"-*":$2" ]] || return 1
@@ -3089,7 +3096,9 @@ for proj in "${PROJECTS[@]}"; do
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
                                        "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})} only while its" \
-                                       "pins equal the base image's and its mapping line is unchanged – else start refuses it" \
+                                       "pins equal the base image's, its mapping line is unchanged and each of its plugin files is still" \
+                                       "the one it was built from (same sha256, root's, readable) – else start refuses it (a new plugin" \
+                                       "version you installed for this rebuild stops the old image too)" \
                                        "setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped" \
                                        "projects not removed) – fix '$proj' or remove its line in $PROJECT_PLUGINS, then run setup again"
     echo "  ✓ verify $n"

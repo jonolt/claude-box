@@ -427,8 +427,9 @@ packages are trusted like the base image's.
   checks more (each plugin file, a plugin twice on a line, dependency order), so a line start
   accepts can still make setup abort; two `project-images` entries for the project abort too;
 - a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
-  built yet, or no build of it has passed yet – a failed **re**build keeps the last verified image)
-  does **not** start – no silent fallback to the base image. Build it
+  built yet, or no build of it has passed yet – a failed **re**build keeps the entry of the last
+  verified image, which start then uses only under the conditions below: the same mapping line,
+  the same plugin files (sha256) and the base image's pins) does **not** start – no silent fallback to the base image. Build it
   (`sudo claude-box-setup --plugins-only`) or remove its line to use the base image;
 - a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
   setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
@@ -538,6 +539,10 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   rebuild without cache); a later cached run names them `✓` again. If an earlier `--base-only
   --update` run refreshed the base's packages: `sudo claude-box-setup --plugins-only`. The label
   hash is computed by setup from the files it writes; it is not measured on a host yet.
+  A project whose rebuild failed keeps running its last verified image only while both labels
+  still match and its mapping line and plugin files are unchanged (a plugin file with another
+  sha256 than at that build – e.g. the new version whose rebuild failed – stops it, see "T7b
+  plugin changes"); a package refresh of `--update` is not detected for it.
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.
