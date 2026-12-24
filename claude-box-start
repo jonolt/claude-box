@@ -281,7 +281,8 @@ project_image_entry() {
                "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
                "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
                "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
-               "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>), then: sudo claude-box-setup --plugins-only;" \
+               "if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:" \
+               "  sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
                "else run (it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails;" \
                "then it lists the current state):" \
                "[ -d $PROJECT_MANIFESTS ] && [ ! -L $PROJECT_MANIFESTS ] && [ \"\$(stat -c %u -- $PROJECT_MANIFESTS)\" = 0 ] && sudo chmod 755 $PROJECT_MANIFESTS && sudo chown -h root:root $PROJECT_MANIFESTS && [ -f $mf ] && [ ! -L $mf ] && [ \"\$(stat -c %u:%h -- $mf)\" = 0:1 ] && sudo chown -h root:root $mf && sudo chmod 644 $mf || echo 'not (fully) changed – the current state:'; ls -ld -- $PROJECT_MANIFESTS $mf"
@@ -369,8 +370,9 @@ project_image_entry() {
               "${rsha[i]:-(none – record truncated or edited?)}" \
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
-              "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>, then every plugin file" \
-              "in it needs reinstalling) and reinstall (see 'Removed by mistake' below – it creates a missing folder); else run" \
+              "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" \
+              "reinstalling): sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then reinstall (see 'Removed by mistake'" \
+              "below – it creates a missing folder); else run" \
               "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
               "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
               "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \

@@ -146,7 +146,7 @@ check "env: plugins/hello.plugin parses" "$TMP/hello" eval \
   "[[ \$rc == 0 ]] && has '$TMP/hello' 'OK HELLO_GREETING=hello-from-the-hello-plugin /opt/hello/bin W=.'"
 hellover() { T; parse_plugin "$HERE/../plugins/hello.plugin" hello && echo "VERSION $P_VERSION"; }
 run "$TMP/hellov" hellover
-check "env: hello.plugin v2 (smoke) still parses, version 2" "$TMP/hellov" eval "[[ \$rc == 0 ]] && grep -qx 'VERSION 2' '$TMP/hellov'"
+check "env: hello.plugin v3 (smoke in a mktemp folder) still parses, version 3" "$TMP/hellov" eval "[[ \$rc == 0 ]] && grep -qx 'VERSION 3' '$TMP/hellov'"
 # hello's smoke (README "Smoke tests"): build, sm_res, sm_expect and smoke cut out of the plugin by
 # name and run against a fake tree – the real build() writes $P/bin/hello, $P/.plugin is the real
 # file (check 7 runs its dispatcher), /work is a scratch folder. Stubs (the box has none of these as
@@ -179,6 +179,12 @@ check "hello smoke: a wrong greeting -> FAIL 1 naming both outputs, SUMMARY 6/1,
 hsmoke hello-from-the-hello-plugin "$HS/work" extra
 check "hello smoke: an argument -> rc 2 with a message, no result lines" "$HS/out" eval \
   '(( hrc == 2 )) && grep -qxF "smoke: no arguments expected, got: extra" "$HS/out" && ! grep -q "^PASS\|^SUMMARY" "$HS/out"'
+# an existing hello-smoke folder of yours is neither used nor removed (G5 triage :10)
+mkdir -p "$HS/work/hello-smoke"; echo mine >"$HS/work/hello-smoke/keep"
+hsmoke hello-from-the-hello-plugin "$HS/work"
+check "hello smoke: an existing /work/hello-smoke is untouched (own mktemp folder, removed again)" "$HS/out" eval \
+  '(( hrc == 0 )) && [[ $(cat "$HS/work/hello-smoke/keep") == mine && $(ls -A "$HS/work") == hello-smoke ]] && grep -qF "PASS 6 writes below $HS/work/hello-smoke." "$HS/out"'
+rm -rf -- "$HS/work/hello-smoke"
 mkdir -p "$HS/ro"; chmod 555 "$HS/ro"
 hsmoke hello-from-the-hello-plugin "$HS/ro"
 check "hello smoke: /work not writable -> rc 2 with a message" "$HS/out" eval \
@@ -1377,7 +1383,9 @@ check "T7b: control: the same record passes once root_policy does" "$PIE/out" ev
 pf_abort() {
   aborted "plugin file $1 is unreadable, removed or changed since its image was built" \
     && grep -qF "Unreadable / wrong mode – inspect first: ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
-    && grep -qF "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>, then every plugin file" "$PIE/out" \
+    && grep -qF "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" "$PIE/out" \
+    && grep -qF "reinstalling): sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then reinstall" "$PIE/out" \
+    && ! grep -qF "rm -r" "$PIE/out" \
     && grep -qF "[ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && [ -f $PIE/pd/$1.plugin ] && [ ! -L $PIE/pd/$1.plugin ] && [ \"\$(stat -c %u:%h -- $PIE/pd/$1.plugin)\" = 0:1 ] && sudo chown -h root:root $PIE/pd/$1.plugin && sudo chmod 644 $PIE/pd/$1.plugin || echo 'not (fully) changed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && ! grep -qF "see ls -ld above" "$PIE/out" \
     && ! grep -qF "sudo chown root:root $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
@@ -1587,6 +1595,9 @@ check "T7b: record root_policy abort names the guarded mode fix (inspect first, 
   "aborted 'its build record' && grep -qF 'inspect first: ls -ld -- $PIE/man $PIE/man/snapdevice' '$PIE/out' \
    && grep -qxF \"    [ -d $PIE/man ] && [ ! -L $PIE/man ] && [ \\\"\\\$(stat -c %u -- $PIE/man)\\\" = 0 ] && sudo chmod 755 $PIE/man && sudo chown -h root:root $PIE/man && [ -f $PIE/man/snapdevice ] && [ ! -L $PIE/man/snapdevice ] && [ \\\"\\\$(stat -c %u:%h -- $PIE/man/snapdevice)\\\" = 0:1 ] && sudo chown -h root:root $PIE/man/snapdevice && sudo chmod 644 $PIE/man/snapdevice || echo 'not (fully) changed – the current state:'; ls -ld -- $PIE/man $PIE/man/snapdevice\" '$PIE/out' \
    && ! grep -qF 'sudo chown root:root $PIE/man' '$PIE/out'"
+check "T7b: record abort: a symlinked or foreign record/folder is moved aside (mktemp -d in /root), never 'rm -r' (G5 Franks@sonnet.5)" "$PIE/out" eval \
+  "grep -qF \"if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:\" '$PIE/out' \
+   && grep -qF 'sudo mv -- <it> \"\$(sudo mktemp -d /root/claude-box-aside.XXXXXX)/\"   then: sudo claude-box-setup --plugins-only' '$PIE/out' && ! grep -qF 'rm -r' '$PIE/out'"
 ML=$(grep -m1 -F "[ -d $PIE/man ]" "$PIE/out" | sed 's/^    //')
 mfix() {  # mfix DIR FILE – runs the printed record fix with $PIE/man -> DIR, $PIE/man/snapdevice -> FILE
   local l=${ML//"$PIE/man/snapdevice"/$2}; l=${l//"$PIE/man"/$1}

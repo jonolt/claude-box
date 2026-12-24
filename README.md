@@ -502,7 +502,8 @@ fake tree). `plugins/esp-idf.plugin` has a full one: builds, a mirror check, the
 serial tests with `PORT`/`--flash`. The workflow and the pitfalls seen are in
 `docs/plugin-workflow.md`. Changing a plugin file changes its sha256: a host with that plugin
 mapped must reinstall it and run `sudo claude-box-setup --plugins-only` before its projects start
-again (this applies to hello v2 too).
+again (this applies to hello v2 and v3 too; v3's smoke works in its own `mktemp -d` folder
+`/work/hello-smoke.XXXXXX` and never touches an existing `/work/hello-smoke`).
 
 **Sessions in the plugin image (T7b):** `claude-box-start PROJECT` runs a project listed in
 `project-images` in exactly that image, by ID:
