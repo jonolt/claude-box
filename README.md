@@ -216,8 +216,15 @@ proxy-match note and the `/inbox` decision run before it. A start holds the star
 first-session (home wipe) decision until right before `podman run`, so a second start meanwhile –
 e.g. while the first sits at this prompt – prints `Waiting: another claude-box start is in progress …`
 and waits (Ctrl-C gives up). A session that ends meanwhile waits at most 5 s for that lock, then
-leaves the shared proxy running for the waiting start (`Proxy left running – …`). Test:
-`bash tests/warn-mock.sh`.
+leaves the shared proxy running for the waiting start (`Proxy left running – …`). The project,
+`--usb` and `--serial` locks are taken before that and held through the pause as well, so a second
+start of the same project or with the same device option aborts at once (its text names this case:
+`… or another start … is still running – e.g. waiting at its warning prompt`). Only `warn` lines
+count: messages that podman, sudo or another program print themselves are not counted and do not
+pause the start. There is no option to skip the pause, and input that is not a terminal is treated the same way: a
+wrapper or script whose start prints a warning aborts at end of input (e.g. `< /dev/null`) or when
+lines keep arriving (`input keeps arriving`), and an empty line that arrives after the 0.5 s drain
+confirms – check such wrappers after an upgrade. Test: `bash tests/warn-mock.sh`.
 
 ## Session file
 
@@ -251,16 +258,24 @@ everyone, writable by root alone). **Reinstalling** a file a project's image was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
 check the sha256 recorded in `/etc/claude-box/project-manifests/<project>`
 (`plugin: <name> <version> sha256 <hex>`) before installing, in the same reviewed folder –
-`echo "<hex>  plugins/<name>.plugin" | sha256sum -c - && sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/`.
-If the record has no sha256 for it, there is nothing to check against: install a reviewed version,
-then `sudo claude-box-setup --plugins-only`. The folder `/etc/claude-box/plugins` is root's, mode
-755, as setup creates it. Setup refuses a plugin file that is a symlink, not owned by root or
+`echo "<hex>  plugins/<name>.plugin" | sha256sum -c - && sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/`;
+the line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes
+the folder (as the guarded mode fix below), so the reinstalled file does not fail again on the
+folder. If the record has no sha256 for it, there is nothing to check against: install a reviewed
+version, then `sudo claude-box-setup --plugins-only`. The folder `/etc/claude-box/plugins` is
+root's, mode 755, as setup creates it (step 6). A missing folder is not recreated by a setup run
+while a project is mapped – setup reads the plugin files before step 1 and stops – so create it
+first: `sudo mkdir -m 755 /etc/claude-box/plugins`. Setup refuses a plugin file that is a symlink, not owned by root or
 writable by group or others; `claude-box-start` checks the same as you, so it must also be readable
 by you – a file installed with mode 600, which setup (root) accepts, blocks the project's sessions
 until you fix the mode. Inspect first (`ls -ld -- /etc/claude-box/plugins /etc/claude-box/plugins/<name>.plugin`):
 a symlink or a file or folder not owned by root – remove it and reinstall as above (chown and chmod
-follow symlinks); otherwise use the guarded command `claude-box-start` prints in its abort (it checks
-and fixes the folder first, then the file).
+follow symlinks; a removed folder means reinstalling each plugin file in it); otherwise use the
+guarded command `claude-box-start` prints in its abort (it checks and fixes the folder first, then
+the file). Start checks what setup checks (`root_policy`: owner root, writable by nobody else, no
+symlink), plus readable by you – modes 644/755 are what the install commands and setup use, not a
+requirement in themselves. The build record `project-manifests/<project>` gets the same guarded
+fix in its abort.
 
 **Plugin builds are trusted.** A plugin's `build` runs as root in the build container with the
 host network (like `apt-get` in the base build), and its `@apt` packages are installed like the
@@ -447,8 +462,8 @@ packages are trusted like the base image's.
   `root_policy` (owner root, mode 644 as installed, readable by you; its folder root's, mode 755)
   and have the sha256 in the record – else start aborts, and the old image is not used. The abort
   names the causes – unreadable, removed or changed – and the fix for each: if setup is running
-  right now, wait for it to end and retry; a wrong mode: `sudo chown root:root` and `sudo chmod 644`
-  the file (`755` the folder); a new version installed on purpose: `sudo claude-box-setup
+  right now, wait for it to end and retry; a wrong mode: the guarded `chown -h`/`chmod` line it
+  prints (folder `755` first, then the file `644`); a new version installed on purpose: `sudo claude-box-setup
   --plugins-only`; a plugin removed on purpose: delete it from the project's line in
   `/etc/claude-box/project-plugins` (the whole line if it was the only plugin – the project then
   uses the base image), then `sudo claude-box-setup --plugins-only`; removed by mistake: reinstall

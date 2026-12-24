@@ -1337,14 +1337,15 @@ check "T7b: control: the same record passes once root_policy does" "$PIE/out" ev
 pf_abort() {
   aborted "plugin file $1 is unreadable, removed or changed since its image was built" \
     && grep -qF "Unreadable / wrong mode – inspect first: ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
-    && grep -qF "if either is a symlink or not root's file: remove it and reinstall" "$PIE/out" \
+    && grep -qF "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>, then every plugin file" "$PIE/out" \
     && grep -qF "[ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && [ -f $PIE/pd/$1.plugin ] && [ ! -L $PIE/pd/$1.plugin ] && [ \"\$(stat -c %u:%h -- $PIE/pd/$1.plugin)\" = 0:1 ] && sudo chown -h root:root $PIE/pd/$1.plugin && sudo chmod 644 $PIE/pd/$1.plugin || echo 'not (fully) changed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && ! grep -qF "see ls -ld above" "$PIE/out" \
     && ! grep -qF "sudo chown root:root $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "If claude-box-setup is running right now" "$PIE/out" \
     && grep -qF "wait for it to end, then retry" "$PIE/out" \
     && grep -qF "Removed on purpose: delete '$1' from the line 'snapdevice: …' in $PIE/plugins" "$PIE/out" \
-    && grep -qF "owner root, mode 644, readable by you" "$PIE/out" \
+    && grep -qF "owner root, writable by nobody else, readable by you (installed with mode 644);" "$PIE/out" \
+    && grep -qF "(setup creates it with mode 755)" "$PIE/out" && ! grep -qF "Needed, as setup installs them" "$PIE/out" \
     && ! grep -qF ": sudo install -m 644 plugins/$1.plugin" "$PIE/out"
 }
 # pf_reinst NAME – the reinstall line names the reviewed copy (never the work folder) and checks the
@@ -1354,7 +1355,7 @@ pf_reinst() {
   pf_abort "$1" && [[ -n $sha ]] \
     && grep -qF "from your REVIEWED copy – in its folder /srv/claude-reviewed/<repo>" "$PIE/out" \
     && grep -qF "never in /srv/claude-work/…, which the sandbox can write" "$PIE/out" \
-    && grep -qxF "    echo \"$sha  plugins/$1.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$1.plugin $PIE/pd/" "$PIE/out" \
+    && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && echo \"$sha  plugins/$1.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$1.plugin $PIE/pd/ || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && [[ $(grep -c 'sudo install' "$PIE/out") == 1 ]]
 }
 # pf_nosha NAME – no recorded sha256: no install line at all (it could not check), the record is
@@ -1362,11 +1363,26 @@ pf_reinst() {
 pf_nosha() {
   pf_abort "$1" \
     && grep -qF "Removed by mistake: the record has no usable sha256 for '$1'" "$PIE/out" \
-    && grep -qF "install a reviewed version (from /srv/claude-reviewed/<repo>, never /srv/claude-work/…)" "$PIE/out" \
+    && grep -qF "install a reviewed version (from /srv/claude-reviewed/<repo>, never /srv/claude-work/…;" "$PIE/out" \
+    && grep -qF "a missing folder first: sudo mkdir -m 755 -- $PIE/pd), then: sudo claude-box-setup --plugins-only" "$PIE/out" \
     && ! grep -qF 'sudo install' "$PIE/out" && ! grep -qF 'sha256sum -c' "$PIE/out"
 }
 check "T7b: the plugin-file abort's install command is setup's documented one" "$SETUP" \
   grep -qF '#    sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/' "$SETUP"
+# setup's project-plugins template (written once, on first install): the install hint is absolute and
+# names the reviewed copy (D-24/D-34: was relative 'plugins/<name>.plugin'); rendered for real
+awk '/^  cat > "\$PROJECT_PLUGINS" <<EOF$/ { on = 1; next } on && /^EOF$/ { exit } on { print }' "$SETUP" >"$TMP/tmpl.raw"
+tmpl=$( eval "$(var "$SETUP" REVIEWED_ROOT)"; eval "$(var "$SETUP" WORK_ROOT)"; CONF=/etc/claude-box; eval "$(var "$SETUP" PLUGIN_DIR)"
+        eval "cat <<EOF
+$(cat "$TMP/tmpl.raw")
+EOF" )
+check "T7b: project-plugins template: absolute install line from the reviewed copy, no other expansion" - eval \
+  '[[ -s $TMP/tmpl.raw && $(grep -o "[\$][A-Z_]*" "$TMP/tmpl.raw" | sort -u | tr "\n" " ") == "\$PLUGIN_DIR \$REVIEWED_ROOT \$WORK_ROOT " ]] \
+     && ! grep -qF "\`" "$TMP/tmpl.raw" \
+     && grep -qxF "#   sudo install -m 644 /srv/claude-reviewed/claude-box/plugins/<name>.plugin /etc/claude-box/plugins/" <<<"$tmpl" \
+     && grep -qF "(never from /srv/claude-work/…, which the sandbox can write)" <<<"$tmpl"'
+check "T7b: setup's missing-plugin-folder abort names the mkdir and reinstall remedy" "$SETUP" \
+  grep -qF '"missing: sudo mkdir -m 755 -- $PLUGIN_DIR   then install the plugin files from your reviewed copy"' "$SETUP"
 check "T7b: start's REVIEWED_ROOT and WORK_ROOT are setup's" - eval \
   '[[ $(var "$START" REVIEWED_ROOT | cut -d" " -f1) == $(var "$SETUP" REVIEWED_ROOT | cut -d" " -f1) \
       && $(var "$START" WORK_ROOT | cut -d" " -f1) == $(var "$SETUP" WORK_ROOT | cut -d" " -f1) ]]'
@@ -1430,19 +1446,19 @@ check "T7b: printed mode fix: the plugin folder a symlink -> its target untouche
 # the printed reinstall line, run for real (as you): in a scratch "reviewed copy" folder, sudo runs the
 # command directly, $PIE/pd -> a scratch plugin folder; it installs only if the sha256 matches
 rinst() {  # rinst REVIEWED PDIR – runs the printed line in REVIEWED with $PIE/pd -> PDIR; sets ro (output), rrc
-  local l=${RL//"$PIE/pd/"/"$2/"}
-  ro=$( cd "$1" && sudo() { "$@"; } && eval "$l" 2>&1 ); rrc=$?
+  local l=${RL//"$PIE/pd"/"$2"}; l=${l//'" = 0 ]'/'" = '"$EUID"' ]'}
+  ro=$( cd "$1" && sudo() { [[ $1 == chown ]] || "$@"; } && eval "$l" 2>&1 ); rrc=$?
 }
 R=$TMP/reinst; mkdir -p "$R/rev/plugins" "$R/pd1" "$R/pd2" "$R/pd3" "$R/ext"
 printf '# @name %s\n' esp-idf >"$R/rev/plugins/esp-idf.plugin"; chmod 600 "$R/rev/plugins/esp-idf.plugin"
 rinst "$R/rev" "$R/pd1"
 check "T7b: printed reinstall: the reviewed file matches the record -> installed, mode 644, same bytes" - eval \
-  '[[ $RL == *" $PIE/pd/" ]] && (( rrc == 0 )) && [[ -f $R/pd1/esp-idf.plugin && ! -L $R/pd1/esp-idf.plugin \
+  '[[ $RL == *" plugins/esp-idf.plugin $PIE/pd/ || echo "* ]] && (( rrc == 0 )) && [[ -f $R/pd1/esp-idf.plugin && ! -L $R/pd1/esp-idf.plugin \
       && $(stat -c %a "$R/pd1/esp-idf.plugin") == 644 ]] && cmp -s "$R/rev/plugins/esp-idf.plugin" "$R/pd1/esp-idf.plugin"'
 sed -i '1s/^#/!/' "$R/rev/plugins/esp-idf.plugin"   # one byte edited, same length
 rinst "$R/rev" "$R/pd2"
 check "T7b: printed reinstall: a one-byte-edited reviewed file -> non-zero exit, nothing installed" - eval \
-  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd2") && $ro == *FAILED* ]]'
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd2") && $ro == *FAILED* && $ro == *"not installed – the current state:"* ]]'
 sed -i '1s/^!/#/' "$R/rev/plugins/esp-idf.plugin"
 printf 'outside\n' >"$R/ext/target"; chmod 600 "$R/ext/target"; ln -s "$R/ext/target" "$R/pd3/esp-idf.plugin"
 rinst "$R/rev" "$R/pd3"
@@ -1450,6 +1466,20 @@ check "T7b: printed reinstall: the target a symlink to an outside file -> outsid
   '(( rrc == 0 )) && [[ $(cat "$R/ext/target") == outside && $(stat -c %a "$R/ext/target") == 600 \
       && -f $R/pd3/esp-idf.plugin && ! -L $R/pd3/esp-idf.plugin && $(stat -c %a "$R/pd3/esp-idf.plugin") == 644 ]] \
       && cmp -s "$R/rev/plugins/esp-idf.plugin" "$R/pd3/esp-idf.plugin"'
+# the folder first (G2 Franks.1/D-sonnet.1 – no loop through root_policy; S-sonnet.3 – a missing folder)
+rinst "$R/rev" "$R/pd4"
+check "T7b: printed reinstall: the plugin folder missing -> created 755, file installed 644" - eval \
+  '(( rrc == 0 )) && [[ -d $R/pd4 && $(stat -c %a "$R/pd4") == 755 && $(stat -c %a "$R/pd4/esp-idf.plugin") == 644 ]] \
+      && cmp -s "$R/rev/plugins/esp-idf.plugin" "$R/pd4/esp-idf.plugin"'
+mkdir -p "$R/pd5"; chmod 777 "$R/pd5"
+rinst "$R/rev" "$R/pd5"
+check "T7b: printed reinstall: the plugin folder 777 -> fixed to 755 before the install" - eval \
+  '(( rrc == 0 )) && [[ $(stat -c %a "$R/pd5") == 755 && $(stat -c %a "$R/pd5/esp-idf.plugin") == 644 ]]'
+mkdir -p "$R/realpd"; chmod 700 "$R/realpd"; ln -s "$R/realpd" "$R/pd6"
+rinst "$R/rev" "$R/pd6"
+check "T7b: printed reinstall: the plugin folder a symlink -> nothing installed, target untouched, state listed" - eval \
+  '[[ -z $(ls -A "$R/realpd") && $(stat -c %a "$R/realpd") == 700 && $ro == *"not installed – the current state:"* \
+      && $ro != *OK* ]]'
 # the record's image line as setup's manifest_image reads it (G1-RT2 Bishop 2, S-opus.3, D-opus.3):
 # the FIRST 'image: ' line, strict form, tag "$PLUGIN_IMAGE_PREFIX-*:<project>" – plus parity with setup
 GOOD="image: $ID1 (localhost/claude-box-p-0123456789ab:snapdevice)"
@@ -1513,8 +1543,24 @@ check "T7b: record/entry mismatch names a setup run in progress and the retry" "
    && grep -qF 'if setup is running, retry when it ends; else' '$PIE/out'"
 rec snapdevice "$ID1" esp-idf; RP_BAD=$PIE/man/snapdevice
 pie snapdevice
-check "T7b: record root_policy abort names the mode fix" "$PIE/out" eval \
-  "aborted 'its build record' && grep -qF 'sudo chmod 644 $PIE/man/snapdevice' '$PIE/out' && grep -qF 'sudo chown root:root $PIE/man $PIE/man/snapdevice' '$PIE/out'"
+check "T7b: record root_policy abort names the guarded mode fix (inspect first, folder first, chown -h)" "$PIE/out" eval \
+  "aborted 'its build record' && grep -qF 'inspect first: ls -ld -- $PIE/man $PIE/man/snapdevice' '$PIE/out' \
+   && grep -qxF \"    [ -d $PIE/man ] && [ ! -L $PIE/man ] && [ \\\"\\\$(stat -c %u -- $PIE/man)\\\" = 0 ] && sudo chmod 755 $PIE/man && sudo chown -h root:root $PIE/man && [ -f $PIE/man/snapdevice ] && [ ! -L $PIE/man/snapdevice ] && [ \\\"\\\$(stat -c %u:%h -- $PIE/man/snapdevice)\\\" = 0:1 ] && sudo chown -h root:root $PIE/man/snapdevice && sudo chmod 644 $PIE/man/snapdevice || echo 'not (fully) changed – the current state:'; ls -ld -- $PIE/man $PIE/man/snapdevice\" '$PIE/out' \
+   && ! grep -qF 'sudo chown root:root $PIE/man' '$PIE/out'"
+ML=$(grep -m1 -F "[ -d $PIE/man ]" "$PIE/out" | sed 's/^    //')
+mfix() {  # mfix DIR FILE – runs the printed record fix with $PIE/man -> DIR, $PIE/man/snapdevice -> FILE
+  local l=${ML//"$PIE/man/snapdevice"/$2}; l=${l//"$PIE/man"/$1}
+  l=${l//'" = 0 ]'/'" = '"$EUID"' ]'}; l=${l//'" = 0:1 ]'/'" = '"$EUID"':1 ]'}
+  ( sudo() { [[ $1 == chown ]] || "$@"; }; eval "$l" ) 2>&1
+}
+M=$TMP/mguard; mkdir -p "$M/ok" "$M/sl" "$M/ext"; : >"$M/ok/snapdevice"; chmod 600 "$M/ok/snapdevice"; chmod 777 "$M/ok"
+o=$(mfix "$M/ok" "$M/ok/snapdevice")
+check "T7b: printed record fix: folder 777 + record 600 -> 755 and 644" - eval \
+  '[[ -n $ML && $(stat -c %a "$M/ok") == 755 && $(stat -c %a "$M/ok/snapdevice") == 644 && $o != *"not (fully) changed"* ]]'
+: >"$M/ext/target"; chmod 600 "$M/ext/target"; ln -s "$M/ext/target" "$M/sl/snapdevice"
+o=$(mfix "$M/sl" "$M/sl/snapdevice")
+check "T7b: printed record fix: the record a planted symlink -> its target untouched, 'not changed'" - eval \
+  '[[ $(stat -c %a "$M/ext/target") == 600 && $o == *"not (fully) changed – the current state:"* ]]'
 RP_BAD=""
 check "T7b: setup's download-conflict text warns that the project will not start until rebuilt" - \
   grep -qF "(until that run has rebuilt the record's project, it does not start – start needs its record)" "$SETUP"

@@ -139,8 +139,11 @@ warnings=0
 warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
 # drain_typeahead – discard input that is already waiting (typed during the checks above, e.g.
 # an Enter pressed during the self-test, which would otherwise answer the pause unseen): reads
-# lines until none arrives within 0.5 s (longer than a key-repeat interval, so a held or
-# repeatedly pressed Enter is drained, not taken as the answer). Stops at end of input or a read
+# lines until none arrives within 0.5 s (longer than a key-repeat interval, so the repeats of a
+# held or repeatedly pressed Enter are drained, not taken as the answer). NOT covered (G2
+# D-sonnet.3, open): a key held down from just before the drain – the first repeat comes after the
+# keyboard's initial repeat delay, often about as long as this window ([MEMORY], unmeasured), so it
+# may land after the drain and confirm. Stops at end of input or a read
 # error too – the real read in warn_pause then sees the same end and aborts (fail closed). After
 # 1000 lines that kept arriving it aborts ("input keeps arriving") instead of going on to the real
 # read (fail closed: never a confirmation taken from a stream that does not stop).
@@ -269,13 +272,19 @@ project_image_entry() {
     # The build record setup wrote with this entry (plugin_go_live: record, then $PROJECT_IMAGES):
     # its image must be this ID and its plugins exactly the mapping line's, in order.
     mf=$PROJECT_MANIFESTS/$proj
+    # The mode fix it prints is guarded like the plugin-file one below (D-29/D-34 follow-up: chown
+    # and chmod follow symlinks, and this abort also fires for a group/other-writable folder, where
+    # $mf may be planted): inspect first; folder fixed before the file is checked; chown -h.
     root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
       || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
                "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
                "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
                "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
-               "if it is there (e.g. restored with another mode): make it a regular file, owner root, mode 644 –" \
-               "sudo chown root:root $PROJECT_MANIFESTS $mf && sudo chmod 755 $PROJECT_MANIFESTS && sudo chmod 644 $mf   (a symlink: replace it by the file)"
+               "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
+               "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>), then: sudo claude-box-setup --plugins-only;" \
+               "else run (it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails;" \
+               "then it lists the current state):" \
+               "[ -d $PROJECT_MANIFESTS ] && [ ! -L $PROJECT_MANIFESTS ] && [ \"\$(stat -c %u -- $PROJECT_MANIFESTS)\" = 0 ] && sudo chmod 755 $PROJECT_MANIFESTS && sudo chown -h root:root $PROJECT_MANIFESTS && [ -f $mf ] && [ ! -L $mf ] && [ \"\$(stat -c %u:%h -- $mf)\" = 0:1 ] && sudo chown -h root:root $mf && sudo chmod 644 $mf || echo 'not (fully) changed – the current state:'; ls -ld -- $PROJECT_MANIFESTS $mf"
     # The image line exactly as setup's manifest_image reads it: the FIRST line starting 'image: '
     # counts, and it must have the strict form with a tag "$PLUGIN_IMAGE_PREFIX-*:<project>".
     # A record with a NUL byte anywhere has no valid image line, in both scripts (R4-NUL, D-14):
@@ -335,24 +344,33 @@ project_image_entry() {
         #   root_policy at the top) – else $PLUGIN_DIR itself could be swapped after the guard.
         # - Reinstall: only from the reviewed copy (setup's REVIEWED_ROOT, only you, no claude), never
         #   the work folder (the sandbox writes it); the recorded sha256 is checked before install.
+        #   The folder comes first (G2 Franks.1/D-sonnet.1, S-sonnet.3): a missing one is created
+        #   (mkdir by root: root's, 755), then the same folder guard and fix as the mode fix – else an
+        #   install into a group-writable or missing folder would fail root_policy again (a loop).
         #   Without a recorded sha256 there is nothing to check against: no install line at all.
+        #   ASSUMPTION (Franks.2 TOCTOU, accepted as documented): the reviewed copy is only yours
+        #   (setup step 4d: $REVIEWED_ROOT mode 700, claude cannot read it), so nobody else can swap
+        #   plugins/$p.plugin between the sha256 check and the install.
         if [[ -n ${rsha[i]-} ]]; then
           reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
-                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it installs only if the sha256 matches:" \
-                  "echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/")
+                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
+                  "if missing, checks and fixes the folder, then installs only if the sha256 matches; then it lists the current state:" \
+                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/ || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
-                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…)," \
-                  "then: sudo claude-box-setup --plugins-only")
+                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \
+                  "a missing folder first: sudo mkdir -m 755 -- $PLUGIN_DIR), then: sudo claude-box-setup --plugins-only")
         fi
         abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
-              "nothing started (no fallback to the base image). Needed, as setup installs them:" \
-              "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
-              "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
+              "nothing started (no fallback to the base image). Start checks them as setup does, and needs:" \
+              "$pf – a regular file (no symlink), owner root, writable by nobody else, readable by you (installed with mode 644);" \
+              "its folder $PLUGIN_DIR – a folder (no symlink), owner root, writable by nobody else, readable by you" \
+              "(setup creates it with mode 755); the file's sha256 as in $mf:" \
               "${rsha[i]:-(none – record truncated or edited?)}" \
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
-              "if either is a symlink or not root's file: remove it and reinstall (see 'Removed by mistake' below); else run" \
+              "if either is a symlink or not root's: remove it (sudo rm -- <it>; the folder: sudo rm -r -- <it>, then every plugin file" \
+              "in it needs reinstalling) and reinstall (see 'Removed by mistake' below – it creates a missing folder); else run" \
               "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
               "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
               "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
@@ -1123,7 +1141,8 @@ if (( usb )); then
   # enabled VID:PID. Taken BEFORE the first device search so that both searches run under it.
   exec 6>>"$lockdir/claude-box.usb.lock"
   flock -xn 6 \
-    || abort "✗ ABORT: --usb: another --usb session is already using the device" \
+    || abort "✗ ABORT: --usb: another --usb session is already using the device (or another --usb start is still" \
+               "running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "Only ONE session with --usb may run at a time (even for different projects) –" \
                "a second access during flashing can brick the device." \
                "End the running --usb session, then start again."
@@ -1141,7 +1160,8 @@ if (( serial )); then
   # port garble each other's data and can interrupt a flash. fd 5, held until the container ends.
   exec 5>>"$lockdir/claude-box.serial.lock"
   flock -xn 5 \
-    || abort "✗ ABORT: --serial: another --serial session is already using the port(s)" \
+    || abort "✗ ABORT: --serial: another --serial session is already using the port(s) (or another --serial start" \
+               "is still running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "End the running --serial session, then start again."
   find_serial
   for i in "${!serial_nodes[@]}"; do
@@ -1204,7 +1224,8 @@ done < <(entries "$CONF/forwards")
 if [[ -n $project ]]; then
   exec 7>>"$lockdir/claude-box.projekt.$project.lock"
   flock -xn 7 \
-    || abort "✗ ABORT: a sandbox session is already running for project '$project'" \
+    || abort "✗ ABORT: a sandbox session is already running for project '$project' (or another start of it is" \
+               "still running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "Only ONE session per project is allowed at a time – shared working tree" \
                "$WORK_ROOT/$project and the same git repo; two at once corrupt it." \
                "End the running session, or start a different project."

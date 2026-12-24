@@ -599,7 +599,12 @@ plugins_snapshot() {
       [[ -z ${on_line[$n]-} ]] || abort "✗ ABORT: $PROJECT_PLUGINS: '$n' twice on the line of '$proj'"
       if [[ -z ${PL_VERSION[$n]-} ]]; then
         root_policy d "$PLUGIN_DIR" \
-          || abort "✗ ABORT: $PLUGIN_DIR is missing or not a root-owned folder nobody else can write"
+          || abort "✗ ABORT: $PLUGIN_DIR is missing or not a root-owned folder nobody else can write" \
+                   "(setup creates it only in step 6, after this check) – inspect: ls -ld -- $PLUGIN_DIR" \
+                   "missing: sudo mkdir -m 755 -- $PLUGIN_DIR   then install the plugin files from your reviewed copy" \
+                   "(sudo install -m 644 $REVIEWED_ROOT/<repo>/plugins/<name>.plugin $PLUGIN_DIR/) and run setup again;" \
+                   "a symlink or not root's: remove it (sudo rm -r -- $PLUGIN_DIR) and do the same; root's but group/other-writable:" \
+                   "sudo chmod 755 -- $PLUGIN_DIR – then check each file in it: ls -la -- $PLUGIN_DIR/"
         root_policy f "$PLUGIN_DIR/$n.plugin" \
           || abort "✗ ABORT: plugin '$n' (project '$proj'): $PLUGIN_DIR/$n.plugin is missing, a symlink," \
                    "or not a root-owned file nobody else can write"
@@ -2001,13 +2006,15 @@ if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]]; then
     plugins_template=0
   fi
 fi
+# (unquoted here-doc: only $REVIEWED_ROOT, $WORK_ROOT and $PLUGIN_DIR expand – no other $, \ or `)
 if (( plugins_template )); then
-  cat > "$PROJECT_PLUGINS" <<'EOF'
+  cat > "$PROJECT_PLUGINS" <<EOF
 # Image plugins per project (claude-box-setup step 7). One line per project:
 #   project: plugin plugin …
 # The line order is the build order; a plugin's @depends must come earlier on its line.
-# Plugin files: /etc/claude-box/plugins/<name>.plugin – install them from your REVIEWED copy:
-#   sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
+# Plugin files: $PLUGIN_DIR/<name>.plugin – install them from your REVIEWED copy only
+# (never from $WORK_ROOT/…, which the sandbox can write), e.g. for the plugins of this repo:
+#   sudo install -m 644 $REVIEWED_ROOT/claude-box/plugins/<name>.plugin $PLUGIN_DIR/
 # Then: sudo claude-box-setup --plugins-only. Example:
 # myproject: hello
 EOF
