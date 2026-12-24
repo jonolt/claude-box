@@ -1,0 +1,509 @@
+#!/bin/bash
+# @name: nrf
+# @version: 1
+# @apt: gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file
+# @path: /opt/nrf/bin
+# @git-safe: /opt/nrf/ncs/*
+# ---- body ----
+# nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
+# Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
+# (copy the .uf2 to the bootloader's mass-storage volume) – user decision D-92: this plugin has
+# no flash wrapper, and nothing in it writes to a device.
+#
+# Two tracks (the project's fw/TOOLCHAIN.md "At a glance"):
+#   track 1  bare metal (fw/m1): Debian's arm-none-eabi gcc/binutils from @apt, GNU make, python3.
+#            The project vendors uf2conv.py (fw/vendor), nothing to install. No newlib: fw/m1
+#            builds -ffreestanding -nostdlib and includes only <stdint.h>, which GCC itself
+#            provides for freestanding code. ASSUMPTION (conf 6, recalled): Debian's
+#            gcc-arm-none-eabi ships that freestanding stdint.h without libnewlib-arm-none-eabi
+#            (only Recommended, and @apt installs without recommends) – verify's track-1 build
+#            includes <stdint.h> with the project's flags and settles it.
+#            NOT byte-identical to the project's recorded UF2 hashes: those hold only at the
+#            CachyOS pins gcc 16.2.0-1.1 / binutils 2.47-1.1 (fw/versions.lock:14-16,
+#            fw/TOOLCHAIN.md:231); Debian's versions differ (user decision D-92: not needed).
+#            BUILD-INFO records the Debian package versions.
+#   track 2  Zephyr / nRF Connect SDK (fw/sniff, fw/app): NCS west workspace + Zephyr SDK
+#            (arm-zephyr-eabi only) + a Python venv with west and the requirements.
+#
+# Versions – chosen by Gibbs (D-92), NOT by the project (its fw/versions.lock leaves
+# zephyr_sdk_version and ncs_version blank): NCS v3.4.3 (sdk-nrf tag; release notes as relayed:
+# the v3.4.x line is the last one supporting nRF52, LTS, based on Zephyr 4.4, toolchain Zephyr
+# SDK v1.0.1) and Zephyr SDK 1.0.1. Web facts relayed by Gibbs (web search 2026-12-24, conf 7),
+# not checked here – so build() checks them and FAILS LOUDLY:
+#   - the tag v3.4.3 must exist (west init --mr fails otherwise); its commit is recorded in
+#     BUILD-INFO's first line; NCS_COMMIT pins it once known (empty: take the tag as it is);
+#   - the workspace's zephyr/VERSION must be ZEPHYR_EXPECT (4.4);
+#   - nrf/VERSION and zephyr/SDK_VERSION, if the tree has them, must say 3.4.3 and 1.0.1;
+#   - the SDK release's own checksum file sha256.sum must download; the two assets are picked
+#     from it by name (exactly one each: linux-<arch> + minimal, linux-<arch> + arm-zephyr-eabi,
+#     .tar.xz), and each download must match its line (sha256sum -c). No hash is written here
+#     from memory: the published sha256.sum is the reference, and its own sha256 is recorded in
+#     BUILD-INFO. SDK_SUM_SHA256 pins it once known (empty: take the published file as it is).
+#     After the first host build, copy both values from BUILD-INFO into NCS_COMMIT and
+#     SDK_SUM_SHA256 and bump @version: a moved tag or a replaced release then fails the build.
+#   URLs and asset-name patterns are recalled, not checked (no github in the box): a wrong one
+#   fails the download loudly.
+#
+# Layout (everything below /opt/nrf, read-only in the image):
+#   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
+#                      registered in ~/.cmake/packages (setup.sh -c would write into the build HOME,
+#                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead
+#   ncs/               west workspace at v3.4.3 (west init -m sdk-nrf --mr v3.4.3; west update
+#                      --narrow --fetch-opt=--depth=1: shallow, no other branches/tags). The
+#                      manifest's default groups, no name allowlist (no west.yml in the project or
+#                      the box to justify one from). 'west manifest --freeze' is in BUILD-INFO
+#   venv/              Python venv: west + zephyr/scripts/requirements.txt + nrf/scripts/requirements.txt
+#                      (versions as PyPI resolved them at build time, no hashes; 'pip freeze' in BUILD-INFO)
+#   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
+#                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
+#                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
+#                      via the workspace's zephyr/scripts/build/uf2conv.py. Built by verify, never flashed
+#   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built by verify
+#   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
+#                      every zephyr.uf2 below the build folder (see "UF2 check")
+#   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …)
+#   BUILD-INFO         versions, commits, checksums, the frozen manifest, pip freeze, sizes
+# Size: the project's own estimate for track 2 is ~8-10 GB (fw/TOOLCHAIN.md:29, not shallow);
+#   this image's real size is in BUILD-INFO ('--- sizes'). Not measured yet.
+#
+# Run time (the box has no network, only the session proxy):
+#   - no flashing, no nrfutil, no J-Link: nrfutil subcommands self-download to ~/.nrfutil
+#     (fw/TOOLCHAIN.md:96) – offline that fails, and the build HOME is discarded; J-Link needs
+#     SEGGER's licence download and host udev rules. Both stay optional for the project
+#     (plichtenheft_fw_draft_log.md:629): UF2 is the flash path, USB CDC the log path.
+#   - 'west-ncs update' (and west init, pip install) needs the network: fails in the box, and the
+#     workspace is read-only anyway. A new module or NCS version = edit here + image rebuild.
+#   - Build outputs go to your project folder in /work; caches to the session home.
+#   - Use 'west-ncs build -b xiao_ble --no-sysbuild <app>' – that is what verify checks hard.
+#     NCS builds with sysbuild by default; whether its default (Partition Manager?) keeps the
+#     0x27000 code partition is NOT known: verify builds it too and prints the result
+#     ("nrf verify: default build: …"); the UF2 check below refuses a wrong base either way.
+#   UF2 check: after a successful 'west-ncs build', each zephyr.uf2 below the build folder (-d/
+#     --build-dir, default ./build) must start at NRF_UF2_BASE (default 0x27000), carry family
+#     NRF_UF2_FAMILY (0xADA52840) in every block, end at or below NRF_UF2_END (0xED000, the
+#     bootloader) and hold a vector table (initial SP in RAM, odd reset vector inside the app).
+#     Otherwise the wrapper exits 3: an image at 0x26000 "flashes over UF2 without complaint and
+#     then never runs" (fw/TOOLCHAIN.md:61). NRF_UF2_BASE=off skips the check (e.g. an MCUboot image).
+#
+# Devices: none needed to build. Logs: start the session with --serial on a USB-UART bridge
+#   (like the ESP board's CP2102N), e.g. the XIAO's UART pins on a CP210x/FTDI cable with a USB
+#   serial number. The XIAO's native USB CDC port re-enumerates on every reset and bootloader
+#   entry – the box keeps a dead node then (README "Re-enumeration"): restart the session
+#   (claude-box-start --recover) or read it on the host.
+# Project rule, as a note: NEVER flash over SWD – a chip-erase wipes the UF2 bootloader
+#   (fw/m1/Makefile:13-15, plichtenheft_fw_draft_log.md:538-542). This image has no SWD tools.
+#
+# Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
+# SHAs as the manifest names them; nrf's commit recorded and pinnable), the Zephyr SDK release
+# assets (sha256 against the release's own sha256.sum – that file comes over HTTPS from the same
+# release, so it protects against a broken download, not against a replaced release until
+# SDK_SUM_SHA256 is pinned); Python packages from PyPI (unpinned, no hashes; recorded by pip freeze).
+
+set -euo pipefail
+P=/opt/nrf
+NCS_TAG=v3.4.3
+NCS_COMMIT=""            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)
+NCS_URL=https://github.com/nrfconnect/sdk-nrf
+ZEPHYR_EXPECT=4.4        # VERSION_MAJOR.VERSION_MINOR of the workspace's zephyr/VERSION
+SDK_VERSION=1.0.1
+SDK_URL=https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v$SDK_VERSION
+SDK_SUM_SHA256=""        # empty: take the release's sha256.sum as published (BUILD-INFO records its sha256)
+SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
+REQ_FILES=(zephyr/scripts/requirements.txt nrf/scripts/requirements.txt)
+BOARD=xiao_ble
+APP_BASE=0x27000 UF2_FAMILY=0xADA52840 APP_END=0xED000 RAM_TOP=0x20040000
+GUARD_TEXT='west-ncs: WRONG UF2'
+TC_BIN=""                # set by build(): the folder of arm-zephyr-eabi-gcc (on the wrappers' PATH)
+
+# uf2_py – the UF2 checker (Python, no single quotes: it is embedded in the west-ncs wrapper).
+# Args: FILE BASE FAMILY END [SP]. Block layout as the project's vendored uf2conv.py writes it
+# (fw/vendor/uf2conv.py:120-160: 8 little-endian words magic0 magic1 flags addr size blockno
+# numblocks familyid, data, magic end at byte 508; flag 0x2000 = family ID present).
+uf2_py() {
+  cat <<'EOF'
+import struct, sys
+f = sys.argv[1]
+base, fam, end = (int(a, 0) for a in sys.argv[2:5])
+sp = int(sys.argv[5], 0) if len(sys.argv) > 5 else None
+def bad(m):
+    print(f + ": " + m)
+    sys.exit(1)
+try:
+    with open(f, "rb") as fh:
+        d = fh.read()
+except OSError as e:
+    bad("cannot read: " + str(e))
+if not d or len(d) % 512:
+    bad("size %d is not a non-zero multiple of 512" % len(d))
+lo, hi, first = None, 0, None
+for i in range(len(d) // 512):
+    b = d[i * 512:(i + 1) * 512]
+    m0, m1, fl, addr, size, no, num, fid = struct.unpack("<8I", b[:32])
+    me = struct.unpack("<I", b[508:512])[0]
+    if (m0, m1, me) != (0x0A324655, 0x9E5D5157, 0x0AB16F30):
+        bad("block %d: not a UF2 block (magic)" % i)
+    if not fl & 0x2000:
+        bad("block %d: no family ID (flag 0x2000 not set)" % i)
+    if fid != fam:
+        bad("block %d: family 0x%08X, expected 0x%08X" % (i, fid, fam))
+    if not 0 < size <= 476:
+        bad("block %d: payload size %d" % (i, size))
+    if first is None:
+        first = (addr, b[32:32 + size])
+    lo = addr if lo is None else min(lo, addr)
+    hi = max(hi, addr + size)
+if lo != base or first[0] != base:
+    bad("starts at 0x%X (first block 0x%X), expected 0x%X - a wrong base flashes and never runs" % (lo, first[0], base))
+if hi > end:
+    bad("ends at 0x%X, beyond 0x%X" % (hi, end))
+if len(first[1]) < 8:
+    bad("first block too short for a vector table")
+w0, w1 = struct.unpack("<2I", first[1][:8])
+if sp is not None and w0 != sp:
+    bad("initial SP 0x%08X, expected 0x%08X" % (w0, sp))
+if not 0x20000000 < w0 <= 0x20040000:
+    bad("initial SP 0x%08X not in RAM 0x20000000-0x20040000" % w0)
+if not (w1 & 1 and base <= (w1 & ~1) < end):
+    bad("reset vector 0x%08X is not a Thumb address in 0x%X-0x%X" % (w1, base, end))
+print("%s: start 0x%X, end 0x%X, %d blocks, family 0x%08X, SP 0x%08X, reset 0x%08X" % (f, lo, hi, len(d) // 512, fam, w0, w1))
+EOF
+}
+uf2_check() { /usr/bin/python3 -I -c "$(uf2_py)" "$@"; }
+
+ncs_env() {  # the run-time environment of both wrappers; TC_BIN: the arm-zephyr-eabi bin folder (build sets it)
+  cat <<EOF
+export ZEPHYR_BASE=$P/ncs/zephyr
+export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+export ZEPHYR_SDK_INSTALL_DIR=$SDK_DIR
+export VIRTUAL_ENV=$P/venv
+export PATH=$P/venv/bin${TC_BIN:+:$TC_BIN}:\$PATH
+export PYTHONDONTWRITEBYTECODE=1
+EOF
+}
+
+# west_ncs_run – the west-ncs wrapper's part after the env: any command but 'build' is exec'd;
+# 'build' runs, and on success every zephyr.uf2 below its build folder goes through the UF2 check
+# (exit 3 on a wrong one). The build folder: -d DIR, -dDIR, --build-dir DIR, --build-dir=DIR after
+# the command word; default ./build. Words after '--' (cmake args) are not parsed. -z/--zephyr-base
+# before the command take a value.
+west_ncs_run() {
+  printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
+  cat <<'EOF'
+_ncs_cmd="" _ncs_bdir=build _ncs_next=""
+for _ncs_a in "$@"; do
+  if [ -n "$_ncs_next" ]; then
+    [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
+    _ncs_next=""; continue
+  fi
+  [ "$_ncs_a" = -- ] && break
+  if [ -z "$_ncs_cmd" ]; then
+    case $_ncs_a in
+      -z|--zephyr-base) _ncs_next=skip ;;
+      -*) ;;
+      *) _ncs_cmd=$_ncs_a ;;
+    esac
+  elif [ "$_ncs_cmd" = build ]; then
+    case $_ncs_a in
+      -d|--build-dir) _ncs_next=d ;;
+      --build-dir=*) _ncs_bdir=${_ncs_a#--build-dir=} ;;
+      -d?*) _ncs_bdir=${_ncs_a#-d} ;;
+    esac
+  fi
+done
+[ "$_ncs_cmd" = build ] || exec west "$@"
+_ncs_rc=0; west "$@" || _ncs_rc=$?
+[ "$_ncs_rc" = 0 ] || exit "$_ncs_rc"
+if [ "${NRF_UF2_BASE:-}" = off ]; then echo "west-ncs: UF2 check skipped (NRF_UF2_BASE=off)" >&2; exit 0; fi
+_ncs_n=0
+while IFS= read -r -d '' _ncs_u; do
+  _ncs_n=$((_ncs_n + 1))
+  if _ncs_o=$(/usr/bin/python3 -I -c "$_ncs_uf2_src" "$_ncs_u" "${NRF_UF2_BASE:-0x27000}" "${NRF_UF2_FAMILY:-0xADA52840}" "${NRF_UF2_END:-0xED000}"); then
+    echo "west-ncs: UF2 ok – $_ncs_o" >&2
+  else
+    echo "west-ncs: WRONG UF2 – $_ncs_o" >&2
+    echo "west-ncs: do not flash it (the XIAO's app base is 0x27000, fw/TOOLCHAIN.md §1). Check the code partition (build/…/zephyr/zephyr.dts, .config CONFIG_FLASH_LOAD_OFFSET); a sysbuild build: try --no-sysbuild. NRF_UF2_BASE=off skips this check." >&2
+    exit 3
+  fi
+done < <(find "$_ncs_bdir" -name zephyr.uf2 -type f -print0 2>/dev/null)
+[ "$_ncs_n" -gt 0 ] || echo "west-ncs: no zephyr.uf2 below $_ncs_bdir (CONFIG_BUILD_OUTPUT_UF2=y?) – nothing checked" >&2
+exit 0
+EOF
+}
+
+# sum_pick SUMFILE WORD WORD – the one line of a sha256sum file whose file name ends in .tar.xz and
+# contains both words, printed as "HASH NAME"; status 1 (message on stderr) for none or several,
+# or a name/hash that is not plain. A leading '*' (binary mode) is dropped from the name.
+sum_pick() {
+  local out n
+  out=$(awk -v a="$2" -v b="$3" '{ n = $2; sub(/^\*/, "", n)
+          if (NF == 2 && n ~ /\.tar\.xz$/ && index(n, a) && index(n, b)) print $1 " " n }' "$1")
+  n=$(printf '%s' "$out" | grep -c . || true)
+  if [ "$n" != 1 ]; then
+    echo "nrf: $1 has $n .tar.xz assets with '$2' and '$3' (need exactly one)${out:+: ${out//$'\n'/, }}" >&2; return 1
+  fi
+  [[ $out =~ ^[0-9a-f]{64}\ [A-Za-z0-9._+-]+$ ]] || { echo "nrf: unexpected line in $1: $out" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+# zephyr_version FILE – "MAJOR.MINOR.PATCHLEVEL" from a zephyr VERSION file ('KEY = value' lines);
+# status 1 if a part is missing. ASSUMPTION (recalled): that format and those three keys.
+zephyr_version() {
+  awk -F'=' '{ k = $1; v = $2; gsub(/[[:space:]]/, "", k); gsub(/[[:space:]]/, "", v); x[k] = v }
+             END { if (x["VERSION_MAJOR"] == "" || x["VERSION_MINOR"] == "" || x["PATCHLEVEL"] == "") exit 1
+                   print x["VERSION_MAJOR"] "." x["VERSION_MINOR"] "." x["PATCHLEVEL"] }' "$1" 2>/dev/null
+}
+
+fail() { echo "nrf: $*" >&2; exit 1; }
+
+# selftest_files UF2CONV – the two selftest projects below $P
+selftest_files() {
+  local b=$P/selftest-bare z=$P/selftest-zephyr
+  mkdir -p "$b" "$z/src"
+  cat > "$b/app.ld" <<'EOF'
+/* nrf plugin selftest: the XIAO nRF52840 app slot above S140 7.3.0, as the project's
+   fw/m1/xiao_nrf52840_s140v7.ld:19-22. Not meant to be flashed. */
+MEMORY
+{
+  FLASH (rx)  : ORIGIN = 0x00027000, LENGTH = 0x000C6000
+  RAM   (rwx) : ORIGIN = 0x20006000, LENGTH = 0x0003A000
+}
+ENTRY(Reset_Handler)
+SECTIONS
+{
+  .text : { KEEP(*(.vectors)) *(.text*) *(.rodata*) . = ALIGN(4); } > FLASH
+  .data : AT (ADDR(.text) + SIZEOF(.text)) { . = ALIGN(4); _sdata = .; *(.data*) . = ALIGN(4); _edata = .; } > RAM
+  _sidata = LOADADDR(.data);
+  .bss (NOLOAD) : { . = ALIGN(4); _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; } > RAM
+  _estack = ORIGIN(RAM) + LENGTH(RAM);
+  /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) }
+}
+EOF
+  cat > "$b/startup.c" <<'EOF'
+/* nrf plugin selftest: two vector entries and the .data/.bss setup. No peripheral register is
+   touched. Not meant to be flashed. */
+#include <stdint.h>
+extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;
+int main(void);
+void Reset_Handler(void);
+__attribute__((section(".vectors"), used))
+const void *const g_vectors[] = { (const void *)&_estack, (const void *)Reset_Handler };
+void Reset_Handler(void)
+{
+    uint32_t *src = &_sidata;
+    for (uint32_t *dst = &_sdata; dst < &_edata;)
+        *dst++ = *src++;
+    for (uint32_t *dst = &_sbss; dst < &_ebss;)
+        *dst++ = 0;
+    main();
+    for (;;)
+        ;
+}
+EOF
+  cat > "$b/main.c" <<'EOF'
+#include <stdint.h>
+volatile uint32_t nrf_selftest_counter;
+int main(void)
+{
+    for (;;)
+        nrf_selftest_counter++;
+}
+EOF
+  # recipes start with '>' (.RECIPEPREFIX): no tabs to lose in this file
+  sed "s#@UF2CONV@#$1#" > "$b/Makefile" <<'EOF'
+# nrf plugin selftest – the project's fw/m1 flags (fw/m1/Makefile:68-80) and UF2 call (:150-151)
+CROSS      ?= arm-none-eabi-
+CC         := $(CROSS)gcc
+OBJCOPY    := $(CROSS)objcopy
+SIZE       := $(CROSS)size
+PYTHON     ?= /usr/bin/python3
+UF2CONV    ?= @UF2CONV@
+UF2_FAMILY := 0xADA52840
+APP_BASE   := 0x27000
+MAKEFLAGS  += --no-builtin-rules
+.RECIPEPREFIX = >
+CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Os -g3 -std=c11 -Wall -Wextra -Werror \
+           -ffreestanding -fno-common -fno-builtin -ffunction-sections -fdata-sections
+LDFLAGS := -T app.ld -nostdlib -Wl,--gc-sections
+all: build/selftest.uf2
+> $(SIZE) build/selftest.elf
+build:
+> mkdir -p $@
+build/selftest.elf: main.c startup.c app.ld Makefile | build
+> $(CC) $(CFLAGS) $(LDFLAGS) -o $@ main.c startup.c
+build/selftest.bin: build/selftest.elf
+> $(OBJCOPY) -O binary $< $@
+build/selftest.uf2: build/selftest.bin
+> $(PYTHON) $(UF2CONV) $< -b $(APP_BASE) -f $(UF2_FAMILY) -c -o $@
+EOF
+  cat > "$z/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(nrf_selftest)
+target_sources(app PRIVATE src/main.c)
+EOF
+  echo 'CONFIG_BUILD_OUTPUT_UF2=y' > "$z/prj.conf"
+  cat > "$z/src/main.c" <<'EOF'
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+int main(void)
+{
+    printk("nrf selftest\n");
+    return 0;
+}
+EOF
+}
+
+build() {
+  export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+  local arch sumsha min tc h n gcc head zv v uf2c built w
+  # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
+  mkdir -p "$P/bin" /tmp/dl
+  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  arch=$(uname -m)
+
+  # 1. Zephyr SDK: the release's sha256.sum, then the two assets it names, each checked
+  curl --proto =https --proto-redir =https -fsSL -o /tmp/dl/sha256.sum "$SDK_URL/sha256.sum" \
+    || fail "Zephyr SDK $SDK_VERSION: $SDK_URL/sha256.sum not downloadable (release or file missing?)"
+  sumsha=$(sha256sum /tmp/dl/sha256.sum | cut -d' ' -f1)
+  [ -z "$SDK_SUM_SHA256" ] || [ "$sumsha" = "$SDK_SUM_SHA256" ] \
+    || fail "Zephyr SDK $SDK_VERSION: sha256.sum is $sumsha, not SDK_SUM_SHA256 $SDK_SUM_SHA256 (release changed?)"
+  min=$(sum_pick /tmp/dl/sha256.sum "linux-$arch" minimal) || fail "Zephyr SDK $SDK_VERSION: no unique minimal bundle in sha256.sum"
+  tc=$(sum_pick /tmp/dl/sha256.sum "linux-$arch" arm-zephyr-eabi) || fail "Zephyr SDK $SDK_VERSION: no unique arm-zephyr-eabi toolchain in sha256.sum"
+  for w in "$min" "$tc"; do
+    h=${w%% *} n=${w#* }
+    curl --proto =https --proto-redir =https -fsSL -o "/tmp/dl/$n" "$SDK_URL/$n" || fail "Zephyr SDK: $SDK_URL/$n not downloadable"
+    echo "$h  /tmp/dl/$n" | sha256sum -c --quiet - || fail "Zephyr SDK: $n does not match its sha256.sum line ($h)"
+  done
+  tar -xf "/tmp/dl/${min#* }" -C "$P"
+  [ -d "$SDK_DIR" ] || fail "${min#* } did not unpack to $SDK_DIR (found: $(ls "$P" | tr '\n' ' '))"
+  tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR"
+  rm -f /tmp/dl/*.tar.xz
+  gcc=$(find "$SDK_DIR" -path '*/bin/arm-zephyr-eabi-gcc' \( -type f -o -type l \))
+  [ -n "$gcc" ] && [ "$(printf '%s\n' "$gcc" | wc -l)" = 1 ] || fail "no unique bin/arm-zephyr-eabi-gcc below $SDK_DIR: ${gcc:-none}"
+  TC_BIN=$(dirname "$gcc")
+  if [ -f "$SDK_DIR/sdk_version" ]; then
+    v=$(tr -d '[:space:]' < "$SDK_DIR/sdk_version")
+    [ "$v" = "$SDK_VERSION" ] || fail "$SDK_DIR/sdk_version says $v, not $SDK_VERSION"
+  fi
+
+  # 2. west in a venv, 3. the NCS workspace
+  python3 -m venv "$P/venv"
+  "$P/venv/bin/pip" install west
+  "$P/venv/bin/west" init -m "$NCS_URL" --mr "$NCS_TAG" "$P/ncs" || fail "west init of $NCS_URL at $NCS_TAG failed (tag missing?)"
+  ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
+  head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
+  [ -z "$NCS_COMMIT" ] || [ "$head" = "$NCS_COMMIT" ] || fail "$NCS_TAG is commit $head, not NCS_COMMIT $NCS_COMMIT"
+  zv=$(zephyr_version "$P/ncs/zephyr/VERSION") || fail "$P/ncs/zephyr/VERSION missing or not in the expected format"
+  [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT as relayed – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
+  if [ -f "$P/ncs/nrf/VERSION" ]; then
+    v=$(tr -d '[:space:]' < "$P/ncs/nrf/VERSION")
+    [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
+  fi
+  if [ -f "$P/ncs/zephyr/SDK_VERSION" ]; then
+    v=$(tr -d '[:space:]' < "$P/ncs/zephyr/SDK_VERSION")
+    [ "$v" = "$SDK_VERSION" ] || fail "this Zephyr names SDK $v (zephyr/SDK_VERSION), not $SDK_VERSION"
+  fi
+
+  # 4. the Python requirements of zephyr and nrf
+  local -a req=()
+  for w in "${REQ_FILES[@]}"; do [ -f "$P/ncs/$w" ] || fail "$P/ncs/$w missing"; req+=(-r "$P/ncs/$w"); done
+  "$P/venv/bin/pip" install "${req[@]}"
+
+  # 5. selftests (track 1 converts with the workspace's own uf2conv.py)
+  uf2c=$(find "$P/ncs/zephyr/scripts" -name uf2conv.py -type f)
+  [ -n "$uf2c" ] && [ "$(printf '%s\n' "$uf2c" | wc -l)" = 1 ] || fail "no unique uf2conv.py below $P/ncs/zephyr/scripts: ${uf2c:-none}"
+  selftest_files "$uf2c"
+
+  # 6. wrappers
+  { echo '#!/bin/bash'; echo 'set -e'; ncs_env; west_ncs_run; } > "$P/bin/west-ncs"
+  { echo '#!/bin/bash'; echo 'set -e'; ncs_env
+    echo '[ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }'
+    echo 'exec "$@"'; } > "$P/bin/ncs-env"
+  chmod 755 "$P/bin/west-ncs" "$P/bin/ncs-env"
+
+  # 7. BUILD-INFO
+  {
+    echo "nrf $NCS_TAG $head"
+    echo "zephyr $zv"
+    echo "zephyr-sdk $SDK_VERSION sha256.sum $sumsha"
+    echo "asset $min"
+    echo "asset $tc"
+    echo "arm-zephyr-eabi-gcc ${gcc#"$P"/}: $("$gcc" --version | head -1)"
+    echo "arm-none-eabi-gcc: $(arm-none-eabi-gcc --version 2>/dev/null | head -1 || true)"
+    for w in gcc-arm-none-eabi binutils-arm-none-eabi make cmake ninja-build device-tree-compiler python3; do
+      echo "deb $w $(dpkg-query -W -f '${Version}' "$w" 2>/dev/null || echo '?')"
+    done
+    echo "uf2conv $uf2c"
+    echo "built $built"
+    echo "--- west manifest --freeze"
+    ( cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze )
+    echo "--- pip freeze"
+    "$P/venv/bin/pip" freeze
+    echo "--- sizes"
+    du -sh "$SDK_DIR" "$P/ncs" "$P/venv"
+  } > "$P/BUILD-INFO"
+
+  # 8. nothing below $P may name the scratch folder (setup's image check looks for /tmp/h/ only)
+  local hits
+  hits=$(find -P "$P" -type f ! -path "$P/.plugin" -exec /bin/sh -c 'grep -IlF -- /tmp/dl "$@"; [ $? -le 1 ]' sh {} +) \
+    || fail "scanning $P for /tmp/dl failed"
+  [ -z "$hits" ] || fail "these files name the discarded /tmp/dl: $hits"
+}
+
+# judge_default RC CHECKS – verify's reading of the default (sysbuild) build: RC its status, CHECKS
+# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Status 1 = the UF2 check let a wrong
+# image pass (the wrapper is broken); else 0 with a text.
+judge_default() {
+  case $1 in
+    0) [[ $2 == *bad* ]] && { echo "rc 0 but a zephyr.uf2 fails the UF2 check – the wrapper's check missed it"; return 1; }
+       [[ $2 == *ok* ]] && { echo "builds, every zephyr.uf2 at 0x27000"; return 0; }
+       echo "builds, but no zephyr.uf2 found"; return 0 ;;
+    3) [[ $2 == *bad* ]] || { echo "the wrapper refused (exit 3) but every zephyr.uf2 passes the UF2 check"; return 1; }
+       echo "the wrapper refused a wrong UF2 (exit 3) – use --no-sysbuild"; return 0 ;;
+    *) echo "build failed (rc $1) – use --no-sysbuild"; return 0 ;;
+  esac
+}
+
+verify() {
+  # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
+  local rc out u checks=""
+  if curl -fsS --max-time 5 https://github.com >/dev/null 2>&1; then fail "verify: network reachable – the offline checks below would prove nothing"; fi
+  arm-none-eabi-gcc --version | head -1
+  make --version | head -1
+  cmake --version | head -1
+  ninja --version
+  dtc --version
+  west-ncs --version
+  ncs-env arm-zephyr-eabi-gcc --version | head -1
+  if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
+  [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
+  [[ $(head -1 "$P/BUILD-INFO") == "nrf $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
+  git -C "$P/ncs/zephyr" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/zephyr (safe.directory?)"
+  git -C "$P/ncs/nrf" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/nrf (safe.directory?)"
+  # 1. track 1: the project's flags, UF2 at 0x27000, SP = top of the RAM region
+  cp -r --no-preserve=mode "$P/selftest-bare" /work/bare
+  make -C /work/bare
+  uf2_check /work/bare/build/selftest.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" "$RAM_TOP" || fail "track 1: UF2 check failed"
+  rm -rf /work/bare
+  # 2. track 2 offline from outside the workspace (west finds it by ZEPHYR_BASE), --no-sysbuild: hard
+  cp -r --no-preserve=mode "$P/selftest-zephyr" /work/zs
+  ( cd /work && west-ncs list >/dev/null ) || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
+  ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs ) || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
+  uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" || fail "track 2: UF2 check failed"
+  echo "nrf verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
+  echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | tr -s ' \t' ' ' || echo 'not found')"
+  rm -rf /work/zb1
+  # 3. the default build (NCS: sysbuild) – reported, not required; a wrong image must be refused
+  rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
+  while IFS= read -r -d '' u; do
+    if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$APP_END"; then checks+=" ok"; else checks+=" bad"; fi
+  done < <(find /work/zb2 -name zephyr.uf2 -type f -print0 2>/dev/null)
+  out=$(judge_default "$rc" "$checks") || fail "default build: $out"
+  echo "nrf verify: default build: $out"
+  rm -rf /work/zs /work/zb2
+}
+
+case "${1-}" in
+  build|verify) "$1" ;;
+  *) exit 2 ;;
+esac
