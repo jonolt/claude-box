@@ -284,6 +284,8 @@ EOF
 cat >"$B/git" <<'EOF'
 #!/bin/bash
 echo "git $*" >>"$FAKEB/log"
+# FAKE_HEAD_AFTER: the commit once west update has run (its zephyr/VERSION exists)
+if [ "$3" = rev-parse ] && [ -n "${FAKE_HEAD_AFTER-}" ] && [ -f "$2/../zephyr/VERSION" ]; then echo "$FAKE_HEAD_AFTER"; exit 0; fi
 [ "$3" = rev-parse ] && echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
 EOF
 cat >"$B/python3" <<'EOF'
@@ -404,7 +406,15 @@ check "build: SDK_SUM_SHA256 pinned and the published file differs -> fails" "$T
 runbuild "$TMP/b5b" "SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1)"
 check "build: SDK_SUM_SHA256 pinned and equal -> rc 0" "$TMP/b5b" eval '[[ $brc == 0 ]]'
 runbuild "$TMP/b6" 'NCS_COMMIT=2222222222222222222222222222222222222222'
+cp "$B/log" "$TMP/b6.log"
 check "build: the tag at another commit than NCS_COMMIT -> fails" "$TMP/b6" eval '[[ $brc != 0 ]] && grep -qF "not NCS_COMMIT" "$TMP/b6"'
+check "build: the NCS_COMMIT check runs right after west init, before west update (finding 8)" "$TMP/b6.log" eval \
+  'grep -qF "west init " "$TMP/b6.log" && grep -qF "rev-parse HEAD" "$TMP/b6.log" && ! grep -qF "west update" "$TMP/b6.log"'
+runbuild "$TMP/b6c" "" FAKE_HEAD_AFTER=3333333333333333333333333333333333333333
+check "build: west update moves nrf away from the checked commit -> fails" "$TMP/b6c" eval '[[ $brc != 0 ]] && grep -qF "west update moved" "$TMP/b6c"'
+runbuild "$TMP/b6b" 'NCS_COMMIT=1111111111111111111111111111111111111111'
+check "build: NCS_COMMIT pinned and equal -> rc 0, BUILD-INFO line 1 names it" "$TMP/b6b" eval \
+  '[[ $brc == 0 && $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]]'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
 runbuild "$TMP/b8" "" FAKE_NRFV=3.4.2

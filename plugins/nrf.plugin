@@ -450,9 +450,11 @@ build() {
   python3 -m venv "$P/venv"
   "$P/venv/bin/pip" install west
   "$P/venv/bin/west" init -m "$NCS_URL" --mr "$NCS_TAG" "$P/ncs" || fail "west init of $NCS_URL at $NCS_TAG failed (tag missing?)"
-  ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
+  # the pin right after init, before the long 'west update' (NRF-4, finding 8)
   head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
   [ -z "$NCS_COMMIT" ] || [ "$head" = "$NCS_COMMIT" ] || fail "$NCS_TAG is commit $head, not NCS_COMMIT $NCS_COMMIT"
+  ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
+  [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
   zv=$(zephyr_version "$P/ncs/zephyr/VERSION") || fail "$P/ncs/zephyr/VERSION missing or not in the expected format"
   [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT as relayed – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
   if [ -f "$P/ncs/nrf/VERSION" ]; then
