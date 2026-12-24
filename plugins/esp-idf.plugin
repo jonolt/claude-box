@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: esp-idf
-# @version: 8
+# @version: 9
 # @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
 # @path: /opt/esp-idf/bin
 # @git-safe: /opt/esp-idf/idf
@@ -16,8 +16,12 @@
 #   mirror/    partial ESP Component Registry mirror (layout per idf-component-manager 3.1.3
 #              idf_component_manager/sync.py:94,112: components/<ns>/<name>.json + the archives at
 #              the paths that metadata names), synced with --resolution latest from the manifests of
-#              selftest/ and selftest-extra/ (each requirement: the latest version in its range;
-#              transitive ranges too, so a newer tinyusb or cmake_utilities may sit next to the pinned one)
+#              selftest/ and selftest-extra/ (each requirement: the latest version in its range,
+#              transitive ranges too). Strict: build and verify FAIL if the mirror holds any
+#              version that is not exactly its component's pin (all five components are pinned), so
+#              an upstream release inside a transitive range (e.g. a newer tinyusb) fails the next
+#              rebuild instead of entering the image unverified – deliberate: pins move only by a
+#              reviewed edit here
 #   selftest/        esp32s3 project: usb_device_uac + the SELFTEST_DEPS pins; prints
 #                    "selftest: alive N" once a second (serial tests read it without a reset)
 #   selftest-extra/  esp32s3 project: EXTRA_DEPS (mdns, esp_tinyusb); built by verify, never flashed
@@ -44,22 +48,28 @@
 #   solved against. A lock written outside the box names the default registry: offline it is not
 #   re-solved, and fetching a version the mirror lacks fails (likely with the "internet" text above)
 #   – gate G4, R2-opus.4/.7, from the 3.1.3 source, not measured. Regenerate the lock in the box:
-#   delete dependencies.lock, run 'idf reconfigure', commit the new lock. A box-made lock records
-#   http://127.0.0.1:9; if a locked version is missing it is re-solved against the mirror.
-# sdkconfig: 'idf menuconfig' refuses to run without a terminal (it would hang). sdkconfig.defaults
-#   is applied when sdkconfig is created; once sdkconfig exists, options it already sets are
-#   (recalled, not yet measured) not changed by the defaults – 'smoke' test 8 measures it (8a MEAS)
-#   and checks both routes: delete sdkconfig (or run 'idf set-target esp32s3' again), then
-#   'idf reconfigure' (8b, 8c). Or edit sdkconfig itself and reconfigure.
+#   delete dependencies.lock, run 'idf reconfigure', commit the new lock. Read from the source, not
+#   measured (smoke 10a/10b measure it): a box-made lock records http://127.0.0.1:9 and a locked
+#   version the mirror lacks is re-solved against the mirror (a hash mismatch may instead stop
+#   with InvalidComponentHashError, dependencies.py:254-268).
+#   After an image update that moved a pin, a project lock naming the old version is re-solved
+#   (changed) or breaks: check 'git diff dependencies.lock' after an image update.
+# sdkconfig: 'idf menuconfig' refuses to run without a terminal (it would hang). Put options in
+#   sdkconfig.defaults and run 'idf reconfigure': measured for the flash-size choice
+#   (CONFIG_ESPTOOLPY_FLASHSIZE_16MB) in an existing sdkconfig (D-59, smoke 8a "applied: yes";
+#   smoke 8a checks it on every run); other options not measured. Alternatives (smoke 8b, 8c):
+#   delete sdkconfig, or run 'idf set-target esp32s3' again, then 'idf reconfigure'; or edit
+#   sdkconfig itself.
+# Not checked without a terminal: idf gdb, idf openocd (and gdbgui) – run them under 'timeout N'.
 # Serial (session started with --serial; host build 4 test plan in 'smoke PORT'):
 #   flash:  idf -p /dev/ttyUSB0 flash            (works without a terminal, measured 2026-12-23)
 #   log:    timeout 30 idf -p /dev/ttyUSB0 monitor --no-reset </dev/null
 #           without a terminal idf monitor reads and prints but never exits (use timeout); by
-#           default it RESETS the chip on start, --no-reset keeps the running app (measured, D-50,
-#           and smoke 9e in 3 runs). The wrapper prints a one-line hint to stderr when monitor runs
+#           default it RESETS the chip on start, --no-reset keeps the running app: 0/3 resets
+#           (measured: D-50 + 2 smoke runs). The wrapper prints a one-line hint to stderr when monitor runs
 #           without a terminal.
-#   Measured on this DevKitC-1 (CP2102N), 2026-12-23: a pyserial open with dtr/rts=False set
-#           before open() reset the chip in 2/2 runs; 'idf monitor --no-reset' did not (0/3);
+#   Measured on this DevKitC-1 (CP2102N), 2026-12-23: a boot was observed on each of 2 pyserial
+#           opens with dtr/rts=False set before open() (D-59, D-60; D-62: cause not isolated); 'idf monitor --no-reset' did not (0/3, D-50 + 2 smoke runs);
 #           pyserial's default open: 1 run, no reset. Cause not yet measured
 #           (team/review-9c/MEASURE.md). Recalled, unverified: Linux asserts DTR+RTS on open and
 #           clearing them one by one may leave RTS alone asserted (EN low = reset).
@@ -75,13 +85,15 @@
 #   2. reinstall this file on the host as the reviewed copy setup reads (see README, "Image
 #      plugins"), then from that reviewed copy run: sudo claude-box-setup --plugins-only
 #   3. check the new BUILD-INFO (its dependencies.lock parts and the mirror file list).
-# Every '"==X"' pin must be in the mirror's metadata (build and verify fail otherwise).
+# Every '"==X"' pin must be in the mirror's metadata, and the mirror may hold nothing else (build
+# and verify fail otherwise: "upstream published <comp> <ver> – review and move the pin").
 # EXTRA_DEPS were "*" in v6 and are pinned since v7 to what host build 4 resolved (its log: the
 #   selftest-extra solve "Processing 3 dependencies": esp_tinyusb 3.0.1, mdns 1.16.1, idf 6.1.1 –
 #   no further registry component; the sync "Found 5 component version(s)", 5 new files: mdns
 #   1.16.1, esp_tinyusb 3.0.1, usb_device_uac 1.3.2, cmake_utilities 1.4.1, tinyusb 0.19.0~3).
-#   To move a pin: read 'version:' in BUILD-INFO's "--- selftest-extra/dependencies.lock" part
-#   after a build with "*", add any new namespace/name entry there as its own pinned line.
+#   To move a pin (also when a build fails with "upstream published …"): edit the "==X" here,
+#   pin any new namespace/name the solve lists as its own line, bump @version, rebuild, and check
+#   BUILD-INFO's dependencies.lock parts.
 # Observed, not explained (host build 4, the offline solve in verify): the main project's
 #   "Processing 6 dependencies" lists cmake_utilities 1.4.1 and tinyusb 0.19.0~3 twice each. Both
 #   are pinned direct dependencies AND dependencies of usb_device_uac. The download loop prints
@@ -106,7 +118,7 @@ IDF_TAG=v6.1.1
 IDF_COMMIT=051e4c4eb20346e043cdd47bc388fde75ff8af63   # v6.1.1 as host build 2 recorded it in BUILD-INFO;
                                                       # empty: take the tag as it is
 TARGET=esp32s3
-# Registry components of selftest/, pinned exactly (host builds 1-3 resolved these versions).
+# Registry components of selftest/, pinned exactly (host builds 1-4 resolved these versions).
 SELFTEST_DEPS=(
   'espressif/usb_device_uac: "==1.3.2"'
   'espressif/tinyusb: "==0.19.0~3"'
@@ -124,6 +136,7 @@ GUARD_TEXT='idf: menuconfig needs a terminal'
 HINT_TEXT='idf: monitor without a terminal'
 PROBE=claudebox/not_mirrored_probe      # a name that cannot be in the mirror (missing-dep tests)
 SMOKE_ROOT=/work                        # smoke writes only below $SMOKE_ROOT/esp-idf-smoke*
+SM_T_CFG=300 SM_T_BUILD=1800            # smoke's time limits (s) for offline set-target/reconfigure, build
 
 idf_tty_guard() {  # the idf wrapper's first lines. menuconfig without a terminal draws its
   # screen and blocks until killed (measured: 'idf menuconfig </dev/null' in a project hit the
@@ -137,7 +150,7 @@ for _idf_a in "$@"; do
     menuconfig)
       if ! { [ -t 0 ] && [ -t 1 ]; }; then
         echo "idf: menuconfig needs a terminal (stdin and stdout); without one it hangs – not started." >&2
-        echo "idf: put options in sdkconfig.defaults – applied only when sdkconfig is created: delete sdkconfig (or run 'idf set-target esp32s3' again), then 'idf reconfigure';" >&2
+        echo "idf: put options in sdkconfig.defaults and run 'idf reconfigure' (measured for the flash size: applied to an existing sdkconfig too); alternatively delete sdkconfig or run 'idf set-target esp32s3' again first;" >&2
         echo "idf: or edit sdkconfig itself and run 'idf reconfigure'; or run 'idf menuconfig' yourself in a real terminal." >&2
         exit 2
       fi ;;
@@ -145,7 +158,7 @@ for _idf_a in "$@"; do
   esac
 done
 if [ "$_idf_mon" = 1 ] && ! [ -t 0 ]; then
-  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip (DevKitC-1: pyserial with dtr/rts=False reset it 2/2)." >&2
+  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip (DevKitC-1: a boot was seen on each of 2 pyserial opens with dtr/rts=False)." >&2
 fi
 unset _idf_a _idf_mon
 EOF
@@ -214,6 +227,38 @@ check_pins() {
     mirror_has_version "$1" "$n" "$v" || { echo "$n $v"; miss=1; }
   done < <(pins)
   return "$miss"
+}
+
+# mirror_unpinned MIRROR – strict mirror: prints "ns/name version" for every version in the
+# metadata components/<ns>/<name>.json that is not exactly its component's pin (a component
+# without a pin: all its versions); status 1 if any. Unreadable metadata counts as "? unreadable".
+mirror_unpinned() {
+  /usr/bin/python3 -I -c '
+import glob, json, os, sys
+mirror, pins = sys.argv[1], {}
+for a in sys.argv[2:]:
+    n, v = a.split(" ", 1); pins.setdefault(n, set()).add(v)
+bad = []
+for f in sorted(glob.glob(os.path.join(mirror, "components", "*", "*.json"))):
+    name = os.path.basename(os.path.dirname(f)) + "/" + os.path.basename(f)[:-5]
+    try:
+        with open(f, encoding="utf-8") as fh:
+            vs = [v.get("version") for v in json.load(fh).get("versions", [])]
+    except Exception:
+        bad.append(name + " ? unreadable"); continue
+    bad += [name + " " + str(v) for v in vs if v not in pins.get(name, set())]
+print("\n".join(bad)) if bad else None
+sys.exit(1 if bad else 0)' "$1" "${@:2}"
+}
+
+# check_strict MIRROR – check_pins + mirror_unpinned; prints the failure text; status 1 if any
+check_strict() {
+  local miss extra pl=()
+  mapfile -t pl < <(pins)
+  miss=$(check_pins "$1"); extra=$(mirror_unpinned "$1" "${pl[@]}")
+  [ -z "$miss" ] || echo "pinned versions missing in the mirror: ${miss//$'\n'/, }"
+  [ -z "$extra" ] || echo "upstream published ${extra//$'\n'/, } (mirrored next to the pins) – review and move the pin"
+  [ -z "$miss$extra" ]
 }
 
 # judge_missing_dep RC OUTPUT – an offline reconfigure with the probe dependency must fail (not
@@ -370,7 +415,8 @@ build() {
 }
 
 # check_mirror LOCK… – hard failures: the mirror is empty or missing, a "==X" pin is not in the
-# mirror's metadata, or a text file below $P names the build's scratch folder /tmp/dl (emptied
+# mirror's metadata, the metadata holds a version that is not its component's pin (check_strict),
+# or a text file below $P names the build's scratch folder /tmp/dl (emptied
 # after the build; setup's image check looks for /tmp/h/ only). Warning only: a registry component
 # in a lock without metadata in the mirror – that part parses the lock with awk, and a parse slip
 # must not fail an hour-long build; verify's offline reconfigure (no lock, empty cache) is the
@@ -379,8 +425,7 @@ check_mirror() {
   local lock hits names n miss=() bad
   [ -n "$(find -P "$P/mirror" -mindepth 1 -type f -print -quit 2>/dev/null)" ] \
     || { echo "esp-idf: the component mirror $P/mirror is empty or missing" >&2; exit 1; }
-  bad=$(check_pins "$P/mirror") \
-    || { echo "esp-idf: pinned versions missing in $P/mirror/components/<ns>/<name>.json: ${bad//$'\n'/, }" >&2; exit 1; }
+  bad=$(check_strict "$P/mirror") || { echo "esp-idf: $P/mirror: ${bad//$'\n'/; }" >&2; exit 1; }
   # ASSUMPTION: dependencies.lock is YAML with a top-level 'dependencies:' map whose keys (indent
   # 2) are the components; registry components are 'namespace/name', 'idf' has no slash.
   local note="verify's offline reconfigure is the real check"
@@ -433,10 +478,10 @@ verify() {
   [ -s "$P/BUILD-INFO" ] || { echo "esp-idf: $P/BUILD-INFO is empty or missing" >&2; exit 1; }
   [ -n "$(find -P "$P/mirror" -mindepth 1 -type f -print -quit 2>/dev/null)" ] \
     || { echo "esp-idf: the component mirror $P/mirror is empty or missing" >&2; exit 1; }
-  bad=$(check_pins "$P/mirror") || { echo "esp-idf: pinned versions missing in the mirror: ${bad//$'\n'/, }" >&2; exit 1; }
+  bad=$(check_strict "$P/mirror") || { echo "esp-idf: $P/mirror: ${bad//$'\n'/; }" >&2; exit 1; }
   grep -qF espressif/usb_device_uac "$P/selftest/dependencies.lock" \
     || { echo "esp-idf: $P/selftest/dependencies.lock names no espressif/usb_device_uac" >&2; exit 1; }
-  sed -n '/^--- dependencies.lock$/,/^--- selftest-extra/p' "$P/BUILD-INFO" | grep -qF espressif/usb_device_uac \
+  grep -qF espressif/usb_device_uac < <(sed -n '/^--- dependencies.lock$/,/^--- selftest-extra/p' "$P/BUILD-INFO") \
     || { echo "esp-idf: BUILD-INFO's dependencies.lock part names no espressif/usb_device_uac" >&2; exit 1; }
   # /opt/esp-idf is read-only (chmod -R a-w): copies must be made writable, or set-target and
   # build cannot write sdkconfig, build/ and managed_components/
@@ -505,7 +550,8 @@ sm_judge() {  # sm_judge NAME CMD… – PASS/FAIL by CMD's status, its stdout a
 sm_sec() { echo "===== $1" >> "$SM_LOG"; }
 # sm_cap PORT SECONDS FILE [MODE] – pyserial read; the input buffer is dropped after open.
 # MODE default: pyserial's default open, DTR/RTS untouched (D-50 test 4: 1 run, no reset).
-# MODE off: DTR and RTS set False before open – v6's 9c; it reset the DevKitC-1 in 2/2 runs.
+# MODE off: DTR and RTS set False before open – v6's 9c; a boot was observed on each of 2 such
+#   opens of the DevKitC-1 (D-59, D-60; D-62: cause not isolated).
 #   Cause not yet measured (team/review-9c/MEASURE.md); a mechanism (open asserts DTR+RTS, they
 #   are cleared one by one) is recalled, unverified.
 sm_cap() {
@@ -543,12 +589,12 @@ smoke() {
 
   sm_sec "1 offline build"
   cp -r --no-preserve=mode "$P/selftest" t1
-  if (cd t1 && idf set-target "$TARGET" && idf build) >> "$SM_LOG" 2>&1 && [ -s t1/build/selftest.bin ]
+  if (cd t1 && timeout "$SM_T_CFG" idf set-target "$TARGET" && timeout "$SM_T_BUILD" idf build) >> "$SM_LOG" 2>&1 && [ -s t1/build/selftest.bin ]
   then sm_res PASS "1 offline build"; else sm_res FAIL "1 offline build" "build failed"; fi
 
   sm_sec "2 rebuild"
   s=$SECONDS
-  if (cd t1 && idf build) >> "$SM_LOG" 2>&1; then sm_res PASS "2 rebuild" "$((SECONDS - s)) s"; else sm_res FAIL "2 rebuild" "failed"; fi
+  if (cd t1 && timeout "$SM_T_BUILD" idf build) >> "$SM_LOG" 2>&1; then sm_res PASS "2 rebuild" "$((SECONDS - s)) s"; else sm_res FAIL "2 rebuild" "failed"; fi
 
   sm_sec "3 unmirrored dependency"
   cp -r --no-preserve=mode "$P/selftest" t2 && rm -f t2/dependencies.lock
@@ -571,14 +617,14 @@ smoke() {
   sm_judge "5 monitor hint" judge_hint "$err"
 
   sm_sec "6 tools and image"
-  if { idf --version && idf-esptool version && command -v picocom && sox --version \
+  if { timeout 120 idf --version && timeout 120 idf-esptool version && command -v picocom && sox --version \
        && python3 -c 'import numpy, serial'; } >> "$SM_LOG" 2>&1
   then sm_res PASS "6a tools"; else sm_res FAIL "6a tools" "idf/idf-esptool/picocom/sox/numpy/serial"; fi
   if touch "$P/x" 2>/dev/null; then sm_res FAIL "6b /opt read-only" "writable"; else sm_res PASS "6b /opt read-only"; fi
   c=$(head -1 "$P/BUILD-INFO" 2>/dev/null)
   if [[ $c == "esp-idf $IDF_TAG ${IDF_COMMIT:-}"* ]]; then sm_res PASS "6c BUILD-INFO commit" "$c"; else sm_res FAIL "6c BUILD-INFO commit" "$c"; fi
-  if out=$(check_pins "$P/mirror"); then sm_res PASS "6d mirror holds each pin" "$(pins | tr '\n' ' ')"
-  else sm_res FAIL "6d mirror holds each pin" "missing: ${out//$'\n'/, }"; fi
+  if out=$(check_strict "$P/mirror"); then sm_res PASS "6d mirror holds exactly the pins" "$(pins | tr '\n' ' ')"
+  else sm_res FAIL "6d mirror holds exactly the pins" "${out//$'\n'/; }"; fi
   if grep -qF espressif/usb_device_uac "$P/selftest/dependencies.lock" && grep -qF espressif/usb_device_uac "$P/BUILD-INFO"
   then sm_res PASS "6e locks name usb_device_uac"; else sm_res FAIL "6e locks name usb_device_uac" "selftest lock or BUILD-INFO"; fi
 
@@ -598,13 +644,17 @@ smoke() {
   (( SM_FAIL == 0 ))
 }
 
+# kconfig_has SYMBOL – SYMBOL (without CONFIG_) is defined by a Kconfig file of this IDF ($P/idf)
+kconfig_has() { grep -rqsE --include='Kconfig*' "^[[:space:]]*(menu)?config $1[[:space:]]*$" "$P/idf/components"; }
+
 smoke_variant() {  # smoke_variant DIR
-  local d=$1 l miss=""
+  local d=$1 l miss="" unk=""
   cp -r --no-preserve=mode "$P/selftest" "$d"
-  # ASSUMPTION: option names as given in the G4 brief (S-opus.3); CONFIG_PARTITION_TABLE_CUSTOM_FILENAME
-  # recalled (TODO: confirm in IDF Kconfig – the build fails loudly if the file is not found)
+  # option names as given in the G4 brief (S-opus.3); each is looked up in this IDF's Kconfig first
   printf '%s\n' CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y CONFIG_SPIRAM=y CONFIG_SPIRAM_MODE_OCT=y \
     CONFIG_PARTITION_TABLE_CUSTOM=y 'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"' > "$d/sdkconfig.defaults"
+  while read -r l; do l=${l%%=*}; kconfig_has "${l#CONFIG_}" || unk+=" $l"; done < "$d/sdkconfig.defaults"
+  if [ -n "$unk" ]; then sm_res MEAS "7 N16R8/Wi-Fi variant build" "not run – option unknown in $P/idf:$unk"; rm -rf "$d"; return; fi
   printf '%s\n' '# Name,   Type, SubType, Offset,  Size, Flags' \
     'nvs,      data, nvs,     0x9000,  0x6000,' \
     'phy_init, data, phy,     0xf000,  0x1000,' \
@@ -633,7 +683,7 @@ void app_main(void) {
     if (s >= 0) close(s);
 } /* app_main */
 EOF
-  if (cd "$d" && idf set-target "$TARGET" && idf build) >> "$SM_LOG" 2>&1 && [ -s "$d/build/selftest.bin" ]; then
+  if (cd "$d" && timeout "$SM_T_CFG" idf set-target "$TARGET" && timeout "$SM_T_BUILD" idf build) >> "$SM_LOG" 2>&1 && [ -s "$d/build/selftest.bin" ]; then
     while read -r l; do [ "$(sm_cfg "$d/sdkconfig" "$l")" = yes ] || miss+=" $l"; done < "$d/sdkconfig.defaults"
     if [ -z "$miss" ]; then sm_res PASS "7 N16R8/Wi-Fi variant build" "defaults applied, selftest.bin $(stat -c %s "$d/build/selftest.bin") bytes"
     else sm_res FAIL "7 N16R8/Wi-Fi variant build" "built, but sdkconfig lacks:$miss"; fi
@@ -643,19 +693,33 @@ EOF
   rm -rf "$d"
 }
 
-# lock_get FILE COMPONENT KEY – the value of "KEY:" inside COMPONENT's block of a dependencies.lock
-# lock_set FILE COMPONENT KEY VALUE – set it (in place). ASSUMPTION: lock layout as in host build
-# locks and idf-component-manager's tests/fixtures/locks/dependencies.lock (component keys at
-# indent 2 below 'dependencies:', their fields deeper).
+# lock_get FILE COMPONENT KEY – a field of COMPONENT's own entry in a dependencies.lock;
+# lock_set FILE COMPONENT KEY VALUE – set it (in place). KEY: version (the line at indent 4 right
+# under the component key) or registry_url (indent 6 under the component's own '    source:').
+# Never the entries of its nested 'dependencies:' list (SolvedComponent.dependencies,
+# idf_component_tools/manifest/models.py:961: '    - name: …' items whose version/registry_url
+# sit at indent 6; a sorted dump puts that list before version). Quotes around a value are
+# dropped by lock_get. ASSUMPTION: block YAML as in the host-build locks and the manager's
+# tests/fixtures/locks/dependencies.lock.
+lock_awk() {  # lock_awk get|set FILE COMPONENT KEY [VALUE]
+  awk -v mode="$1" -v c="  $3:" -v key="$4" -v val="${5-}" '
+    function out(line) { if (mode == "set") print line }
+    $0 == c { inb = 1; insrc = 0; out($0); next }
+    /^[^ ]/ || /^  [^ ]/ { inb = 0; insrc = 0 }
+    inb && /^    [^ ]/ { insrc = ($0 ~ /^    source:[[:space:]]*$/) }
+    inb && ((key == "version" && /^    version:/) || (key == "registry_url" && insrc && /^      registry_url:/)) {
+      if (mode == "get") { v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); gsub(/^["\047]|["\047][[:space:]]*$/, "", v); print v; exit }
+      match($0, /^ */); out(substr($0, 1, RLENGTH) key ": " val); next
+    }
+    { out($0) }' "$2"
+}
 lock_get() {
-  awk -v c="  $2:" -v k="$3:" '$0 == c { inb = 1; next } /^[^ ]/ || /^  [^ ]/ { inb = 0 }
-    inb && $1 == k { sub(/^[^:]*:[[:space:]]*/, ""); print; exit }' "$1"
+  case $3 in version|registry_url) lock_awk get "$1" "$2" "$3" ;; *) return 2 ;; esac
 }
 lock_set() {
   local t
-  t=$(awk -v c="  $2:" -v k="$3:" -v val="$4" '$0 == c { inb = 1; print; next } /^[^ ]/ || /^  [^ ]/ { inb = 0 }
-    inb && $1 == k { match($0, /^[[:space:]]*/); $0 = substr($0, 1, RLENGTH) k " " val } { print }' "$1") \
-    && printf '%s\n' "$t" > "$1"
+  case $3 in version|registry_url) ;; *) return 2 ;; esac
+  t=$(lock_awk set "$1" "$2" "$3" "$4") && printf '%s\n' "$t" > "$1"
 }
 
 # smoke_lock DIR – R2-opus.4: a committed lock that names a version the mirror lacks. A box-made
@@ -668,7 +732,7 @@ smoke_lock() {
   local d=$1 h=$1-home url k u rc out solve v last
   cp -r --no-preserve=mode "$P/selftest" "$d"
   rm -f "$d/dependencies.lock"; mkdir -p "$h"
-  (cd "$d" && HOME=$h idf set-target "$TARGET") >> "$SM_LOG" 2>&1
+  (cd "$d" && HOME=$h timeout "$SM_T_CFG" idf set-target "$TARGET") >> "$SM_LOG" 2>&1
   if [ "$(lock_get "$d/dependencies.lock" espressif/usb_device_uac version 2>/dev/null)" != 1.3.2 ]; then
     sm_res FAIL "10 edited lock" "the box-made lock has no usb_device_uac 1.3.2"; rm -rf "$d" "$h"; return
   fi
@@ -685,39 +749,54 @@ smoke_lock() {
     printf '%s\n' "$out" >> "$SM_LOG"
     solve=no; grep -qi 'solving dependencies' <<<"$out" && solve=yes
     v=$(lock_get "$d/dependencies.lock" espressif/usb_device_uac version 2>/dev/null)
-    last=$(grep -iE 'error|not found|cannot|failed' <<<"$out" | tail -1 | cut -c1-120)
+    # the manager's message first (Cannot establish / internet / not found / hash), else the
+    # last generic error line (often only the CMake trailer)
+    last=$(awk 'tolower($0) ~ /cannot establish|internet|not found|invalidcomponenthash/ { m = $0 }
+                tolower($0) ~ /error|failed/ { g = $0 }
+                END { print substr(m != "" ? m : g, 1, 120) }' <<<"$out")
     sm_res MEAS "10$k lock usb_device_uac 1.3.1, registry_url $u" "rc=$rc, re-solved: $solve, lock now: ${v:-?}, last error: ${last:--}"
   done
   rm -rf "$d" "$h"
 }
 
 smoke_defaults() {  # smoke_defaults DIR – does sdkconfig.defaults change an existing sdkconfig?
-  local d=$1 a b c
+  # 8a checks what the header and the menuconfig guard state (measured D-59 for the flash size):
+  # in an existing sdkconfig without 16MB, sdkconfig.defaults + 'idf reconfigure' sets it
+  local d=$1 a b c before
+  kconfig_has ESPTOOLPY_FLASHSIZE_16MB || { sm_res MEAS "8 sdkconfig.defaults" "not run – option unknown in $P/idf: CONFIG_ESPTOOLPY_FLASHSIZE_16MB"; return; }
   cp -r --no-preserve=mode "$P/selftest" "$d"
-  if ! (cd "$d" && idf set-target "$TARGET") >> "$SM_LOG" 2>&1 || [ ! -s "$d/sdkconfig" ]; then
+  if ! (cd "$d" && timeout "$SM_T_CFG" idf set-target "$TARGET") >> "$SM_LOG" 2>&1 || [ ! -s "$d/sdkconfig" ]; then
     sm_res FAIL "8 sdkconfig.defaults" "set-target wrote no sdkconfig"; rm -rf "$d"; return
   fi
+  before=$(sm_cfg "$d/sdkconfig" CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y)
   echo CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y > "$d/sdkconfig.defaults"
-  (cd "$d" && idf reconfigure) >> "$SM_LOG" 2>&1
+  (cd "$d" && timeout "$SM_T_CFG" idf reconfigure) >> "$SM_LOG" 2>&1
   a=$(sm_cfg "$d/sdkconfig" CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y)
-  sm_res MEAS "8a sdkconfig.defaults + reconfigure, sdkconfig exists" "applied: $a"
+  if [ "$before" = yes ]; then sm_res MEAS "8a defaults applied to an existing sdkconfig" "16MB already set before – not meaningful"
+  elif [ "$a" = yes ]; then sm_res PASS "8a defaults applied to an existing sdkconfig" "before: no, after reconfigure: yes (as the header and guard state)"
+  else sm_res FAIL "8a defaults applied to an existing sdkconfig" "before: no, after: no – the header and guard text are wrong"; fi
   rm -f "$d/sdkconfig"
-  (cd "$d" && idf reconfigure) >> "$SM_LOG" 2>&1
+  (cd "$d" && timeout "$SM_T_CFG" idf reconfigure) >> "$SM_LOG" 2>&1
   b=$(sm_cfg "$d/sdkconfig" CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y)
   if [ "$b" = yes ]; then sm_res PASS "8b delete sdkconfig + reconfigure applies the defaults"
   else sm_res FAIL "8b delete sdkconfig + reconfigure applies the defaults" "not applied – fix the guard hint"; fi
-  # ASSUMPTION: CONFIG_ESPTOOLPY_FLASHSIZE_8MB exists like _16MB (recalled; TODO: confirm in Kconfig)
-  echo CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y > "$d/sdkconfig.defaults"
-  (cd "$d" && idf set-target "$TARGET") >> "$SM_LOG" 2>&1
-  c=$(sm_cfg "$d/sdkconfig" CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y)
-  if [ "$c" = yes ]; then sm_res PASS "8c set-target again applies the defaults"
-  else sm_res FAIL "8c set-target again applies the defaults" "not applied – fix the guard hint"; fi
+  if kconfig_has ESPTOOLPY_FLASHSIZE_8MB; then
+    echo CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y > "$d/sdkconfig.defaults"
+    (cd "$d" && timeout "$SM_T_CFG" idf set-target "$TARGET") >> "$SM_LOG" 2>&1
+    c=$(sm_cfg "$d/sdkconfig" CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y)
+    if [ "$c" = yes ]; then sm_res PASS "8c set-target again applies the defaults"
+    else sm_res FAIL "8c set-target again applies the defaults" "not applied – fix the guard hint"; fi
+  else
+    sm_res MEAS "8c set-target again applies the defaults" "not run – option unknown in $P/idf: CONFIG_ESPTOOLPY_FLASHSIZE_8MB"
+  fi
   rm -rf "$d"
 }
 
 # hb_first FILE / hb_last FILE – the first / last heartbeat number N in a capture (empty if none)
-hb_first() { sed -n 's/.*selftest: alive \([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
-hb_last() { sed -n 's/.*selftest: alive \([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -1; }
+hb_first() { awk 'match($0, /selftest: alive [0-9]+/) { print substr($0, RSTART + 16, RLENGTH - 16); exit }' "$1" 2>/dev/null; }
+hb_last() { awk 'match($0, /selftest: alive [0-9]+/) { n = substr($0, RSTART + 16, RLENGTH - 16) } END { if (n != "") print n }' "$1" 2>/dev/null; }
+# hb_monotonic FILE – "yes" if every heartbeat N is larger than the one before (no restart)
+hb_monotonic() { awk 'match($0, /selftest: alive [0-9]+/) { n = substr($0, RSTART + 16, RLENGTH - 16) + 0; if (seen && n <= p) bad = 1; p = n; seen = 1 } END { print (bad ? "no" : "yes") }' "$1" 2>/dev/null; }
 # judge_continuity REF GAP FIRST – did the heartbeat go on across a new open? REF: the last N of
 # the previous capture, GAP: seconds between its end and the new open, FIRST: the new capture's
 # first N. continued: REF < FIRST <= REF+GAP+3; restarted: FIRST <= REF (the app rebooted);
@@ -728,6 +807,17 @@ judge_continuity() {
   elif (( $3 <= $1 + $2 + 3 )); then echo continued
   else echo jumped; fi
 }
+# judge_9e RC BOOTS HEARTBEATS CONTINUITY MONOTONIC – idf monitor --no-reset under timeout 10:
+# PASS only if it ran until the timeout (rc 124), printed >= 1 heartbeat, no boot, no restart
+# within the capture and (with --flash; else CONTINUITY "n/a") the heartbeat continued from the flash
+judge_9e() {
+  [ "$1" = 124 ] || { echo "exited early (rc=$1, expected 124)"; return 1; }
+  (( $3 >= 1 )) || { echo "NO DATA (no heartbeat line; app or port problem)"; return 1; }
+  [ "$2" = 0 ] && [ "$5" = yes ] || { echo "restarted (boots $2, N increasing: $5)"; return 1; }
+  case $4 in continued|n/a) ;; *) echo "heartbeat $4 against the flash time"; return 1 ;; esac
+  echo "rc=124, $3 heartbeat lines, no boot, N increasing, continuity $4"
+}
+
 # sm_capture_res NAME FILE RC REF GAP – the MEAS line of a pyserial capture; FAIL on a capture
 # error or NO DATA (no line at all: port or app problem, e.g. the chip in download mode)
 sm_capture_res() {
@@ -741,9 +831,9 @@ sm_capture_res() {
 # smoke_serial PORT FLASH PROJECT RESETTEST – PROJECT: the built selftest copy. Order: the
 # reset-free reader first (idf monitor --no-reset, 0/3 resets measured), its last heartbeat N is
 # the reference for the pyserial default-open capture (9c, MEAS until team/review-9c/MEASURE.md is
-# done); 9c' (dtr/rts False before open, it reset the board 2/2) only with --reset-test.
+# done); 9c' (dtr/rts False before open: a boot on each of 2 opens) only with --reset-test.
 smoke_serial() {
-  local port=$1 flash=$2 t=$3 rtest=${4:-0} rc s b h ref tend gap
+  local port=$1 flash=$2 t=$3 rtest=${4:-0} rc s b h ref tend gap tflash=0 tstart cont r0
   sm_sec "9 serial $port"
   if [ -c "$port" ] && [ -r "$port" ] && [ -w "$port" ]; then sm_res PASS "9a port $port read/write"
   else sm_res FAIL "9a port $port" "missing or no access: $(ls -l "$port" 2>&1)"; return; fi
@@ -756,17 +846,24 @@ smoke_serial() {
       124) sm_res FAIL "9b flash" "hung (timeout 180 s)"; return ;;
       *) sm_res FAIL "9b flash" "rc=$rc"; return ;;
     esac
+    tflash=$SECONDS
     sleep 3                                   # let the app boot after the flash's own reset
   else
     sm_res SKIP "9b flash" "no --flash: the chip keeps its firmware"
   fi
-  rc=0
+  rc=0; tstart=$SECONDS
   (cd "$t" && timeout 10 idf -p "$port" monitor --no-reset </dev/null) > "$t/mon.txt" 2>&1 || rc=$?
   tend=$SECONDS
   cat "$t/mon.txt" >> "$SM_LOG"
   b=$(count_banners "$t/mon.txt"); h=$(count_heartbeat "$t/mon.txt"); ref=$(hb_last "$t/mon.txt")
-  if [ "$rc" != 124 ] && [ "$rc" != 0 ]; then sm_res FAIL "9e monitor --no-reset" "rc=$rc (expected 124: runs until the timeout): $(tail -1 "$t/mon.txt" | cut -c1-80)"
-  elif [ "$b" = 0 ]; then sm_res PASS "9e monitor --no-reset, no boot banner" "rc=$rc, N ${ref:-none}"; else sm_res FAIL "9e monitor --no-reset" "boots $b (rc=$rc)"; fi
+  cont=n/a
+  if (( flash )); then
+    # since the flash the app counts ~1/s: at the monitor's start N >= (start - flash) - 3, and no
+    # N of the capture exceeds (end - flash) + 3
+    r0=$(( tstart - tflash - 3 )); (( r0 >= 0 )) || r0=0
+    cont=$(judge_continuity "$r0" "$(( tend - tflash - r0 ))" "$(hb_first "$t/mon.txt")")
+  fi
+  sm_judge "9e monitor --no-reset" judge_9e "$rc" "$b" "$h" "$cont" "$(hb_monotonic "$t/mon.txt")"
   if (( flash )); then
     if (( h >= 5 )); then sm_res PASS "9f heartbeat via monitor" "$h lines"; else sm_res FAIL "9f heartbeat via monitor" "$h lines (expected >= 5)"; fi
   else
@@ -781,7 +878,7 @@ smoke_serial() {
   else
     sm_res MEAS "9d heartbeat via pyserial" "$h lines (only the v6+ selftest prints them)"
   fi
-  if (( rtest )); then  # resets a running app (2/2 measured): only on request, last
+  if (( rtest )); then  # a boot was seen on each of 2 such opens: only on request, last
     ref=$(hb_last "$t/cap.txt"); rc=0           # opened right after 9c: gap ~1 s
     sm_cap "$port" 5 "$t/cap-off.txt" off || rc=$?; cat "$t/cap-off.txt" >> "$SM_LOG"
     sm_capture_res "9c' pyserial dtr/rts False before open, 5 s (--reset-test)" "$t/cap-off.txt" "$rc" "$ref" 1

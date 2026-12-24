@@ -43,18 +43,19 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 PFUNCS=(idf_tty_guard dep_name dep_spec pins mirror_has_version check_pins judge_missing_dep judge_guard
         judge_hint count_banners count_heartbeat sm_res sm_judge sm_sec sm_cap sm_cfg smoke smoke_variant
         smoke_defaults smoke_serial lock_get lock_set smoke_lock
-        hb_first hb_last judge_continuity sm_capture_res)
+        hb_first hb_last judge_continuity sm_capture_res lock_awk mirror_unpinned check_strict kconfig_has
+        hb_monotonic judge_9e)
 for f in "${PFUNCS[@]}"; do
   extract "$PLUGIN" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("plugin:$f"); cat "$TMP/fn" >>"$TMP/plugin.sh"
 done
 for a in SELFTEST_DEPS EXTRA_DEPS; do arr "$PLUGIN" "$a" >"$TMP/fn"; [[ -s $TMP/fn ]] || missing+=("plugin:$a"); cat "$TMP/fn" >>"$TMP/plugin.sh"; done
-for v in IDF_TAG IDF_COMMIT TARGET GUARD_TEXT HINT_TEXT PROBE; do var "$PLUGIN" "$v" >>"$TMP/plugin.sh" || missing+=("plugin:$v"); done
+for v in IDF_TAG IDF_COMMIT TARGET GUARD_TEXT HINT_TEXT PROBE SM_T_CFG; do var "$PLUGIN" "$v" >>"$TMP/plugin.sh" || missing+=("plugin:$v"); done
 if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exit 1; fi
 
 hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" esp-idf \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${#P_APT[@]}" ) >"$TMP/hdr" 2>&1; }
-check "header: setup's parse_plugin accepts it, @version 8, @path, @git-safe" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=8 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
+check "header: setup's parse_plugin accepts it, @version 9, @path, @git-safe" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=9 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
 
 source "$TMP/plugin.sh"
 
@@ -136,15 +137,41 @@ check "judge_hint: no hint -> fail" - eval '! judge_hint "No esp32s3 device foun
 printf 'ESP-ROM:esp32s3-20210327\nrst:0x1 (POWERON)\nselftest: alive 1\nselftest: alive 2\nselftest: alive\n' >"$TMP/cap"
 check "count_banners: one boot (ESP-ROM + rst lines) = 1; count_heartbeat" - eval '[[ $(count_banners "$TMP/cap") == 1 && $(count_heartbeat "$TMP/cap") == 2 && $(count_banners /nonexistent) == 0 ]]'
 
+# a real lock entry (SolvedComponent, models.py:961): a nested 'dependencies:' list with
+# name/registry_url/require/version entries, sorted before the component's own version
 L=$TMP/lock; printf '%s\n' dependencies: '  espressif/tinyusb:' '    source:' '      registry_url: http://127.0.0.1:9' \
-  '      type: service' '    version: 0.19.0~3' '  espressif/usb_device_uac:' '    component_hash: abc' '    source:' \
-  '      registry_url: http://127.0.0.1:9' '      type: service' '    version: 1.3.2' '  idf:' '    version: 6.1.1' 'target: esp32s3' >"$L"
+  '      type: service' '    version: 0.19.0~3' '  espressif/usb_device_uac:' '    component_hash: abc' '    dependencies:' \
+  '    - name: espressif/cmake_utilities' '      registry_url: https://components.espressif.com' '      require: private' \
+  "      version: '*'" '    - name: espressif/tinyusb' '      registry_url: https://components.espressif.com' '      require: public' \
+  "      version: '>=0.15.0~10'" '    - name: idf' '      require: private' "      version: '>=5.0'" '    source:' \
+  '      registry_url: http://127.0.0.1:9' '      type: service' '    targets:' '    - esp32s3' '    version: 1.3.2' '  idf:' '    source:' \
+  '      type: idf' '    version: 6.1.1' 'direct_dependencies:' '- espressif/usb_device_uac' 'target: esp32s3' >"$L"
 check "lock_get: version and nested registry_url of one component" - eval \
   '[[ $(lock_get "$L" espressif/usb_device_uac version) == 1.3.2 && $(lock_get "$L" espressif/usb_device_uac registry_url) == http://127.0.0.1:9 && -z $(lock_get "$L" espressif/nope version) ]]'
 cp "$L" "$L.orig"; lock_set "$L" espressif/usb_device_uac version 1.3.1; lock_set "$L" espressif/usb_device_uac registry_url https://components.espressif.com
-check "lock_set: changes only that component's lines, indentation kept" "$L" eval \
+check "lock_set: changes only that component's own two lines (nested dependencies untouched), indentation kept" "$L" eval \
   '[[ $(diff "$L.orig" "$L" | grep -c "^[<>]") == 4 ]] && grep -qxF "    version: 1.3.1" "$L" && grep -qxF "      registry_url: https://components.espressif.com" "$L" \
-   && [[ $(lock_get "$L" espressif/tinyusb version) == 0.19.0~3 && $(lock_get "$L" espressif/tinyusb registry_url) == http://127.0.0.1:9 ]]'
+   && [[ $(lock_get "$L" espressif/tinyusb version) == 0.19.0~3 && $(lock_get "$L" espressif/tinyusb registry_url) == http://127.0.0.1:9 ]] \
+   && grep -qxF "      version: '"'"'>=0.15.0~10'"'"'" "$L" && [[ $(grep -c "registry_url: https://components.espressif.com" "$L") == 3 ]]'
+check "lock_get/lock_set: other keys refused" - eval '! lock_get "$L" espressif/usb_device_uac component_hash && ! lock_set "$L" espressif/usb_device_uac require x'
+printf '%s\n' dependencies: '  espressif/x:' "    version: '1.0.0'" >"$TMP/lq"
+check "lock_get: quotes dropped" - eval '[[ $(lock_get "$TMP/lq" espressif/x version) == 1.0.0 ]]'
+mkdir -p "$TMP/mu/components/espressif"
+mj a 1.0.0 >"$TMP/mu/components/espressif/a.json"; mj b 2.0.0 2.1.0 >"$TMP/mu/components/espressif/b.json"; mj c 1.0.0 >"$TMP/mu/components/espressif/c.json"
+mkdir -p "$TMP/mu/components/espressif/b/2.0.0"; echo '{}' >"$TMP/mu/components/espressif/b/2.0.0/CHECKSUMS.json"
+o=$(mirror_unpinned "$TMP/mu" "espressif/a 1.0.0" "espressif/b 2.0.0"); r=$?
+check "mirror_unpinned: a version next to the pin and an unpinned component -> both listed, status 1 (CHECKSUMS ignored)" - eval \
+  '[[ $r == 1 && $o == "espressif/b 2.1.0"$'"'"'\n'"'"'"espressif/c 1.0.0" ]]'
+check "mirror_unpinned: exactly the pins -> 0" - mirror_unpinned "$TMP/mu" "espressif/a 1.0.0" "espressif/b 2.0.0" "espressif/b 2.1.0" "espressif/c 1.0.0"
+check "check_strict: names 'upstream published' and the missing pins" - eval \
+  'o=$(check_strict "$TMP/mu"); [[ $? == 1 && $o == *"pinned versions missing in the mirror: espressif/usb_device_uac 1.3.2"* && $o == *"upstream published espressif/a 1.0.0"*"review and move the pin" ]]'
+printf '%s\n' 'selftest: alive 5' 'selftest: alive 6' 'selftest: alive 1' >"$TMP/hbr"; : >"$TMP/empty1"; printf '%s\n' 'selftest: alive 7' 'x' 'selftest: alive 8' >"$TMP/hbi"
+check "hb_monotonic: increasing yes, restart no, empty yes" - eval '[[ $(hb_monotonic "$TMP/hbi") == yes && $(hb_monotonic "$TMP/hbr") == no && $(hb_monotonic "$TMP/empty1") == yes ]]'
+j9() { judge_9e "$@" >/dev/null; }
+check "judge_9e: PASS only rc 124 + heartbeat + no boot + increasing + continuity" - eval \
+  'j9 124 0 5 n/a yes && j9 124 0 5 continued yes && ! j9 0 0 5 n/a yes && ! j9 124 0 0 n/a yes && ! j9 124 1 5 n/a yes \
+   && ! j9 124 0 5 n/a no && ! j9 124 0 5 restarted yes && ! j9 124 0 5 jumped yes && ! j9 124 0 5 unknown yes'
+check "judge_9e: failure texts" - eval '[[ $(judge_9e 0 0 5 n/a yes) == "exited early"* && $(judge_9e 124 0 0 n/a yes) == "NO DATA"* && $(judge_9e 124 1 5 n/a yes) == "restarted"* ]]'
 
 printf '%s\n' 'selftest: alive 41' 'x' 'selftest: alive 42' 'selftest: alive 43' >"$TMP/hb"
 check "hb_first / hb_last; none -> empty" - eval '[[ $(hb_first "$TMP/hb") == 41 && $(hb_last "$TMP/hb") == 43 && -z $(hb_first "$TMP/w1") ]]'
@@ -165,11 +192,12 @@ check "sm_capture_res: capture error -> FAIL" - eval '[[ $o4 == "FAIL 9c x – c
 
 # ---- 4. a whole smoke run against fakes
 F=$TMP/fake; mkdir -p "$F"
-# fake idf.py: set-target/reconfigure write sdkconfig (defaults applied only when sdkconfig is new,
-# FAKE_DEFAULTS_EXISTING=1: always), build writes build/selftest.bin, the probe fails 'not found'
+# fake idf.py: set-target/reconfigure write sdkconfig (defaults applied also to an existing one, as
+# measured in D-59; FAKE_DEFAULTS_EXISTING=0: only when sdkconfig is new), build writes build/selftest.bin, the probe fails 'not found'
 cat >"$F/idf.py" <<'EOF'
 #!/bin/bash
-mklock() { printf '%s\n' dependencies: '  espressif/usb_device_uac:' '    source:' '      registry_url: http://127.0.0.1:9' \
+mklock() { printf '%s\n' dependencies: '  espressif/usb_device_uac:' '    dependencies:' '    - name: espressif/tinyusb' \
+  '      registry_url: https://components.espressif.com' "      version: '>=0.15.0'" '    source:' '      registry_url: http://127.0.0.1:9' \
   '      type: service' '    version: 1.3.2' '  idf:' '    version: 6.1.1' 'target: esp32s3' > dependencies.lock; }
 mkcfg() { { echo "# fake"; echo "CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y"; [ -f sdkconfig.defaults ] && cat sdkconfig.defaults; } > sdkconfig; }
 for a in "$@"; do case $a in
@@ -177,8 +205,9 @@ for a in "$@"; do case $a in
   set-target) mkcfg; [ -f dependencies.lock ] || mklock ;;
   reconfigure)
     if [ -f dependencies.lock ] && grep -qx '    version: 1.3.1' dependencies.lock; then
-      if grep -q 'registry_url: http://127.0.0.1:9' dependencies.lock; then echo "NOTE: solving dependencies."; mklock; exit 0; fi
-      echo "ERROR: Cannot establish a connection to the component registry. Are you connected to the internet?" >&2; exit 2
+      if grep -qx '      registry_url: http://127.0.0.1:9' dependencies.lock; then echo "NOTE: solving dependencies."; mklock; exit 0; fi
+      echo "ERROR: Cannot establish a connection to the component registry. Are you connected to the internet?" >&2
+      echo "CMake Error at /opt/esp-idf/idf/tools/cmake/build.cmake:600 (message): failed" >&2; exit 2
     fi
     if grep -q not_mirrored_probe main/idf_component.yml 2>/dev/null; then
       case ${FAKE_MODE-} in
@@ -187,7 +216,7 @@ for a in "$@"; do case $a in
       esac
       exit 2
     fi
-    if [ ! -f sdkconfig ] || [ "${FAKE_DEFAULTS_EXISTING-}" = 1 ]; then mkcfg; fi ;;
+    if [ ! -f sdkconfig ] || [ "${FAKE_DEFAULTS_EXISTING-1}" = 1 ]; then mkcfg; fi ;;
   build) [ "${FAKE_MODE-}" = nobuild ] && exit 1; [ -f sdkconfig ] || mkcfg; mkdir -p build; echo bin > build/selftest.bin ;;
   menuconfig) exit 0 ;;
   monitor) exit 1 ;;
@@ -206,34 +235,54 @@ mj usb_device_uac 1.3.2 >"$OPT/mirror/components/espressif/usb_device_uac.json"
 mj tinyusb 0.19.0~3 >"$OPT/mirror/components/espressif/tinyusb.json"
 mj cmake_utilities 1.4.1 >"$OPT/mirror/components/espressif/cmake_utilities.json"
 mj mdns 1.16.1 >"$OPT/mirror/components/espressif/mdns.json"; mj esp_tinyusb 3.0.1 >"$OPT/mirror/components/espressif/esp_tinyusb.json"
-chmod -R a-w "$OPT"
+mkdir -p "$OPT/idf/components/esptool_py" "$OPT/idf/components/esp_psram" "$OPT/idf/components/partition_table"
+printf '%s\n' 'choice ESPTOOLPY_FLASHSIZE' '    config ESPTOOLPY_FLASHSIZE_8MB' '        bool "8 MB"' '    config ESPTOOLPY_FLASHSIZE_16MB' \
+  '        bool "16 MB"' 'endchoice' >"$OPT/idf/components/esptool_py/Kconfig.projbuild"
+printf '%s\n' 'menuconfig SPIRAM' '    bool "PSRAM"' 'config SPIRAM_MODE_OCT' '    bool "oct"' >"$OPT/idf/components/esp_psram/Kconfig"
+printf '%s\n' 'config PARTITION_TABLE_CUSTOM' '    bool "c"' 'config PARTITION_TABLE_CUSTOM_FILENAME' '    string "f"' \
+  >"$OPT/idf/components/partition_table/Kconfig.projbuild"
+OPTK=$TMP/opt-nokconfig; cp -r "$OPT" "$OPTK"; mv "$OPTK/idf/components/esptool_py/Kconfig.projbuild" "$OPTK/idf/components/esptool_py/unused.txt"
+printf '%s\n' 'config ESPTOOLPY_FLASHSIZE_16MB' >"$OPTK/idf/components/esptool_py/Kconfig"
+chmod -R a-w "$OPT" "$OPTK"
 WK=$TMP/work; mkdir -p "$WK"; echo keep >"$WK/project-file"
 runsmoke() {  # runsmoke OUT ENV… [-- ARGS…]
   local o=$1; shift; local -a e=() a=()
   while (( $# )) && [[ $1 != -- ]]; do e+=("$1"); shift; done; [[ ${1-} == -- ]] && shift; a=("$@")
   ( cd "$WK" && env "${e[@]}" PATH="$F:$PATH" bash -c 'set -euo pipefail; source "$1"; P=$2 SMOKE_ROOT=$3; shift 3; smoke "$@"' \
-      sm "$TMP/plugin.sh" "$OPT" "$WK" "${a[@]}" ) >"$o" 2>&1 </dev/null
+      sm "$TMP/plugin.sh" "${SMOKE_OPT:-$OPT}" "$WK" "${a[@]}" ) >"$o" 2>&1 </dev/null
   src=$?
 }
 runsmoke "$TMP/s1" FAKE_MODE=
 check "smoke (fakes ok): rc 0, SUMMARY 0 failed, no FAIL line" "$TMP/s1" eval \
   '[[ $src == 0 ]] && grep -qE "^SUMMARY: [0-9]+ passed, 0 failed" "$TMP/s1" && ! grep -q "^FAIL" "$TMP/s1"'
 for t in "1 offline build" "2 rebuild" "3 unmirrored dependency" "4 menuconfig refused" "5 monitor hint" "6a tools" \
-         "6b /opt read-only" "6c BUILD-INFO commit" "6d mirror holds each pin" "6e locks name usb_device_uac" \
-         "7 N16R8/Wi-Fi variant build" "8b delete sdkconfig" "8c set-target again"; do
+         "6b /opt read-only" "6c BUILD-INFO commit" "6d mirror holds exactly the pins" "6e locks name usb_device_uac" \
+         "7 N16R8/Wi-Fi variant build" "8a defaults applied to an existing sdkconfig" "8b delete sdkconfig" "8c set-target again"; do
   check "smoke (fakes ok): PASS $t" "$TMP/s1" grep -qF "PASS $t" "$TMP/s1"
 done
 check "smoke (fakes ok): MEAS 10a box lock re-solves, 10b default-registry lock fails" "$TMP/s1" eval \
   'grep -qxF "MEAS 10a lock usb_device_uac 1.3.1, registry_url http://127.0.0.1:9 – rc=0, re-solved: yes, lock now: 1.3.2, last error: -" "$TMP/s1" \
    && grep -qF "MEAS 10b lock usb_device_uac 1.3.1, registry_url https://components.espressif.com – rc=2, re-solved: no, lock now: 1.3.1, last error: ERROR: Cannot establish" "$TMP/s1"'
-check "smoke (fakes ok): MEAS 8a applied: no (fake keeps an existing sdkconfig)" "$TMP/s1" grep -qF "MEAS 8a sdkconfig.defaults + reconfigure, sdkconfig exists – applied: no" "$TMP/s1"
+check "smoke (fakes ok): 10b last error is the manager's message, not the CMake trailer" "$TMP/s1" eval '! grep -q "^MEAS 10b.*CMake Error" "$TMP/s1"'
+check "smoke (fakes ok): PASS 8a names before no / after yes" "$TMP/s1" grep -qF "PASS 8a defaults applied to an existing sdkconfig – before: no, after reconfigure: yes" "$TMP/s1"
 check "smoke: SKIP 9 serial without a PORT" "$TMP/s1" grep -qF "SKIP 9 serial" "$TMP/s1"
 check "smoke: one result line per test (PASS/FAIL/MEAS/SKIP) + SUMMARY, nothing else on stdout" "$TMP/s1" eval \
   '! grep -vE "^(PASS|FAIL|MEAS|SKIP) |^SUMMARY: " "$TMP/s1"'
 check "smoke: leaves only the log next to the project's files" - eval \
   '[[ $(cd "$WK" && ls -A | LC_ALL=C sort | tr "\n" " ") == "esp-idf-smoke.log project-file " ]]'
-runsmoke "$TMP/s1b" FAKE_DEFAULTS_EXISTING=1
-check "smoke: MEAS 8a applied: yes when the fake applies defaults to an existing sdkconfig" "$TMP/s1b" grep -qF "applied: yes" "$TMP/s1b"
+runsmoke "$TMP/s1b" FAKE_DEFAULTS_EXISTING=0
+check "smoke: defaults not applied to an existing sdkconfig -> FAIL 8a (header/guard text wrong), rc 1" "$TMP/s1b" eval \
+  '[[ $src == 1 ]] && grep -qF "FAIL 8a defaults applied to an existing sdkconfig – before: no, after: no – the header and guard text are wrong" "$TMP/s1b"'
+SMOKE_OPT=$OPTK runsmoke "$TMP/s1c"
+check "smoke: Kconfig lacks FLASHSIZE_8MB -> MEAS 8c option unknown, not FAIL; 7 runs" "$TMP/s1c" eval \
+  '[[ $src == 0 ]] && grep -qF "MEAS 8c set-target again applies the defaults – not run – option unknown in $OPTK/idf: CONFIG_ESPTOOLPY_FLASHSIZE_8MB" "$TMP/s1c" \
+   && grep -qF "PASS 7 N16R8/Wi-Fi variant build" "$TMP/s1c" && grep -qF "PASS 8a" "$TMP/s1c" && ! grep -q "^FAIL" "$TMP/s1c"'
+chmod u+w "$OPTK/idf/components/esp_psram"; mv "$OPTK/idf/components/esp_psram/Kconfig" "$OPTK/idf/components/esp_psram/unused.txt"; chmod a-w "$OPTK/idf/components/esp_psram"
+SMOKE_OPT=$OPTK runsmoke "$TMP/s1d"
+check "smoke: Kconfig lacks SPIRAM options -> MEAS 7 option unknown naming them, not FAIL" "$TMP/s1d" eval \
+  '[[ $src == 0 ]] && grep -qF "MEAS 7 N16R8/Wi-Fi variant build – not run – option unknown in $OPTK/idf: CONFIG_SPIRAM CONFIG_SPIRAM_MODE_OCT" "$TMP/s1d"'
+check "kconfig_has: indented 'config' in a choice and 'menuconfig' count; absent -> no" - eval \
+  '( P=$OPT; kconfig_has ESPTOOLPY_FLASHSIZE_8MB && kconfig_has SPIRAM && ! kconfig_has ESPTOOLPY_FLASHSIZE_8 && ! kconfig_has NO_SUCH_SYMBOL )'
 runsmoke "$TMP/s2" FAKE_MODE=badmsg
 check "smoke: 'no internet' text for the probe -> FAIL 3, rc 1" "$TMP/s2" eval \
   '[[ $src == 1 ]] && grep -qF "FAIL 3 unmirrored dependency" "$TMP/s2" && grep -qE "^SUMMARY: .* 1 failed" "$TMP/s2"'
@@ -249,7 +298,7 @@ check "smoke: wrapper without the guard -> FAIL 4 and FAIL 5" "$TMP/s4" eval \
 chmod u+w "$OPT/mirror/components/espressif"; rm -f "$OPT/mirror/components/espressif/tinyusb.json"; chmod a-w "$OPT/mirror/components/espressif"
 runsmoke "$TMP/s5"
 check "smoke: a pin missing in the mirror -> FAIL 6d naming it" "$TMP/s5" eval \
-  '[[ $src == 1 ]] && grep -qF "FAIL 6d mirror holds each pin – missing: espressif/tinyusb 0.19.0~3" "$TMP/s5"'
+  '[[ $src == 1 ]] && grep -qF "FAIL 6d mirror holds exactly the pins – pinned versions missing in the mirror: espressif/tinyusb 0.19.0~3" "$TMP/s5"'
 runsmoke "$TMP/s6" -- --flash
 check "smoke: --flash without PORT -> rc 2, nothing run" "$TMP/s6" eval '[[ $src == 2 ]] && ! grep -q "^PASS" "$TMP/s6"'
 runsmoke "$TMP/s7" -- /dev/null
@@ -265,7 +314,7 @@ check "smoke: --reset-test runs 9c' (here: capture failed -> FAIL)" "$TMP/s9" ev
 runsmoke "$TMP/s10" -- --reset-test
 check "smoke: --reset-test without PORT -> rc 2" "$TMP/s10" eval '[[ $src == 2 ]]'
 check "wrapper hint: one line naming --no-reset and the pyserial trap" "$TMP/w3.err" eval \
-  '[[ $(wc -l <"$TMP/w3.err") == 1 ]] && grep -qF "dtr/rts=False reset it 2/2" "$TMP/w3.err" && ! grep -q never "$TMP/w3.err"'
+  '[[ $(wc -l <"$TMP/w3.err") == 1 ]] && grep -qF "a boot was seen on each of 2 pyserial opens with dtr/rts=False" "$TMP/w3.err" && ! grep -q never "$TMP/w3.err"'
 runsmoke "$TMP/s8" -- /dev/nonexistent-port
 check "smoke: missing PORT -> FAIL 9a" "$TMP/s8" eval '[[ $src == 1 ]] && grep -qF "FAIL 9a port /dev/nonexistent-port" "$TMP/s8"'
 
