@@ -208,6 +208,24 @@ check_4c() {
   fi
   [[ ! -L $INBOX_ROOT ]] || abort "4c ✗ ABORT: $INBOX_ROOT is a symlink – please check and remove it"
 }
+# can_access_as USER DIR – 0 if USER can read (list) OR enter DIR, found out by DOING it, so the
+# kernel decides and ACLs count: coreutils' test (/usr/bin/test – sudo runs a program, not bash's
+# builtin) answered "no" for -r AND -x on an ACL-only folder (user:claude:r-x) that claude could
+# list (host, 2026-12-22, D-20) – as a "must NOT access" check that fails open (G2 R-sonnet.4, A6).
+#   read:  'ls -A DIR'   – opendir/readdir of DIR itself, needs only r on DIR
+#   enter: 'ls -d DIR/.' – the lookup of DIR/. needs only x on DIR
+# (ls -A DIR/. would need both, so it would miss r-only and x-only folders.) GNU ls exit status: 0 ok,
+# 1 minor problem (e.g. an entry it could not stat), 2 serious (e.g. cannot open) – anything but 2
+# counts as access (fail closed). The old test probes stay as an extra OR: never weaker than before.
+# The caller checks 'sudo -u USER true' first, so a broken sudo is not read as "no access".
+can_access_as() {
+  local u=$1 d=$2 rc
+  sudo -u "$u" env LC_ALL=C ls -A -- "$d" >/dev/null 2>&1; rc=$?
+  (( rc != 2 )) && return 0
+  sudo -u "$u" env LC_ALL=C ls -d -- "$d/." >/dev/null 2>&1; rc=$?
+  (( rc != 2 )) && return 0
+  sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d"
+}
 # If the folder is missing, everything is fine (step 4d creates it). If "$U" does not exist yet
 # (first install), only the access probe is skipped – step 4d catches up on it.
 check_4d() {
@@ -218,7 +236,7 @@ check_4d() {
   id "$U" &>/dev/null || return 0
   # First make sure "sudo -u" works at all – otherwise an error would read as "no access"
   sudo -u "$U" true || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
-  if sudo -u "$U" test -r "$REVIEWED_ROOT" || sudo -u "$U" test -x "$REVIEWED_ROOT"; then
+  if can_access_as "$U" "$REVIEWED_ROOT"; then
     abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"))" \
             "fix: chmod 700 '$REVIEWED_ROOT' (and remove any ACL for $U: setfacl -x u:$U '$REVIEWED_ROOT')"
   fi
@@ -1746,19 +1764,25 @@ fi
 # so permissions AND ACLs count.
 # r = list contents, x = change into it (already enough to read known files)
 # Not checked: other world-readable locations (/mnt, /srv, /run/media, …).
+# check_4_home HOME – aborts if "$U" can read or enter HOME (can_access_as); a function so that
+# tests/setup-mock.sh can run it
+check_4_home() {
+  local home=$1 mode
+  # Otherwise a broken sudo would pass as "no access"
+  sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  if can_access_as "$U" "$home"; then
+    mode=$(stat -c %a "$home")
+    abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"))" \
+            "Fix – one of the two options, then run setup again:" \
+            "  a) lock out only '$U', all other permissions stay (ACL):" \
+            "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \
+            "  b) take access away from all other users:" \
+            "       chmod 700 '$home'                    undo: chmod $mode '$home'"
+  fi
+}
 home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 [[ -n $home && -d $home ]] || abort "4 ✗ ABORT: home of '$SUDO_USER' not found"
-# Otherwise a broken sudo would pass as "no access"
-sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
-if sudo -u "$U" test -r "$home" || sudo -u "$U" test -x "$home"; then
-  mode=$(stat -c %a "$home")
-  abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"))" \
-          "Fix – one of the two options, then run setup again:" \
-          "  a) lock out only '$U', all other permissions stay (ACL):" \
-          "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \
-          "  b) take access away from all other users:" \
-          "       chmod 700 '$home'                    undo: chmod $mode '$home'"
-fi
+check_4_home "$home"
 echo "4 ✓ '$U' has no access to $home"
 
 # STEP 4b – shared working directory /srv/claude-work

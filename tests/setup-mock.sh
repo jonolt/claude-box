@@ -423,6 +423,50 @@ check "17 wiring: each step_ts sits right before its sub-step" - eval \
    && grep -A1 -xF \"  step_ts \\\"'\\\$proj': final build start\\\"\" '$SETUP' | grep -qF 'podman_build \"\$pnew\"' \
    && grep -B1 -xF \"  step_ts \\\"'\\\$proj': recorded\\\"\" '$SETUP' | grep -qx '  plugin_go_live'"
 
+# ---- 4/4d isolation probes (W3, A6, G2 R-sonnet.4): "claude must NOT read or enter X" is decided by
+# real operations (ls), not only by coreutils' test, which gave false negatives on an ACL-only folder
+# (D-20). sudo is stubbed: it drops '-u USER' and runs the program through env as you (so 'test' is a
+# program found on PATH, as under the real sudo – not bash's builtin). You own the folders, so the
+# owner bits decide. NOT covered: real ACLs and sudo (host, W1), another ls than the box's.
+extract "$SETUP" can_access_as >"$TMP/caa.sh"; extract "$SETUP" check_4d >"$TMP/c4d.sh"; extract "$SETUP" check_4_home >"$TMP/c4h.sh"
+check "4 isolation: can_access_as, check_4d, check_4_home extracted" - eval \
+  "[[ -s $TMP/caa.sh && -s $TMP/c4d.sh && -s $TMP/c4h.sh ]]"
+mkdir -p "$TMP/notest"; printf '#!/bin/sh\nexit 1\n' >"$TMP/notest/test"; chmod 755 "$TMP/notest/test"
+iso() {  # iso NOTEST FUNC ARG… – runs FUNC with the stubs; NOTEST=1: 'test' always answers no (D-20)
+  local nt=$1; shift
+  ( source "$TMP/abort.sh"; source "$TMP/caa.sh"; source "$TMP/c4d.sh"; source "$TMP/c4h.sh"
+    sudo() { [[ $1 == -u ]] && shift 2; env "$@"; }
+    U=$(id -un) SUDO_USER=$(id -un)
+    (( nt )) && PATH=$TMP/notest:$PATH
+    "$@" ) >"$TMP/iso.out" 2>&1
+}
+for m in 700 500 400 100 000; do mkdir -p "$TMP/iso$m"; chmod "$m" "$TMP/iso$m"; done
+for m in 700 500 400 100; do
+  iso 0 can_access_as x "$TMP/iso$m"; r0=$?
+  iso 1 can_access_as x "$TMP/iso$m"; r1=$?
+  check "4 isolation: mode $m -> access found (real test: rc $r0; test always 'no': rc $r1)" - eval "(( r0 == 0 && r1 == 0 ))"
+done
+iso 0 can_access_as x "$TMP/iso000"; r0=$?; iso 1 can_access_as x "$TMP/iso000"; r1=$?
+check "4 isolation: mode 000 -> no access (rc 1 both ways)" - eval "(( r0 == 1 && r1 == 1 ))"
+# the stub really reproduces the false negative: the test probes alone say "no" for a 700 folder
+( PATH=$TMP/notest:$PATH; env test -r "$TMP/iso700" || env test -x "$TMP/iso700" ); rnt=$?
+check "4 isolation: control – with the stub, 'test -r || test -x' says no for a folder you can list (the D-20 case)" - eval "(( rnt != 0 ))"
+iso1d() { local d=$1; ( REVIEWED_ROOT=$d; iso 1 check_4d ); }
+iso1d "$TMP/iso700"; rc=$?
+check "4d isolation: reviewed folder you can list, test says no -> abort 'can read or enter'" "$TMP/iso.out" eval \
+  "(( rc != 0 )) && grep -qF \"4d ✗ ABORT: '\$(id -un)' can read or enter $TMP/iso700\" '$TMP/iso.out'"
+iso1d "$TMP/iso000"; rc=$?
+check "4d isolation: reviewed folder mode 000 -> passes" "$TMP/iso.out" eval "(( rc == 0 )) && [[ ! -s $TMP/iso.out ]]"
+iso 1 check_4_home "$TMP/iso500"; rc=$?
+check "4 isolation: home you can enter, test says no -> abort with both fixes" "$TMP/iso.out" eval \
+  "(( rc != 0 )) && grep -qF \"can read or enter $TMP/iso500\" '$TMP/iso.out' && grep -qF 'undo: chmod 500' '$TMP/iso.out'"
+iso 1 check_4_home "$TMP/iso000"; rc=$?
+check "4 isolation: home mode 000 -> passes" "$TMP/iso.out" eval "(( rc == 0 ))"
+check "4 wiring: both sites use can_access_as; test -r/-x only inside it" - eval \
+  "grep -qF 'if can_access_as \"\$U\" \"\$REVIEWED_ROOT\"; then' '$TMP/c4d.sh' && grep -qF 'if can_access_as \"\$U\" \"\$home\"; then' '$TMP/c4h.sh' \
+   && grep -qxF 'check_4_home \"\$home\"' '$SETUP' && [[ \$(grep -c 'sudo -u \"\$[a-zA-Z_]*\" test -[rx]' '$SETUP') == 1 ]] && grep -qF 'test -r \"\$d\" || sudo -u \"\$u\" test -x \"\$d\"' '$TMP/caa.sh'"
+for m in 700 500 400 100 000; do chmod 700 "$TMP/iso$m"; done   # so the EXIT trap can remove them
+
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
