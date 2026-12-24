@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  tests/nrf-plugin-mock.sh – checks the parts of plugins/nrf.plugin that run without NCS, the
+#  Zephyr SDK or an ARM compiler: setup's parse_plugin accepts its header; the UF2 checker
+#  (start address, family, end, vector table) on UF2 files written like the project's uf2conv.py;
+#  the west-ncs wrapper's build-folder parsing and UF2 check on a fake west; sum_pick,
+#  zephyr_version, judge_default; build() against fake curl/git/python3 -m venv/pip/west (checksum
+#  and version failures, BUILD-INFO, wrappers, selftest files, no scratch path left); verify()
+#  against fake tools (network check, track-1 and track-2 UF2 checks, the default-build report).
+#  No root, no network; writes only to a mktemp directory.
+#  Run from anywhere:  bash tests/nrf-plugin-mock.sh      (exit 0 = all PASS)
+#  Optional: NRF_UF2CONV=/path/to/uf2conv.py also cross-checks the checker against that converter
+#  (e.g. the project's fw/vendor/uf2conv.py).
+#
+#  The functions under test come from the plugin file itself (sourced up to its 'case' dispatch,
+#  never copied here); only build() and verify() get their scratch paths rewritten.
+#  NOT covered: the real downloads, west, pip, the real compilers and Zephyr build (host build),
+#  whether the recalled URLs, asset names and env variables are right.
+# =============================================================================
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN=$HERE/../plugins/nrf.plugin
+SETUP=$HERE/../claude-box-setup
+TMP=$(realpath "$(mktemp -d)")
+trap 'chmod -R u+w -- "$TMP" 2>/dev/null; rm -rf -- "$TMP"' EXIT
+npass=0 nfail=0
+# tpass/tfail: the plugin has its own fail(), sourced below
+tpass() { echo "PASS $1"; npass=$((npass + 1)); }
+tfail() { echo "FAIL $1"; nfail=$((nfail + 1)); [[ -z ${2:-} ]] || sed 's/^/     | /' "$2" | cat -v; }
+check() { local n=$1 f=$2; shift 2; if "$@"; then tpass "$n"; else tfail "$n" "${f#-}"; fi; }
+
+extract() {  # the same extractor as tests/plugin-mock.sh
+  awk -v n="$2" '
+    !on && index($0, n "() {") == 1 { on = 1; print; if ($0 ~ /; *}$/) exit; next }
+    on { print; if ($0 == "}") exit }' "$1"
+}
+var() { grep -E "^$2=" "$1"; }
+
+# ---- 0. syntax and header
+check "plugin: bash -n" - bash -n "$PLUGIN"
+: >"$TMP/setup.sh"; missing=()
+for f in abort env_key_denied plugin_path_ok writes_path_ok parse_plugin; do
+  extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("setup:$f"); cat "$TMP/fn" >>"$TMP/setup.sh"
+done
+for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v"); done
+# The plugin's variables and functions: the file up to its final 'case' dispatch, without its
+# 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
+# would cut functions short); each function under test must exist (declare -F)
+sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail selftest_files judge_default build verify; do
+  ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
+done
+for v in P NCS_TAG NCS_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE GUARD_TEXT TC_BIN; do
+  var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
+done
+# build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
+( source "$TMP/plugin.sh"; declare -f build ) | sed "s#/tmp/dl#$TMP/dl#g" >"$TMP/build.sh"; [[ -s $TMP/build.sh ]] || missing+=("plugin:build")
+( source "$TMP/plugin.sh"; declare -f verify ) | sed "s#/work#$TMP/work#g" >"$TMP/verify.sh"; [[ -s $TMP/verify.sh ]] || missing+=("plugin:verify")
+if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exit 1; fi
+
+hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" nrf \
+          && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${P_APT[*]} env=${#P_ENV[@]} writes=${#P_WRITES[@]}" ) >"$TMP/hdr" 2>&1; }
+check "header: setup's parse_plugin accepts it: @version 1, @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=1 path=/opt/nrf/bin git=/opt/nrf/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
+check "header: no newlib, no nrfutil/J-Link package" - eval '! grep -E "^# @apt:.*(newlib|nrfutil|jlink)" "$PLUGIN"'
+check "header text: build only / no flash wrapper, SWD rule, --recover, offline west update, versions from Gibbs" - eval \
+  'grep -qF "BUILD ONLY" "$PLUGIN" && grep -qF "no flash wrapper" "$PLUGIN" && grep -qF "NEVER flash over SWD" "$PLUGIN" \
+   && grep -qF -- "--recover" "$PLUGIN" && grep -qF "'"'"'west-ncs update'"'"' (and west init, pip install) needs the network" "$PLUGIN" \
+   && grep -qF "chosen by Gibbs (D-92), NOT by the project" "$PLUGIN"'
+check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty (recorded, not invented)" - eval \
+  'grep -qx "NCS_TAG=v3.4.3" "$PLUGIN" && grep -qx "ZEPHYR_EXPECT=4.4 .*" "$PLUGIN" && grep -qx "SDK_VERSION=1.0.1" "$PLUGIN" \
+   && grep -qE "^NCS_COMMIT=\"\" " "$PLUGIN" && grep -qE "^SDK_SUM_SHA256=\"\" " "$PLUGIN" && ! grep -qE "[0-9a-f]{64}" "$PLUGIN"'
+check "case: build and verify dispatch, nothing else (no flash/smoke command)" - eval \
+  'grep -qxF "  build|verify) \"\$1\" ;;" "$PLUGIN" && [[ $(grep -c "^  [a-z|]*) " "$PLUGIN") == 1 ]]'
+
+source "$TMP/plugin.sh"
+
+# ---- 1. the UF2 checker
+F=$TMP/fake; mkdir -p "$F"
+# mkuf2 OUT BASE [FAMILY|none] [SP] [RESET] [NBYTES] – blocks as fw/vendor/uf2conv.py:120-140 writes them
+cat >"$F/mkuf2" <<'EOF'
+#!/usr/bin/python3 -I
+import struct, sys
+out, base = sys.argv[1], int(sys.argv[2], 0)
+fam = sys.argv[3] if len(sys.argv) > 3 else "0xADA52840"
+sp = int(sys.argv[4], 0) if len(sys.argv) > 4 else 0x20040000
+rv = int(sys.argv[5], 0) if len(sys.argv) > 5 else base + 0xBD
+nb = int(sys.argv[6], 0) if len(sys.argv) > 6 else 700
+data = struct.pack("<2I", sp, rv) + bytes(nb - 8)
+n = (len(data) + 255) // 256
+o = b""
+for i in range(n):
+    c = data[256 * i:256 * i + 256].ljust(256, b"\0")
+    fl, fid = (0, 0) if fam == "none" else (0x2000, int(fam, 0))
+    o += struct.pack("<8I", 0x0A324655, 0x9E5D5157, fl, base + 256 * i, 256, i, n, fid) + c + bytes(476 - 256) + struct.pack("<I", 0x0AB16F30)
+open(out, "wb").write(o)
+EOF
+chmod 755 "$F/mkuf2"
+U=$TMP/u; mkdir -p "$U"
+uc() { uf2_check "$@" >"$TMP/uc.out" 2>&1; }
+"$F/mkuf2" "$U/ok.uf2" 0x27000
+check "uf2_check: 0x27000, family, SP 0x20040000 -> pass, summary line" "$TMP/uc.out" eval \
+  'uc "$U/ok.uf2" 0x27000 0xADA52840 0xED000 0x20040000 && grep -qF "start 0x27000, end 0x27300, 3 blocks, family 0xADA52840, SP 0x20040000, reset 0x000270BD" "$TMP/uc.out"'
+"$F/mkuf2" "$U/b26.uf2" 0x26000
+check "uf2_check: base 0x26000 -> fail, names the start and 'never runs'" "$TMP/uc.out" eval \
+  '! uc "$U/b26.uf2" 0x27000 0xADA52840 0xED000 && grep -qF "starts at 0x26000" "$TMP/uc.out" && grep -qF "never runs" "$TMP/uc.out"'
+"$F/mkuf2" "$U/b0.uf2" 0x0 0xADA52840 0x20040000 0x1
+check "uf2_check: base 0x0 (e.g. a whole-flash partition) -> fail" - eval '! uc "$U/b0.uf2" 0x27000 0xADA52840 0xED000'
+"$F/mkuf2" "$U/fam.uf2" 0x27000 0xE48BFF56
+check "uf2_check: other family -> fail" "$TMP/uc.out" eval '! uc "$U/fam.uf2" 0x27000 0xADA52840 0xED000 && grep -qF "family 0xE48BFF56" "$TMP/uc.out"'
+"$F/mkuf2" "$U/nofam.uf2" 0x27000 none
+check "uf2_check: no family flag -> fail" "$TMP/uc.out" eval '! uc "$U/nofam.uf2" 0x27000 0xADA52840 0xED000 && grep -qF "flag 0x2000" "$TMP/uc.out"'
+"$F/mkuf2" "$U/sp.uf2" 0x27000 0xADA52840 0x2003FF00
+check "uf2_check: SP other than the expected one -> fail; without SP argument -> pass (in RAM)" - eval \
+  '! uc "$U/sp.uf2" 0x27000 0xADA52840 0xED000 0x20040000 && uc "$U/sp.uf2" 0x27000 0xADA52840 0xED000'
+"$F/mkuf2" "$U/sprom.uf2" 0x27000 0xADA52840 0x00027000
+check "uf2_check: SP not in RAM -> fail" - eval '! uc "$U/sprom.uf2" 0x27000 0xADA52840 0xED000'
+"$F/mkuf2" "$U/even.uf2" 0x27000 0xADA52840 0x20040000 0x270BC
+"$F/mkuf2" "$U/rvout.uf2" 0x27000 0xADA52840 0x20040000 0x1001
+check "uf2_check: even reset vector / reset vector outside the app -> fail" - eval \
+  '! uc "$U/even.uf2" 0x27000 0xADA52840 0xED000 && ! uc "$U/rvout.uf2" 0x27000 0xADA52840 0xED000'
+"$F/mkuf2" "$U/big.uf2" 0x27000 0xADA52840 0x20040000 0x270BD 0xC6001
+check "uf2_check: beyond 0xED000 (the bootloader) -> fail" "$TMP/uc.out" eval '! uc "$U/big.uf2" 0x27000 0xADA52840 0xED000 && grep -qF "beyond 0xED000" "$TMP/uc.out"'
+head -c 1000 "$U/ok.uf2" >"$U/trunc.uf2"; : >"$U/empty.uf2"
+printf 'X' | dd of="$U/magic.uf2" bs=1 seek=0 conv=notrunc 2>/dev/null; cat "$U/ok.uf2" >"$U/magic.uf2"; printf 'X' | dd of="$U/magic.uf2" bs=1 seek=512 conv=notrunc 2>/dev/null
+check "uf2_check: truncated, empty, bad magic in block 1, missing file -> fail" - eval \
+  '! uc "$U/trunc.uf2" 0x27000 0xADA52840 0xED000 && ! uc "$U/empty.uf2" 0x27000 0xADA52840 0xED000 \
+   && ! uc "$U/magic.uf2" 0x27000 0xADA52840 0xED000 && ! uc "$U/none.uf2" 0x27000 0xADA52840 0xED000'
+check "uf2_py: no single quote (it is embedded single-quoted in west-ncs)" - eval '! uf2_py | grep -qF "'"'"'"'
+if [[ -n ${NRF_UF2CONV:-} ]]; then
+  python3 -c 'import struct; open("'"$U"'/x.bin","wb").write(struct.pack("<2I",0x20040000,0x270BD)+bytes(600))'
+  /usr/bin/python3 -I "$NRF_UF2CONV" "$U/x.bin" -b 0x27000 -f 0xADA52840 -c -o "$U/x.uf2" >/dev/null 2>&1
+  /usr/bin/python3 -I "$NRF_UF2CONV" "$U/x.bin" -b 0x26000 -f 0xADA52840 -c -o "$U/y.uf2" >/dev/null 2>&1
+  check "uf2_check vs $NRF_UF2CONV: -b 0x27000 passes, -b 0x26000 fails" "$TMP/uc.out" eval \
+    'uc "$U/x.uf2" 0x27000 0xADA52840 0xED000 0x20040000 && ! uc "$U/y.uf2" 0x27000 0xADA52840 0xED000'
+else
+  echo "SKIP uf2_check against a real uf2conv.py (set NRF_UF2CONV)"
+fi
+
+# ---- 2. the west-ncs wrapper's build part on a fake west
+mkdir -p "$TMP/bin"
+# fake west: logs its args; 'build' writes zephyr.uf2 below the -d folder (FAKE_BASE, default
+# 0x27000) unless FAKE_NOUF2; FAKE_RC: its exit status
+cat >"$TMP/bin/west" <<EOF
+#!/bin/bash
+echo "FAKE-WEST \$#:\$*"
+d=build; prev=""
+for a in "\$@"; do
+  [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }
+  case \$a in -d|--build-dir) prev=1 ;; --build-dir=*) d=\${a#--build-dir=} ;; -d?*) d=\${a#-d} ;; esac
+done
+if [ "\${1-}" = build ] && [ -z "\${FAKE_NOUF2-}" ]; then mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_BASE:-0x27000}"; fi
+exit "\${FAKE_RC:-0}"
+EOF
+chmod 755 "$TMP/bin/west"
+{ echo '#!/bin/bash'; echo 'set -e'; west_ncs_run; } >"$TMP/west-ncs"; chmod 755 "$TMP/west-ncs"
+check "wrapper: bash -n" - bash -n "$TMP/west-ncs"
+W=$TMP/wd; mkdir -p "$W"
+wn() { local o=$1; shift; rc=0; ( cd "$W" && env PATH="$TMP/bin:$PATH" "$@" ) >"$o.out" 2>"$o.err" </dev/null || rc=$?; cat "$o.out" "$o.err" >"$o"; }
+wn "$TMP/n1" "$TMP/west-ncs" build -b xiao_ble --no-sysbuild app
+check "wrapper: build -> west run with args intact, default ./build checked: 'UF2 ok' at 0x27000, rc 0" "$TMP/n1" eval \
+  '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST 5:build -b xiao_ble --no-sysbuild app" "$TMP/n1.out" && grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/n1.err"'
+rm -rf "$W/build"
+wn "$TMP/n2" env FAKE_BASE=0x26000 "$TMP/west-ncs" build -b xiao_ble app
+check "wrapper: a zephyr.uf2 at 0x26000 -> exit 3, GUARD_TEXT, 'do not flash'" "$TMP/n2" eval \
+  '[[ $rc == 3 ]] && grep -qF "$GUARD_TEXT" "$TMP/n2.err" && grep -qF "starts at 0x26000" "$TMP/n2.err" && grep -qF "do not flash" "$TMP/n2.err"'
+wn "$TMP/n2b" env NRF_UF2_BASE=0x26000 FAKE_BASE=0x26000 "$TMP/west-ncs" build app
+check "wrapper: NRF_UF2_BASE=0x26000 accepts that image" "$TMP/n2b" eval '[[ $rc == 0 ]] && grep -qF "UF2 ok" "$TMP/n2b.err"'
+wn "$TMP/n3" env NRF_UF2_BASE=off FAKE_BASE=0x0 "$TMP/west-ncs" build app
+check "wrapper: NRF_UF2_BASE=off -> rc 0, says the check is skipped" "$TMP/n3" eval '[[ $rc == 0 ]] && grep -qF "UF2 check skipped" "$TMP/n3.err"'
+rm -rf "$W/build"
+for form in "-d out1" "-dout2" "--build-dir out3" "--build-dir=out4"; do
+  o=out${form: -1}
+  wn "$TMP/n4" env FAKE_BASE=0x26000 "$TMP/west-ncs" build $form -b xiao_ble app
+  check "wrapper: build folder from '$form' is checked ($o)" "$TMP/n4" eval '[[ $rc == 3 ]] && grep -qF "$o/zephyr/zephyr.uf2: starts at 0x26000" "$TMP/n4.err"'
+  rm -rf "$W/$o"
+done
+mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephyr.uf2" 0x26000
+wn "$TMP/n5" "$TMP/west-ncs" build -d fresh app -- -DFOO=-d -DX=build
+check "wrapper: words after -- are not parsed (only 'fresh' checked, not the stale ./build)" "$TMP/n5" eval \
+  '[[ $rc == 0 ]] && grep -qF "fresh/zephyr/zephyr.uf2: start 0x27000" "$TMP/n5.err" && ! grep -qF "build/zephyr" "$TMP/n5.err"'
+wn "$TMP/n6" "$TMP/west-ncs" list
+check "wrapper: a stale wrong ./build is not checked for 'list'; list is exec'd unchanged" "$TMP/n6" eval \
+  '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST 1:list" "$TMP/n6.out" && [[ ! -s $TMP/n6.err ]]'
+wn "$TMP/n7" "$TMP/west-ncs" -v build -b xiao_ble app
+check "wrapper: a global option before build; the stale ./build/zephyr.uf2 at 0x26000 is refused" "$TMP/n7" eval '[[ $rc == 3 ]]'
+rm -rf "$W/build" "$W/fresh"
+wn "$TMP/n8" env FAKE_RC=1 FAKE_BASE=0x0 "$TMP/west-ncs" build app
+check "wrapper: west build fails -> its status, no UF2 check" "$TMP/n8" eval '[[ $rc == 1 ]] && ! grep -qF "UF2" "$TMP/n8.err"'
+rm -rf "$W/build"
+wn "$TMP/n9" env FAKE_NOUF2=1 "$TMP/west-ncs" build app
+check "wrapper: no zephyr.uf2 -> rc 0 with a note naming CONFIG_BUILD_OUTPUT_UF2" "$TMP/n9" eval '[[ $rc == 0 ]] && grep -qF "CONFIG_BUILD_OUTPUT_UF2=y?" "$TMP/n9.err"'
+mkdir -p "$W/build/a/zephyr" "$W/build/b/zephyr"; "$F/mkuf2" "$W/build/a/zephyr/zephyr.uf2" 0x27000; "$F/mkuf2" "$W/build/b/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
+wn "$TMP/n10" env FAKE_NOUF2=1 "$TMP/west-ncs" build app
+check "wrapper: sysbuild layout, one of two images wrong -> exit 3" "$TMP/n10" eval '[[ $rc == 3 ]] && grep -qF "b/zephyr/zephyr.uf2: starts at 0x0" "$TMP/n10.err"'
+rm -rf "$W/build"; mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephyr.uf2" 0x27000
+wn "$TMP/n11" "$TMP/west-ncs" -z /x build -b 'a b' "app dir"
+check "wrapper: -z VALUE before the command; arguments with spaces intact" "$TMP/n11" eval \
+  '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST 6:-z /x build -b a b app dir" "$TMP/n11.out" && grep -qF "UF2 ok" "$TMP/n11.err"'
+
+# ---- 3. sum_pick, zephyr_version, judge_default
+A=$(printf 'a%.0s' {1..64}) B=$(printf 'b%.0s' {1..64}) C=$(printf 'c%.0s' {1..64})
+printf '%s\n' "$A  zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz" "$B *toolchain_linux-x86_64_arm-zephyr-eabi.tar.xz" \
+  "$C  toolchain_macos-x86_64_arm-zephyr-eabi.tar.xz" "$C  toolchain_windows-x86_64_arm-zephyr-eabi.7z" \
+  "$C  toolchain_linux-x86_64_arm-zephyr-eabi.tar.xz.sig" >"$TMP/sum"
+check "sum_pick: the one linux minimal / the one linux arm toolchain ('*' dropped; .sig, macos, windows ignored)" - eval \
+  '[[ $(sum_pick "$TMP/sum" linux-x86_64 minimal) == "$A zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz" \
+     && $(sum_pick "$TMP/sum" linux-x86_64 arm-zephyr-eabi) == "$B toolchain_linux-x86_64_arm-zephyr-eabi.tar.xz" ]]'
+check "sum_pick: none -> status 1 with a message" "$TMP/sp" eval '! sum_pick "$TMP/sum" linux-aarch64 minimal 2>"$TMP/sp" && grep -qF "has 0 .tar.xz assets" "$TMP/sp"'
+echo "$C  toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz" >>"$TMP/sum"
+check "sum_pick: two candidates -> status 1, both named" "$TMP/sp" eval \
+  '! sum_pick "$TMP/sum" linux-x86_64 arm-zephyr-eabi 2>"$TMP/sp" && grep -qF "has 2" "$TMP/sp" && grep -qF toolchain_gnu_linux "$TMP/sp"'
+printf '%s\n' "nothex  zephyr-sdk_linux-x86_64_minimal.tar.xz" >"$TMP/sum2"; printf '%s\n' "$A  ../x_linux-x86_64_minimal.tar.xz" >"$TMP/sum3"
+check "sum_pick: a non-hex hash or a name with / -> status 1" - eval '! sum_pick "$TMP/sum2" linux-x86_64 minimal 2>/dev/null && ! sum_pick "$TMP/sum3" linux-x86_64 minimal 2>/dev/null'
+printf '%s\n' 'VERSION_MAJOR = 4' 'VERSION_MINOR = 4' 'PATCHLEVEL = 99' 'VERSION_TWEAK = 0' 'EXTRAVERSION =' >"$TMP/V"
+printf '%s\n' 'VERSION_MAJOR = 4' 'PATCHLEVEL = 1' >"$TMP/V2"
+check "zephyr_version: 4.4.99; a missing key or file -> status 1" - eval \
+  '[[ $(zephyr_version "$TMP/V") == 4.4.99 ]] && ! zephyr_version "$TMP/V2" && ! zephyr_version "$TMP/nope"'
+check "judge_default: 0+ok pass, 0+bad fail, 3+bad pass, 3 without bad fail, other rc pass with a note" - eval \
+  'judge_default 0 " ok ok" >/dev/null && ! judge_default 0 " ok bad" >/dev/null && judge_default 3 " bad" >/dev/null \
+   && ! judge_default 3 " ok" >/dev/null && [[ $(judge_default 1 "") == "build failed (rc 1)"* ]] && [[ $(judge_default 0 "") == *"no zephyr.uf2"* ]]'
+
+# ---- 4. build() against fakes
+B=$TMP/fb; mkdir -p "$B" "$TMP/rel"; ARCH=$(uname -m)
+# a fake SDK release: minimal bundle (gzip content, .tar.xz name – GNU tar detects it) + toolchain
+mkrel() {  # mkrel [SDKVERFILE] – (re)write the release in $TMP/rel
+  local s=$TMP/relsrc; rm -rf "$s" "$TMP/rel"/*; mkdir -p "$s/m/zephyr-sdk-1.0.1/cmake" "$s/t/arm-zephyr-eabi/bin"
+  echo "${1:-1.0.1}" >"$s/m/zephyr-sdk-1.0.1/sdk_version"; : >"$s/m/zephyr-sdk-1.0.1/cmake/Zephyr-sdkConfig.cmake"
+  printf '#!/bin/sh\necho "arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1) 14.3.0"\n' >"$s/t/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
+  chmod 755 "$s/t/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
+  tar -czf "$TMP/rel/zephyr-sdk-1.0.1_linux-${ARCH}_minimal.tar.xz" -C "$s/m" .
+  tar -czf "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" -C "$s/t" .
+  echo junk >"$TMP/rel/toolchain_windows-x86_64_arm-zephyr-eabi.7z"
+  (cd "$TMP/rel" && sha256sum -- *.tar.xz *.7z >sha256.sum)
+}
+cat >"$B/curl" <<'EOF'
+#!/bin/bash
+echo "curl $*" >>"$FAKEB/log"
+o="" url=${!#}; while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done
+n=${url##*/}
+case $url in https://*) ;; *) exit 1 ;; esac
+[ -n "${FAKE_NET-}" ] && [ -z "$o" ] && exit 0
+[ -f "$FAKE_REL/$n" ] && [ "$n" != "${FAKE_404-}" ] || exit 22
+cp "$FAKE_REL/$n" "$o"
+EOF
+cat >"$B/git" <<'EOF'
+#!/bin/bash
+echo "git $*" >>"$FAKEB/log"
+[ "$3" = rev-parse ] && echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
+EOF
+cat >"$B/python3" <<'EOF'
+#!/bin/bash
+if [ "$1 $2" = "-m venv" ]; then mkdir -p "$3/bin"; cp "$FAKEB/venv-pip" "$3/bin/pip"; cp "$FAKEB/venv-west" "$3/bin/west"; exit 0; fi
+exec /usr/bin/python3 "$@"
+EOF
+cat >"$B/venv-pip" <<'EOF'
+#!/bin/bash
+echo "pip $*" >>"$FAKEB/log"
+case $1 in
+  install) shift; while [ $# -gt 0 ]; do [ "$1" = -r ] && { [ -f "$2" ] || exit 1; }; shift; done ;;
+  freeze) echo "west==1.9.9" ;;
+esac
+EOF
+cat >"$B/venv-west" <<EOF
+#!/bin/bash
+echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
+case \$1 in
+  init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; echo "nrf-req" >"\$d/nrf/scripts/requirements.txt"
+        [ -n "\${FAKE_NRFV-}" ] && echo "\$FAKE_NRFV" >"\$d/nrf/VERSION"; exit 0 ;;
+  update) mkdir -p zephyr/scripts/build; v=\${FAKE_ZV:-4.4.0}
+          printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >zephyr/VERSION
+          [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-req" >zephyr/scripts/requirements.txt
+          [ -n "\${FAKE_SDKV-}" ] && echo "\$FAKE_SDKV" >zephyr/SDK_VERSION
+          echo "# uf2conv" >zephyr/scripts/build/uf2conv.py
+          [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
+          exit 0 ;;
+  manifest) echo "manifest: {projects: [fake]}" ;;
+esac
+EOF
+chmod 755 "$B"/*
+nb=0
+runbuild() {  # runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/nrf of this run; the snippet runs after the plugin's variables
+  local o=$1 snip=${2-}; shift; shift || true; nb=$((nb + 1)); O=$TMP/opt-b$nb; mkdir -p "$O"; : >"$B/log"
+  rm -rf "$TMP/dl"
+  ( env FAKEB="$B" FAKE_REL="$TMP/rel" "$@" PATH="$B:$PATH" bash -c \
+      'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; eval "$4"; build' sb "$TMP/plugin.sh" "$TMP/build.sh" "$O" "$snip" ) >"$o" 2>&1
+  brc=$?
+}
+mkrel
+runbuild "$TMP/b1"
+cp "$B/log" "$TMP/b1.log"
+check "build (fakes): rc 0" "$TMP/b1" eval '[[ $brc == 0 ]]'
+check "build: sha256.sum then exactly the two linux assets fetched over https from the SDK release (not the .7z)" "$TMP/b1.log" eval \
+  '[[ $(grep -c "^curl " "$TMP/b1.log") == 3 ]] && grep -qF "$SDK_URL/sha256.sum" "$TMP/b1.log" \
+   && grep -qF "$SDK_URL/zephyr-sdk-1.0.1_linux-${ARCH}_minimal.tar.xz" "$TMP/b1.log" && grep -qF "$SDK_URL/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" "$TMP/b1.log" \
+   && ! grep -qF ".7z" "$TMP/b1.log" && [[ $(grep -c -- "--proto =https" "$TMP/b1.log") == 3 ]]'
+check "build: SDK unpacked to zephyr-sdk-1.0.1 with the toolchain inside; archives removed" - eval \
+  '[[ -x $O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc && -f $O/zephyr-sdk-1.0.1/sdk_version ]] && ! ls "$TMP/dl"/*.tar.xz >/dev/null 2>&1'
+check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
+  'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
+   && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
+check "build: pip install west, then both requirements files in one call" "$TMP/b1.log" eval \
+  'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements.txt -r $O/ncs/nrf/scripts/requirements.txt" "$TMP/b1.log"'
+check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.0, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
+  '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.0" "$O/BUILD-INFO" \
+   && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
+   && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
+   && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
+   && grep -qxF "uf2conv $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/BUILD-INFO"'
+check "build: wrappers west-ncs and ncs-env only, mode 755, bash -n; no flash wrapper" - eval \
+  '[[ $(ls "$O/bin" | tr "\n" " ") == "ncs-env west-ncs " && $(stat -c %a "$O/bin/west-ncs") == 755 && $(stat -c %a "$O/bin/ncs-env") == 755 ]] \
+   && bash -n "$O/bin/west-ncs" && bash -n "$O/bin/ncs-env"'
+check "build: wrapper env: ZEPHYR_BASE, variant zephyr, ZEPHYR_SDK_INSTALL_DIR, venv + toolchain first on PATH" "$O/bin/west-ncs" eval \
+  'grep -qxF "export ZEPHYR_BASE=$O/ncs/zephyr" "$O/bin/west-ncs" && grep -qxF "export ZEPHYR_TOOLCHAIN_VARIANT=zephyr" "$O/bin/west-ncs" \
+   && grep -qxF "export ZEPHYR_SDK_INSTALL_DIR=$O/zephyr-sdk-1.0.1" "$O/bin/west-ncs" \
+   && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin:\$PATH" "$O/bin/west-ncs" && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin:\$PATH" "$O/bin/ncs-env"'
+rc=0; env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" >/dev/null 2>"$TMP/ne" || rc=$?
+check "build: ncs-env without a command -> usage, rc 2; with one -> runs it in the env" "$TMP/ne" eval \
+  '[[ $rc == 2 ]] && grep -qF usage "$TMP/ne" && [[ $(env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" sh -c "echo \$ZEPHYR_SDK_INSTALL_DIR") == "$O/zephyr-sdk-1.0.1" ]]'
+check "build: selftest-bare: linker script 0x27000/0xC6000 + RAM 0x20006000/0x3A000, project flags, UF2 call, workspace uf2conv" - eval \
+  'grep -qF "FLASH (rx)  : ORIGIN = 0x00027000, LENGTH = 0x000C6000" "$O/selftest-bare/app.ld" && grep -qF "RAM   (rwx) : ORIGIN = 0x20006000, LENGTH = 0x0003A000" "$O/selftest-bare/app.ld" \
+   && grep -qF -- "-mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Os -g3 -std=c11 -Wall -Wextra -Werror" "$O/selftest-bare/Makefile" \
+   && grep -qF -- "-ffreestanding -fno-common -fno-builtin -ffunction-sections -fdata-sections" "$O/selftest-bare/Makefile" \
+   && grep -qF -- "-T app.ld -nostdlib -Wl,--gc-sections" "$O/selftest-bare/Makefile" \
+   && grep -qxF "> \$(PYTHON) \$(UF2CONV) \$< -b \$(APP_BASE) -f \$(UF2_FAMILY) -c -o \$@" "$O/selftest-bare/Makefile" \
+   && grep -qxF "APP_BASE   := 0x27000" "$O/selftest-bare/Makefile" && grep -qxF "UF2_FAMILY := 0xADA52840" "$O/selftest-bare/Makefile" \
+   && grep -qxF "UF2CONV    ?= $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/selftest-bare/Makefile" && ! grep -q "	" "$O/selftest-bare/Makefile" \
+   && grep -qF "#include <stdint.h>" "$O/selftest-bare/main.c"'
+check "build: selftest-zephyr: CONFIG_BUILD_OUTPUT_UF2=y, find_package(Zephyr … ZEPHYR_BASE), main.c" - eval \
+  '[[ $(cat "$O/selftest-zephyr/prj.conf") == CONFIG_BUILD_OUTPUT_UF2=y ]] && grep -qF "find_package(Zephyr REQUIRED HINTS \$ENV{ZEPHYR_BASE})" "$O/selftest-zephyr/CMakeLists.txt" \
+   && grep -qF "int main(void)" "$O/selftest-zephyr/src/main.c"'
+check "build: no file below /opt/nrf names the scratch folder" - eval '! grep -rqF "$TMP/dl" "$O"'
+# the built wrapper end to end: its own venv/bin/west first on PATH (here the fake venv west) – 'list' exec'd
+rc=0; (cd "$TMP" && FAKEB=$B "$O/bin/west-ncs" list) >/dev/null 2>&1 || rc=$?
+check "build: the built west-ncs runs the venv's west" - eval '[[ $rc == 0 ]] && grep -qF "west list" "$B/log"'
+
+cp "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" "$TMP/tc.keep"; echo x >>"$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+runbuild "$TMP/b2"
+check "build: an asset that does not match sha256.sum -> fails naming it" "$TMP/b2" eval '[[ $brc != 0 ]] && grep -qF "does not match its sha256.sum line" "$TMP/b2"'
+cp "$TMP/tc.keep" "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+runbuild "$TMP/b3" "" FAKE_404=sha256.sum
+check "build: no sha256.sum (release missing) -> fails, nothing unpacked" "$TMP/b3" eval '[[ $brc != 0 ]] && grep -qF "sha256.sum not downloadable" "$TMP/b3" && [[ ! -e $O/zephyr-sdk-1.0.1 ]]'
+runbuild "$TMP/b3b" "" FAKE_404="toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+check "build: an asset named in sha256.sum but not downloadable -> fails" "$TMP/b3b" eval '[[ $brc != 0 ]] && grep -qF "not downloadable" "$TMP/b3b"'
+echo "$(printf 'd%.0s' {1..64})  toolchain_gnu_linux-${ARCH}_arm-zephyr-eabi.tar.xz" >>"$TMP/rel/sha256.sum"
+runbuild "$TMP/b4"
+check "build: two arm toolchain assets in sha256.sum -> fails (need exactly one)" "$TMP/b4" eval '[[ $brc != 0 ]] && grep -qF "need exactly one" "$TMP/b4"'
+mkrel
+runbuild "$TMP/b5" 'SDK_SUM_SHA256=0000000000000000000000000000000000000000000000000000000000000000'
+check "build: SDK_SUM_SHA256 pinned and the published file differs -> fails" "$TMP/b5" eval '[[ $brc != 0 ]] && grep -qF "not SDK_SUM_SHA256" "$TMP/b5"'
+runbuild "$TMP/b5b" "SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1)"
+check "build: SDK_SUM_SHA256 pinned and equal -> rc 0" "$TMP/b5b" eval '[[ $brc == 0 ]]'
+runbuild "$TMP/b6" 'NCS_COMMIT=2222222222222222222222222222222222222222'
+check "build: the tag at another commit than NCS_COMMIT -> fails" "$TMP/b6" eval '[[ $brc != 0 ]] && grep -qF "not NCS_COMMIT" "$TMP/b6"'
+runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
+check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
+runbuild "$TMP/b8" "" FAKE_NRFV=3.4.2
+check "build: nrf/VERSION other than 3.4.3 -> fails; 3.4.3 passes" "$TMP/b8" eval \
+  '[[ $brc != 0 ]] && grep -qF "says 3.4.2, not 3.4.3" "$TMP/b8" && { runbuild "$TMP/b8b" "" FAKE_NRFV=3.4.3; [[ $brc == 0 ]]; }'
+runbuild "$TMP/b9" "" FAKE_SDKV=0.17.4
+check "build: zephyr/SDK_VERSION other than 1.0.1 -> fails" "$TMP/b9" eval '[[ $brc != 0 ]] && grep -qF "names SDK 0.17.4" "$TMP/b9"'
+mkrel 1.0.0
+runbuild "$TMP/b10"
+check "build: the SDK's sdk_version file says another version -> fails" "$TMP/b10" eval '[[ $brc != 0 ]] && grep -qF "sdk_version says 1.0.0" "$TMP/b10"'
+mkrel
+runbuild "$TMP/b11" "" FAKE_NOREQ=1
+check "build: a requirements file missing -> fails naming it" "$TMP/b11" eval '[[ $brc != 0 ]] && grep -qF "zephyr/scripts/requirements.txt missing" "$TMP/b11"'
+runbuild "$TMP/b12" "" FAKE_LEAK=1
+check "build: a file naming the scratch folder -> fails naming the file" "$TMP/b12" eval '[[ $brc != 0 ]] && grep -qF "name the discarded $TMP/dl" "$TMP/b12" && grep -qF leak.txt "$TMP/b12"'
+
+# ---- 5. verify() against fakes (the image of run b1, made read-only like the image)
+runbuild "$TMP/bv"; OV=$O; chmod -R a-w "$OV"
+V=$TMP/fv; mkdir -p "$V"
+for t in arm-none-eabi-gcc cmake ninja dtc; do printf '#!/bin/sh\necho "fake %s 1.0"\n' "$t" >"$V/$t"; done
+# fake make: 'make -C DIR' writes DIR/build/selftest.uf2 (FAKE_BARE_BASE, default 0x27000; SP 0x20040000)
+printf '#!/bin/bash\n[ "$1" = --version ] && { echo "GNU Make 4.4.1"; exit 0; }\nmkdir -p "$2/build"; "%s" "$2/build/selftest.uf2" "${FAKE_BARE_BASE:-0x27000}" 0xADA52840 "${FAKE_BARE_SP:-0x20040000}"\n' "$F/mkuf2" >"$V/make"
+printf '#!/bin/bash\n[ -n "${FAKE_NET-}" ] && exit 0\nexit 7\n' >"$V/curl"
+printf '#!/bin/bash\n[ -n "${FAKE_GIT_REFUSE-}" ] && exit 128\necho 1111\n' >"$V/git"
+chmod 755 "$V"/*
+# the image's venv west (verify reaches it through the built west-ncs): build writes the UF2 like a
+# --no-sysbuild (DIR/zephyr) or a sysbuild build (DIR/zs/zephyr), .config and zephyr.dts
+chmod u+w "$OV/venv/bin"; chmod u+w "$OV/venv/bin/west" 2>/dev/null
+cat >"$OV/venv/bin/west" <<EOF
+#!/bin/bash
+case \$1 in --version) echo "West version: v9.9"; exit 0 ;; list) exit 0 ;; build) ;; *) exit 0 ;; esac
+d=build sb=1 prev=""
+for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
+if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
+mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))"
+echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc6000 >;\n};\n' >"\$z/zephyr.dts"
+EOF
+chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
+runverify() {  # runverify OUT [ENV…]
+  local o=$1; shift; rm -rf "$TMP/work"; mkdir -p "$TMP/work" "$TMP/vhome"
+  ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="$V:$OV/bin:$PATH" bash -c \
+      'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
+  vrc=$?
+}
+runverify "$TMP/v1"
+check "verify (fakes): rc 0; track 1 and track 2 UF2 lines, .config/.dts report, default build reported" "$TMP/v1" eval \
+  '[[ $vrc == 0 ]] && grep -qF "work/bare/build/selftest.uf2: start 0x27000" "$TMP/v1" && grep -qF "SP 0x20040000" "$TMP/v1" \
+   && grep -qF "work/zb1/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "nrf verify: --no-sysbuild .config: CONFIG_FLASH_LOAD_OFFSET=0x27000" "$TMP/v1" \
+   && grep -qF "code partition: reg = < 0x27000 0xc6000 >;" "$TMP/v1" && grep -qF "nrf verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
+   && [[ -z $(ls -A "$TMP/work") ]]'
+runverify "$TMP/v2" FAKE_NET=1
+check "verify: network reachable -> fails before any build" "$TMP/v2" eval '[[ $vrc != 0 ]] && grep -qF "network reachable" "$TMP/v2" && ! grep -qF selftest.uf2 "$TMP/v2"'
+runverify "$TMP/v3" FAKE_BARE_BASE=0x26000
+check "verify: track-1 UF2 at 0x26000 -> fails" "$TMP/v3" eval '[[ $vrc != 0 ]] && grep -qF "track 1: UF2 check failed" "$TMP/v3"'
+runverify "$TMP/v3b" FAKE_BARE_SP=0x20030000
+check "verify: track-1 SP not the RAM top 0x20040000 -> fails" "$TMP/v3b" eval '[[ $vrc != 0 ]] && grep -qF "initial SP 0x20030000, expected 0x20040000" "$TMP/v3b"'
+runverify "$TMP/v4" FAKE_NSB_BASE=0x0
+check "verify: --no-sysbuild image at 0x0 -> the wrapper refuses it, verify fails" "$TMP/v4" eval \
+  '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v4" && grep -qF "west-ncs build -b xiao_ble --no-sysbuild failed" "$TMP/v4"'
+runverify "$TMP/v5" FAKE_SB_BASE=0x0
+check "verify: default (sysbuild) image at 0x0 -> refused by the wrapper, reported, verify passes" "$TMP/v5" eval \
+  '[[ $vrc == 0 ]] && grep -qF "default build: the wrapper refused a wrong UF2 (exit 3) – use --no-sysbuild" "$TMP/v5"'
+runverify "$TMP/v6" FAKE_SB_RC=1
+check "verify: default build fails -> reported, verify passes" "$TMP/v6" eval '[[ $vrc == 0 ]] && grep -qF "default build: build failed (rc 1)" "$TMP/v6"'
+runverify "$TMP/v7" FAKE_SB_BASE=0x0 NRF_UF2_BASE=off
+check "verify: wrapper check off and a wrong default image -> verify fails (its own check)" "$TMP/v7" eval '[[ $vrc != 0 ]] && grep -qF "the wrapper'"'"'s check missed it" "$TMP/v7"'
+runverify "$TMP/v8" FAKE_GIT_REFUSE=1
+check "verify: git refuses the workspace (safe.directory) -> fails" "$TMP/v8" eval '[[ $vrc != 0 ]] && grep -qF "safe.directory" "$TMP/v8"'
+
+echo "nrf-plugin-mock.sh: bash $BASH_VERSION – $npass passed, $nfail failed"
+(( nfail == 0 ))
