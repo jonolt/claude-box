@@ -222,7 +222,7 @@ check "16 wiring: devices_only is set only in the option block" - \
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).
-LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_prune log_start log_end on_exit_all step_ts)
+LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_dir_open log_prune log_create log_start log_end on_exit_all step_ts)
 : >"$TMP/log.sh"
 for f in "${LOG_FUNCS[@]}"; do
   extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || { echo "FAIL extract: not found: setup:$f"; exit 1; }
@@ -256,6 +256,7 @@ case \$mode in
   abort) abort "✗ ABORT: test abort" "hint line" ;;
   rc3)   exit 3 ;;
   sleep) sleep 20; echo "not reached" ;;
+  wait)  for _ in \$(seq 100); do [[ -e '$TMP/go' ]] && break; sleep 0.1; done; echo "after the swap" ;;
   many)  for i in \$(seq 2000); do echo "line \$i"; done; echo "after many" >&2 ;;
   ts)    step_ts "'p': sys build start" ;;
   fds)   echo "\$log_out \$log_err" >'$TMP/logfds'; ls -1 /proc/\$log_tee/fd >'$TMP/teefds' ;;
@@ -340,12 +341,65 @@ for d in $(seq -w 1 25); do : >"$D6/setup-202601$d-000000.log"; done
 echo victim >"$TMP/victim"; ln -s "$TMP/victim" "$D6/setup-20000101-000000.log"
 bash "$TMP/logh.sh" "$D6" ok >"$TMP/l6.term" 2>&1; rc=$?
 kept() { find "$D6" -maxdepth 1 -type f -regextype posix-extended -regex ".*/setup-[0-9]{8}-[0-9]{6}\.log" | wc -l; }
-check "17 retention: 20 logs kept (the newest), the 6 oldest removed" "$TMP/l6.term" eval \
+check "17 retention: 20 logs kept (the new one and the 19 newest old ones), the 6 oldest removed" "$TMP/l6.term" eval \
   "[[ \$rc == 0 && \$(kept) == 20 && ! -e '$D6/setup-20260106-000000.log' && -e '$D6/setup-20260107-000000.log' \
      && -e '$D6/setup-20260125-000000.log' ]] && tail -1 '$(newlog "$D6")' | grep -q ', done\$'"
 check "17 retention: other names and a symlink with a log name are untouched (target intact)" - eval \
   "[[ -e '$D6/setup-keep.txt' && -e '$D6/notes.log' && -e '$D6/setup-2026-01-01.log' && -e '$D6/setup-20250101-000000.log.bak' \
      && -L '$D6/setup-20000101-000000.log' && \$(cat '$TMP/victim') == victim ]]"
+
+# 5e2. future-dated logs (clock stepped back, G5 Bishop.6/S-opus.5): 25 logs named after the run's own
+# time -> the folder is pruned BEFORE the new file is created, so the current log survives, with line 1, 0600
+mkparent "$TMP/l15"; D15=$TMP/l15/var/log/claude-box; mkdir -m 750 "$D15"
+for d in $(seq -w 1 25); do : >"$D15/setup-209912$d-000000.log"; done
+bash "$TMP/logh.sh" "$D15" ok >"$TMP/l15.term" 2>&1; rc=$?
+F15=$(sed -n 's/^log: //p' "$TMP/l15.term")
+check "17 retention: 25 future-dated logs -> the current log survives (line 1, mode 600, last line), 20 in all" "$TMP/l15.term" eval \
+  "[[ \$rc == 0 && -f '$F15' && \$('$REAL_STAT' -c %a '$F15') == 600 && \$(logs '$D15' | wc -l) == 20 ]] \
+   && head -1 '$F15' | grep -q ' claude-box-setup start, sha256 ' && tail -1 '$F15' | grep -q ', done\$' \
+   && [[ ! -e '$D15/setup-20991201-000000.log' && -e '$D15/setup-20991207-000000.log' ]]"
+
+# 5e3. the folder is swapped DURING the run (G5 Franks@opus.1, Bishop.1, R-sonnet.2: a group-writable
+# parent lets that group rename it): the old folder is moved away and a symlink to another folder put
+# in its place -> nothing lands in the symlink's target; the rest of the run and the last line go to
+# the file that was created (it is written through its fd, never reopened by path)
+mkparent "$TMP/l16"; D16=$TMP/l16/var/log/claude-box; mkdir -m 750 "$TMP/l16/elsewhere"; rm -f "$TMP/go"
+bash "$TMP/logh.sh" "$D16" wait >"$TMP/l16.term" 2>&1 &
+cpid=$!
+for _ in $(seq 50); do [[ -n $(logs "$D16") ]] && grep -q 'err line' "$(newlog "$D16")" 2>/dev/null && break; sleep 0.1; done
+n16=$(logs "$D16"); mv "$D16" "$D16.old"; ln -s "$TMP/l16/elsewhere" "$D16"; touch "$TMP/go"
+wait "$cpid"; rc=$?
+check "17 swap: folder swapped for a symlink during the run -> nothing in the target, the moved file has the rest and the last line" "$TMP/l16.term" eval \
+  "[[ \$rc == 0 && -n '$n16' && -z \$(ls -A '$TMP/l16/elsewhere') ]] && grep -qx 'after the swap' '$D16.old/$n16' \
+   && tail -1 '$D16.old/$n16' | grep -q ', done\$' && [[ \$('$REAL_STAT' -c %a '$D16.old/$n16') == 600 ]]"
+rm -f "$TMP/go"
+# swaps between the path check and the folder fd: log_dir_open checks the HELD folder
+# dopen KIND – log_dir_ok on a good folder, then KIND replaces it, then log_dir_open (rc printed)
+dopen() {
+  local b=$TMP/l17-$1; mkparent "$b"; mkdir -m 750 "$b/other"
+  ( PATH=$TMP/stub:$PATH; source "$TMP/log.sh"; LOG_DIR=$b/var/log/claude-box
+    log_dir_ok || { echo "log_dir_ok failed"; exit 9; }
+    mv "$LOG_DIR" "$LOG_DIR.old"
+    case $1 in
+      symlink) ln -s "$b/other" "$LOG_DIR" ;;
+      foreign) mkdir -m 770 "$LOG_DIR"; chmod 770 "$LOG_DIR" ;;
+      fifo)    mkfifo "$LOG_DIR" ;;
+      same)    mv "$LOG_DIR.old" "$LOG_DIR" ;;
+    esac
+    timeout 5 bash -c 'source "$1"; LOG_DIR=$2; log_dir_open' _ "$TMP/log.sh" "$LOG_DIR"; echo "rc=$?" ) >"$TMP/dopen.out" 2>&1
+}
+for k in symlink foreign fifo; do
+  dopen "$k"
+  check "17 swap: folder replaced by a $k between the check and the open -> log_dir_open refuses (no hang)" "$TMP/dopen.out" \
+    eval "grep -qx 'rc=1' '$TMP/dopen.out'"
+done
+dopen same
+check "17 swap: control – the same folder -> log_dir_open accepts it" "$TMP/dopen.out" eval "grep -qx 'rc=0' '$TMP/dopen.out'"
+# a created file that fails the check (here: not root's – no stat stub) is removed again, no stub left
+mkparent "$TMP/l18"; D18=$TMP/l18/var/log/claude-box; mkdir -m 750 "$D18"
+( source "$TMP/log.sh"; exec {log_dfd}<"$D18"; log_create "/proc/self/fd/$log_dfd/setup-20260101-000000.log"; echo "rc=$? fd=${log_fd:-none}" ) >"$TMP/l18.out" 2>&1
+check "17 create: a new file that fails the owner/mode check -> rc 1, removed again, no fd kept" "$TMP/l18.out" eval \
+  "grep -qx 'rc=1 fd=none' '$TMP/l18.out' && [[ -z \$(ls -A '$D18') ]]"
 
 # 5f. refused folders: nothing is written, setup aborts before its first output
 refused() {  # refused NAME DIR

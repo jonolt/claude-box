@@ -109,11 +109,16 @@ Mitigation, enforced by `claude-box-review`:
   deleted; aborted runs (also a mistyped option or `--show-updates`) count toward the 20, so a
   series of failed runs can push out the log of the last good one – copy a log you want to keep.
   Setup aborts before changing anything if `/var/log/claude-box` is a symlink, not a folder, not
-  root's or writable by others, or if `/var/log` is not root's or is world-writable. Accepted
-  residual: a **group-writable** `/var/log` is allowed (Ubuntu's default is `root:syslog 0775`);
-  a member of that group (the syslog daemon's) could swap `/var/log/claude-box` between setup's
-  check and the file's creation and so make root write or prune exactly-named log files in a
-  folder of its choosing.
+  root's or writable by others, or if `/var/log` is not root's or is world-writable. A
+  **group-writable** `/var/log` is allowed (Ubuntu's default is `root:syslog 0775`); a member of
+  that group (the syslog daemon's) can rename `/var/log/claude-box` at any time. So setup checks
+  the folder, then opens it **once** and checks the folder it holds (root's, writable by nobody
+  else, still the one at that path); it prunes and creates the file only through that held folder,
+  and writes the file only through its own descriptor (line 1, `tee`, the last line) – nothing is
+  reopened by path, so a folder swapped during the run gets nothing. Accepted residual: that group
+  can still rename the folder away (the logs then sit under another name, and the `log:` line names
+  the old path) or move **another** folder that is root's and writable by root alone into its place
+  before a run – setup then writes and prunes exactly-named `setup-….log` files there.
   Not logged: a run stopped by the very first checks (script placement, not run via sudo). Setup's
   stdout and stderr both reach the terminal through `tee` (same text; `2>` of the caller no longer
   separates them), so programs started by setup see a pipe, not a terminal. If setup's output is

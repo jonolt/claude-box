@@ -176,17 +176,19 @@ CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
 #               XDG_RUNTIME_DIR – runtime directory /run/user/<uid>, needed by rootless Podman
 #               DBUS_SESSION_BUS_ADDRESS – session bus of "claude"; without it Podman cannot
 #               use systemd cgroups and prints warnings
-#   log_fds_close – the run log's saved terminal fds are not handed to podman (SETUP RUN LOG)
+#   log_fds_close – the run log's saved terminal fds and its file fd are not handed to podman (SETUP RUN LOG)
 as_claude() {
   local uid; uid=$(id -u "$U")
   ( cd /tmp && log_fds_close && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" )
 }
 # log_fds_close – in a subshell before running a program: close the run log's copies of the
-# terminal ({log_out}, {log_err}; nothing before log_start). Only those – stdout/stderr (tee's pipe)
+# terminal ({log_out}, {log_err}) and its file fd ({log_fd}, writable – a program running as
+# another user must not get it); nothing before log_start. Only those – stdout/stderr (tee's pipe)
 # stay, the program writes its output there.
 log_fds_close() {
   if [[ -n ${log_out:-} ]]; then exec {log_out}>&- {log_err}>&-; fi
+  if [[ -n ${log_fd:-} ]]; then exec {log_fd}>&-; fi
   return 0
 }
 
@@ -1160,17 +1162,30 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 # which need no log) writes a copy of its terminal output to $LOG_DIR/setup-YYYYMMDD-HHMMSS.log.
 #   folder  root:root 0750, created if missing; it must be a real folder (no symlink) owned by root
 #           that nobody else can write (root_policy), in a root-owned parent that is not
-#           world-writable – else setup aborts before anything is changed. (A group-writable parent,
-#           e.g. Ubuntu's /var/log root:syslog 0775, is accepted: that group could swap the folder.)
-#   file    0600 (umask 077), created with noclobber (O_EXCL: no existing file or symlink is opened)
+#           world-writable – else setup aborts before anything is changed. A group-writable parent
+#           (e.g. Ubuntu's /var/log root:syslog 0775, measured 2026-12-24) is accepted: that group
+#           can rename the folder, so setup never trusts the path after the check – it opens the
+#           folder ONCE as an fd ($log_dfd), checks THAT folder (owner root, nobody else can write,
+#           still the one at $LOG_DIR), and prunes and creates only through it
+#           (/proc/self/fd/<fd>/<name>, resolved on the held folder, not by path).
+#   file    0600 (umask 077), created ONCE with noclobber through the folder fd, then written only
+#           through its own fd ($log_fd: line 1, tee via /dev/fd/<fd>, the last line) – never
+#           reopened by path. noclobber refuses an existing regular file and any symlink, but would
+#           open an existing FIFO or device (measured, box bash 5.2.37): the name is checked free
+#           just before, only root can create in the checked folder, and the opened fd must be a
+#           regular file owned by root, mode 600, the same file as the name in the held folder.
+#           A file that fails that check after creation is removed again (no stub is left).
 #   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
 #           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
 #           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130);
 #           the terminal's last line is 'log: <path>' (not in the file)
-#   keep    the newest $LOG_KEEP files named exactly setup-<8 digits>-<6 digits>.log; nothing else
-#           in the folder is touched, symlinks are never followed or removed
-# How: stdout and stderr of setup go into ONE pipe to 'tee -p -a FILE' (exec > >(…) 2>&1); tee
-# writes to the terminal (setup's original stdout) and the file. Consequences: stdout and stderr
+#   keep    the newest $LOG_KEEP files named exactly setup-<8 digits>-<6 digits>.log, the new one
+#           included: the folder is pruned to $LOG_KEEP - 1 BEFORE the new file is created, so the
+#           current run's file is never pruned (also not when older names sort after it, e.g. after
+#           a clock step back); nothing else in the folder is touched, symlinks are never followed
+#           or removed
+# How: stdout and stderr of setup go into ONE pipe to 'tee -p -a /dev/fd/<log_fd>' (exec > >(…)
+# 2>&1); tee writes to the terminal (setup's original stdout) and the file. Consequences: stdout and stderr
 # both reach the terminal through tee's stdout (same text, same order; a separate 2>file of the
 # caller no longer splits them); setup's children see a pipe, not a terminal, as stdout (as with
 # the '| tee' used before); stdin and the controlling terminal are unchanged, so 'timeout
@@ -1184,34 +1199,63 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 # writes the last line anyway (later output may follow it).
 LOG_DIR=/var/log/claude-box
 LOG_KEEP=20
-log_file="" log_tee="" log_t0="" log_out="" log_err=""
+log_file="" log_tee="" log_t0="" log_out="" log_err="" log_fd="" log_dfd=""
 exit_hooks=()   # functions the EXIT trap runs, in order, before the log's last line (on_exit_all)
-# log_dir_ok – create the folder if missing; true if parent and folder are as above
+# log_dir_ok – create the folder if missing; true if parent and folder are as above (by path)
 log_dir_ok() {
   local parent=${LOG_DIR%/*}
   [[ -n $parent && ! -L $parent && -d $parent && $(stat -c %u "$parent") == 0 \
      && -z $(find "$parent" -maxdepth 0 -perm /002) ]] || return 1
   if [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
-    mkdir -m 0750 -- "$LOG_DIR" && chown root:root -- "$LOG_DIR" || return 1
+    # chown -h: a symlink swapped in after the mkdir is not followed (root_policy then refuses it)
+    mkdir -m 0750 -- "$LOG_DIR" && chown -h root:root -- "$LOG_DIR" || return 1
   fi
   root_policy d "$LOG_DIR"
 }
-# log_prune – keep the newest $LOG_KEEP logs (names sort by time: fixed width, C collation)
+# log_dir_open – open the checked folder as an fd ($log_dfd) and check the HELD folder: a folder
+# ('DIR/.' – a FIFO swapped in is never opened), owner root, nobody else can write, and still the
+# one at $LOG_DIR (not a symlink, same device and inode). From here on only the fd is used.
+log_dir_open() {
+  local m
+  { exec {log_dfd}<"$LOG_DIR/."; } 2>/dev/null || { log_dfd=""; return 1; }
+  m=$(stat -L -c '%u %a' -- "/proc/self/fd/$log_dfd") || return 1
+  [[ -d /proc/self/fd/$log_dfd && ! -L $LOG_DIR && /proc/self/fd/$log_dfd -ef $LOG_DIR && $m =~ ^0\ ([0-7]+)$ ]] \
+    && (( (8#${BASH_REMATCH[1]} & 8#022) == 0 ))
+}
+# log_prune – keep the newest $LOG_KEEP - 1 logs in the HELD folder (names sort by time: fixed
+# width, C collation); runs before the new file is created
 log_prune() {
-  local LC_ALL=C f n
+  local LC_ALL=C f n d=/proc/self/fd/$log_dfd
   local -a logs=()
-  for f in "$LOG_DIR"/setup-*.log; do
+  [[ -n $log_dfd ]] || return 0
+  for f in "$d"/setup-*.log; do
     n=${f##*/}
     if [[ $n =~ ^setup-[0-9]{8}-[0-9]{6}\.log$ && -f $f && ! -L $f ]]; then logs+=("$n"); fi
   done
-  (( ${#logs[@]} > LOG_KEEP )) || return 0
-  for n in "${logs[@]:0:${#logs[@]}-LOG_KEEP}"; do rm -f -- "${LOG_DIR:?}/$n" || true; done
+  (( ${#logs[@]} > LOG_KEEP - 1 )) || return 0
+  for n in "${logs[@]:0:${#logs[@]}-(LOG_KEEP-1)}"; do rm -f -- "$d/$n" || true; done
   return 0
+}
+# log_create PATH – create PATH (a name in the held folder) with noclobber and umask 077 and open
+# it for appending as $log_fd; true if the fd is a regular file owned by root, mode 600, and is PATH.
+# On a failed check the file just created is removed again (it is ours: same file as the fd).
+log_create() {
+  local p=$1 c um
+  local -
+  um=$(umask); umask 077; set -o noclobber
+  { exec {c}>"$p"; } || { umask "$um"; return 1; }
+  umask "$um"
+  exec {log_fd}>>"/proc/self/fd/$c"; exec {c}>&-   # O_APPEND, like tee's -a: no write overwrites another
+  if [[ -f /proc/self/fd/$log_fd && /proc/self/fd/$log_fd -ef $p \
+        && $(stat -L -c '%u %a' -- "/proc/self/fd/$log_fd") == "0 600" ]]; then return 0; fi
+  if [[ /proc/self/fd/$log_fd -ef $p ]]; then rm -f -- "$p" || true; fi
+  exec {log_fd}>&-; log_fd=""
+  return 1
 }
 # log_start ARG… (setup's options) – create the file, write line 1, start tee, set the EXIT trap
 log_start() {
-  local sha opts i f
-  log_dir_ok || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
+  local sha opts i n p
+  log_dir_ok && log_dir_open || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
                       "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
                       "a symlink or a foreign folder there is not used; remove it, then run setup again"
   tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 \
@@ -1219,27 +1263,28 @@ log_start() {
   sha=$(sha256sum < "$self_path") && sha=${sha:0:64} && [[ $sha =~ ^[0-9a-f]{64}$ ]] \
     || abort "✗ ABORT: cannot hash $self_path (for the run log)"
   if (( $# )); then opts=$(printf ' %q' "$@"); else opts=" (none)"; fi
+  log_prune
   # One name per second: a run in the same second (it fails at setup's lock anyway) waits a second
   for i in 1 2 3; do
-    f=$LOG_DIR/setup-$(date +%Y%m%d-%H%M%S).log
-    [[ -e $f || -L $f ]] || break
-    f=""; sleep 1
+    n=setup-$(date +%Y%m%d-%H%M%S).log; p=/proc/self/fd/$log_dfd/$n
+    [[ -e $p || -L $p ]] || break
+    n=""; sleep 1
   done
   log_t0=$(date +%s)
-  [[ -n $f ]] && ( umask 077; set -o noclobber
-    printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" > "$f" ) \
-    && [[ -f $f && ! -L $f && $(stat -c '%u %a' "$f") == "0 600" ]] \
+  [[ -n $n ]] && log_create "$p" \
+    && printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" >&"$log_fd" \
     || abort "✗ ABORT: cannot create the run log in $LOG_DIR"
-  log_file=$f
-  log_prune
+  exec {log_dfd}<&-; log_dfd=""   # the folder fd is not needed any more (not handed to children)
+  log_file=$LOG_DIR/$n
   exec {log_out}>&1 {log_err}>&2
-  # tee gets neither saved terminal copy (they are set here, so the close cannot fail)
-  exec > >(exec {log_out}>&- {log_err}>&-; trap '' INT TERM HUP; exec tee -p -a -- "$f") 2>&1
+  # tee gets neither saved terminal copy (they are set here, so the close cannot fail); it opens the
+  # log through setup's fd (/dev/fd/N: the same file, never the path)
+  exec > >(exec {log_out}>&- {log_err}>&-; trap '' INT TERM HUP; exec tee -p -a -- "/dev/fd/$log_fd") 2>&1
   log_tee=$!
   trap on_exit_all EXIT
 }
 # log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
-# write the rest (at most 5 s), then the last line, straight into the file; the terminal gets one
+# write the rest (at most 5 s), then the last line, through the log's fd; the terminal gets one
 # more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only)
 log_end() {
   local rc=$1 i=0 res=done
@@ -1247,7 +1292,7 @@ log_end() {
   exec 1>&"$log_out" 2>&"$log_err"
   while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
   (( rc == 0 )) || res="ABORT $rc"
-  printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" >> "$log_file" 2>/dev/null || true
+  printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" >&"$log_fd" 2>/dev/null || true
   echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
 }
 # The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
