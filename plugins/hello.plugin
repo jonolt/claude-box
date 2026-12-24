@@ -68,8 +68,11 @@ smoke() {
   sm_expect "3 jq (@apt)" 0 2 "$rc" "$out"
   rc=0; out=$(id -u 2>&1) || rc=$?
   sm_expect "4 runs as box" 0 1000 "$rc" "$out"
-  rc=0; out=$(LC_ALL=C touch "$P/x" 2>&1) || rc=$?
-  sm_expect "5 /opt/hello read-only" 1 "touch: cannot touch '$P/x': Read-only file system" "$rc" "$out"
+  # check 5: a non-zero status and no file – not touch's exact text (it differs between GNU and
+  # uutils coreutils and with the locale; G5 Franks@opus.8)
+  rc=0; out=$(touch "$P/x" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ] && [ ! -e "$P/x" ]; then sm_res PASS "5 /opt/hello read-only" "rc=$rc"
+  else sm_res FAIL "5 /opt/hello read-only" "rc=$rc (expected non-zero), $P/x $( [ -e "$P/x" ] && echo created || echo absent) (expected absent), output ${out@Q}"; fi
   rc=0; out=$({ printf 'ok\n' > "$W/probe" && cat "$W/probe"; } 2>&1) || rc=$?
   sm_expect "6 writes below $W" 0 ok "$rc" "$out"
   rc=0; out=$(bash "$P/.plugin" no-such-subcommand 2>&1) || rc=$?

@@ -151,7 +151,9 @@ check "env: hello.plugin v3 (smoke in a mktemp folder) still parses, version 3" 
 # name and run against a fake tree – the real build() writes $P/bin/hello, $P/.plugin is the real
 # file (check 7 runs its dispatcher), /work is a scratch folder. Stubs (the box has none of these as
 # in the image): jq, id -u (1000 = box), and touch (the mock tree is writable, the image's /opt is
-# not – the stub prints the EROFS text check 5 expects; that text is unmeasured, D-76).
+# not – the stub fails with GNU's EROFS text; TOUCH=uutils: another text, TOUCH=ok: it creates the
+# file and succeeds, TOUCH=rc1made: it creates the file but exits 1). Check 5 decides on the status
+# and the file only (G5 Franks@opus.8), never on the text.
 HS=$TMP/hsmoke; mkdir -p "$HS/opt/hello" "$HS/work" "$HS/stub"
 for f in build sm_res sm_expect smoke; do extract "$HERE/../plugins/hello.plugin" "$f"; done >"$HS/fns.sh"
 cp "$HERE/../plugins/hello.plugin" "$HS/opt/hello/.plugin"
@@ -159,6 +161,11 @@ printf '#!/bin/sh\n[ "$1 $2" = "-n 1 + 1" ] && echo 2\n' >"$HS/stub/jq"
 printf '#!/bin/sh\n[ "$1" = -u ] && echo 1000\n' >"$HS/stub/id"
 cat >"$HS/stub/touch" <<'EOS'
 #!/bin/sh
+case ${TOUCH:-} in
+  uutils)  echo "touch: cannot touch '$1': Read-only file system (os error 30)" >&2; exit 1 ;;
+  ok)      : >"$1"; exit 0 ;;
+  rc1made) : >"$1"; exit 1 ;;
+esac
 echo "touch: cannot touch '$1': Read-only file system" >&2; exit 1
 EOS
 chmod 755 "$HS/stub/"*
@@ -172,6 +179,17 @@ check "hello smoke: 7 PASS, SUMMARY 7/0, rc 0, nothing left below /work" "$HS/ou
   '(( hrc == 0 )) && [[ $(grep -c "^PASS " "$HS/out") == 7 && $(grep -c "^FAIL " "$HS/out") == 0 \
       && $(tail -1 "$HS/out") == "SUMMARY: 7 passed, 0 failed" && -z $(ls -A "$HS/work") ]] \
    && grep -qxF "PASS 7 unknown subcommand: rc 2, no output (the no-smoke convention) – rc=2" "$HS/out"'
+TOUCH=uutils hsmoke hello-from-the-hello-plugin "$HS/work"
+check "hello smoke 5: another touch error text (uutils-like), rc 1, no file -> PASS 5" "$HS/out" eval \
+  '(( hrc == 0 )) && grep -qxF "PASS 5 /opt/hello read-only – rc=1" "$HS/out"'
+TOUCH=ok hsmoke hello-from-the-hello-plugin "$HS/work"
+check "hello smoke 5: touch succeeds and creates the file -> FAIL 5 (rc 0, created), rc 1" "$HS/out" eval \
+  '(( hrc == 1 )) && grep -qF "FAIL 5 /opt/hello read-only – rc=0 (expected non-zero), $HS/opt/hello/x created (expected absent)" "$HS/out"'
+rm -f -- "$HS/opt/hello/x"
+TOUCH=rc1made hsmoke hello-from-the-hello-plugin "$HS/work"
+check "hello smoke 5: touch exits 1 but the file exists -> FAIL 5" "$HS/out" eval \
+  '(( hrc == 1 )) && grep -qF "FAIL 5 /opt/hello read-only – rc=1 (expected non-zero), $HS/opt/hello/x created (expected absent)" "$HS/out"'
+rm -f -- "$HS/opt/hello/x"
 hsmoke wrong-greeting "$HS/work"
 check "hello smoke: a wrong greeting -> FAIL 1 naming both outputs, SUMMARY 6/1, rc 1" "$HS/out" eval \
   '(( hrc == 1 )) && grep -qF "FAIL 1 hello greets (@path, @env) – rc=0 (expected 0), output '"'"'wrong-greeting'"'"'" "$HS/out" \
