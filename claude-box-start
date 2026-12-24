@@ -348,7 +348,7 @@ project_image_entry() {
         #   (mkdir by root: root's, 755), then the same folder guard and fix as the mode fix – else an
         #   install into a group-writable or missing folder would fail root_policy again (a loop).
         #   Without a recorded sha256 there is nothing to check against: no install line at all.
-        #   ASSUMPTION (Franks.2 TOCTOU, accepted as documented): the reviewed copy is only yours
+        #   ASSUMPTION (G2 Franks.2 TOCTOU – not fixed, open on the fix list): the reviewed copy is only yours
         #   (setup step 4d: $REVIEWED_ROOT mode 700, claude cannot read it), so nobody else can swap
         #   plugins/$p.plugin between the sha256 check and the install.
         if [[ -n ${rsha[i]-} ]]; then
