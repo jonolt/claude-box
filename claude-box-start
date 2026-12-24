@@ -349,14 +349,28 @@ project_image_entry() {
         #   (mkdir by root: root's, 755), then the same folder guard and fix as the mode fix – else an
         #   install into a group-writable or missing folder would fail root_policy again (a loop).
         #   Without a recorded sha256 there is nothing to check against: no install line at all.
-        #   ASSUMPTION (G2 Franks.2 TOCTOU – not fixed, open on the fix list): the reviewed copy is only yours
-        #   (setup step 4d: $REVIEWED_ROOT mode 700, claude cannot read it), so nobody else can swap
-        #   plugins/$p.plugin between the sha256 check and the install.
+        #   The sha256 is checked on the copy root installs, not on the source (G5 D-opus.6, a
+        #   confirmed defect: checking plugins/$p.plugin and then installing it by path read it twice,
+        #   and a writer of the cwd could swap it in between): root copies the source ONCE into a
+        #   fresh root-owned temp file in /root (sudo mktemp: mode 600, random name; /root is root's
+        #   alone, so nobody else can change or swap the copy), hashes THAT copy, and only on a match
+        #   renames it into the plugin folder (mv -T: never into a folder or a symlinked one at that
+        #   name); else the copy is removed again and nothing is installed. So the source may stay
+        #   relative: a swap before the copy fails the check, one after it is not read any more – the
+        #   installed bytes are the checked bytes either way. The text still sends you to the
+        #   reviewed copy (it says which version is meant). Setup and start never read
+        #   /root/claude-box-reinstall.* (setup names /root only in lists of refused paths, start not
+        #   at all apart from these printed hints). ASSUMPTION: /root on another filesystem than $PLUGIN_DIR (e.g. a btrfs
+        #   subvolume) makes the mv a copy as root from the root-only temp file – not atomic (a
+        #   start meanwhile sees a partial file and aborts on the sha256), still only checked bytes.
+        #   ASSUMPTION: mv -T exists in both coreutils (GNU: yes, box; uutils 0.10.0: from memory,
+        #   VERIFY BEFORE USE on Ubuntu – without it the line fails closed: "not installed").
         if [[ -n ${rsha[i]-} ]]; then
           reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
                   "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
-                  "if missing, checks and fixes the folder, then installs only if the sha256 matches; then it lists the current state:" \
-                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/ || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf")
+                  "if missing, checks and fixes the folder, copies the file into a root-only temp file in /root, and moves that copy into" \
+                  "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
+                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/$p.plugin \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
                   "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \

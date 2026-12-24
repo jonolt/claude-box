@@ -1403,7 +1403,9 @@ pf_reinst() {
   pf_abort "$1" && [[ -n $sha ]] \
     && grep -qF "from your REVIEWED copy – in its folder /srv/claude-reviewed/<repo>" "$PIE/out" \
     && grep -qF "never in /srv/claude-work/…, which the sandbox can write" "$PIE/out" \
-    && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && echo \"$sha  plugins/$1.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$1.plugin $PIE/pd/ || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
+    && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/$1.plugin \"\$t\" && echo \"$sha  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $PIE/pd/$1.plugin || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
+    && grep -qF "copies the file into a root-only temp file in /root, and moves that copy into" "$PIE/out" \
+    && grep -qF "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" "$PIE/out" \
     && [[ $(grep -c 'sudo install' "$PIE/out") == 1 ]]
 }
 # pf_nosha NAME – no recorded sha256: no install line at all (it could not check), the record is
@@ -1492,22 +1494,54 @@ o=$(gfix "$G/dirlink" "$G/dirlink/esp-idf.plugin")
 check "T7b: printed mode fix: the plugin folder a symlink -> its target untouched, 'not changed'" - eval \
   '[[ $(stat -c %a "$G/realdir") == 700 && $o == *"not (fully) changed"* ]]'
 # the printed reinstall line, run for real (as you): in a scratch "reviewed copy" folder, sudo runs the
-# command directly, $PIE/pd -> a scratch plugin folder; it installs only if the sha256 matches
+# command directly, $PIE/pd -> a scratch plugin folder, /root/claude-box-reinstall -> $R/root/… (TEST
+# ONLY: the temp file's folder; RROOT=missing: none, so mktemp fails); it installs only if the sha256
+# OF THE COPY matches. SWAP=install|check: the stub swaps the reviewed file for a bad one right before
+# the 'install' (the source copy) or the 'sha256sum' (after the copy) – a writer of the cwd (D-opus.6).
+# CALLS: every sudo'd program name, in order.
 rinst() {  # rinst REVIEWED PDIR – runs the printed line in REVIEWED with $PIE/pd -> PDIR; sets ro (output), rrc
   local l=${RL//"$PIE/pd"/"$2"}; l=${l//'" = 0 ]'/'" = '"$EUID"' ]'}
-  ro=$( cd "$1" && sudo() { [[ $1 == chown ]] || "$@"; } && eval "$l" 2>&1 ); rrc=$?
+  l=${l//\/root\/claude-box-reinstall/"$R/root/claude-box-reinstall"}
+  rm -rf -- "$R/root"; [[ ${RROOT:-} == missing ]] || mkdir -m 700 -- "$R/root"; : >"$R/calls"
+  ro=$( cd "$1" && sudo() { echo "$1" >>"$R/calls"
+                            if [[ ${SWAP:-} == "$1" ]]; then cp -- "$R/bad.plugin" plugins/esp-idf.plugin; fi
+                            [[ $1 == chown ]] || "$@"; } && eval "$l" 2>&1 ); rrc=$?
 }
 R=$TMP/reinst; mkdir -p "$R/rev/plugins" "$R/pd1" "$R/pd2" "$R/pd3" "$R/ext"
+printf '# @name %s\nbuild: evil\n' esp-idf >"$R/bad.plugin"
 printf '# @name %s\n' esp-idf >"$R/rev/plugins/esp-idf.plugin"; chmod 600 "$R/rev/plugins/esp-idf.plugin"
 rinst "$R/rev" "$R/pd1"
 check "T7b: printed reinstall: the reviewed file matches the record -> installed, mode 644, same bytes" - eval \
-  '[[ $RL == *" plugins/esp-idf.plugin $PIE/pd/ || echo "* ]] && (( rrc == 0 )) && [[ -f $R/pd1/esp-idf.plugin && ! -L $R/pd1/esp-idf.plugin \
+  '[[ $RL == *" plugins/esp-idf.plugin \"\$t\" && echo "* ]] && (( rrc == 0 )) && [[ -z $(ls -A "$R/root") ]] && [[ -f $R/pd1/esp-idf.plugin && ! -L $R/pd1/esp-idf.plugin \
       && $(stat -c %a "$R/pd1/esp-idf.plugin") == 644 ]] && cmp -s "$R/rev/plugins/esp-idf.plugin" "$R/pd1/esp-idf.plugin"'
 sed -i '1s/^#/!/' "$R/rev/plugins/esp-idf.plugin"   # one byte edited, same length
 rinst "$R/rev" "$R/pd2"
-check "T7b: printed reinstall: a one-byte-edited reviewed file -> non-zero exit, nothing installed" - eval \
-  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd2") && $ro == *FAILED* && $ro == *"not installed – the current state:"* ]]'
+check "T7b: printed reinstall: a one-byte-edited reviewed file -> non-zero exit, nothing installed, temp copy removed" - eval \
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd2") && -z $(ls -A "$R/root") && $ro == *FAILED* && $ro == *"not installed – the current state:"* ]]'
 sed -i '1s/^!/#/' "$R/rev/plugins/esp-idf.plugin"
+# D-opus.6: the reviewed file swapped for a bad one between check and install (Gibbs check: 13/50 bad
+# installs with the old check-the-source line) – here deterministic, right before root's copy, and
+# right after it: the installed file is never the bad one
+cp -- "$R/rev/plugins/esp-idf.plugin" "$R/good.plugin"; mkdir -p "$R/pd7" "$R/pd8"
+SWAP=install rinst "$R/rev" "$R/pd7"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
+check "T7b: printed reinstall: source swapped right before root's copy -> nothing installed, temp copy removed (D-opus.6)" - eval \
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd7") && -z $(ls -A "$R/root") && $ro == *"not installed – the current state:"* ]] && grep -qx install "$R/calls"'
+SWAP=sha256sum rinst "$R/rev" "$R/pd8"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
+check "T7b: printed reinstall: source swapped after root's copy -> the checked copy installed (644, the good bytes), temp gone (D-opus.6)" - eval \
+  '(( rrc == 0 )) && [[ $(stat -c %a "$R/pd8/esp-idf.plugin") == 644 && -z $(ls -A "$R/root") ]] && cmp -s "$R/good.plugin" "$R/pd8/esp-idf.plugin" \
+      && grep -qx sha256sum "$R/calls"'
+mkdir -p "$R/pd9"; RROOT=missing rinst "$R/rev" "$R/pd9"
+check "T7b: printed reinstall: the root temp file cannot be created -> nothing copied or installed" - eval \
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd9") && $ro == *"not installed – the current state:"* ]] && ! grep -qxE "install|sha256sum|mv" "$R/calls"'
+mkdir -p "$R/pd10/esp-idf.plugin" "$R/extdir" "$R/pd11"; ln -s "$R/extdir" "$R/pd11/esp-idf.plugin"
+rinst "$R/rev" "$R/pd10"; o10=$ro   # (the line's rc is the final ls's: 0 here, the folder exists)
+rinst "$R/rev" "$R/pd11"
+check "T7b: printed reinstall: a folder at the file's name -> nothing moved into it, not installed, temp copy removed (mv -T)" - eval \
+  '[[ -z $(ls -A "$R/pd10/esp-idf.plugin") && -z $(ls -A "$R/root") && $o10 == *"not installed – the current state:"* ]]'
+check "T7b: printed reinstall: a symlink to a folder at the file's name -> the symlink replaced, nothing moved into its target (mv -T)" - eval \
+  '(( rrc == 0 )) && [[ -z $(ls -A "$R/extdir") && -f $R/pd11/esp-idf.plugin && ! -L $R/pd11/esp-idf.plugin && -z $(ls -A "$R/root") ]] \
+      && cmp -s "$R/good.plugin" "$R/pd11/esp-idf.plugin"'
+
 printf 'outside\n' >"$R/ext/target"; chmod 600 "$R/ext/target"; ln -s "$R/ext/target" "$R/pd3/esp-idf.plugin"
 rinst "$R/rev" "$R/pd3"
 check "T7b: printed reinstall: the target a symlink to an outside file -> outside file unchanged, symlink replaced" - eval \

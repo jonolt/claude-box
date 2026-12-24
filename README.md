@@ -291,10 +291,13 @@ under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never 
 everyone, writable by root alone; run by root, this is the same as the
 `sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). **Reinstalling** a file a project's image was built from (it was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
-check the sha256 recorded in `/etc/claude-box/project-manifests/<project>`
-(`plugin: <name> <version> sha256 <hex>`) before installing, in the same reviewed folder –
-`echo "<hex>  plugins/<name>.plugin" | sha256sum -c - && sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/`;
-the line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes
+in the same reviewed folder, root copies the file once into a root-only temp file, checks the
+sha256 recorded in `/etc/claude-box/project-manifests/<project>` (`plugin: <name> <version> sha256 <hex>`)
+on **that copy**, and only then moves it into place –
+`t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/<name>.plugin "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
+Checking the source first and then installing it by path would read it twice – a writer of the
+folder could swap it in between (G5 D-opus.6); checking the copy root installs makes a swap fail
+the check or come too late. The line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes
 the folder (as the guarded mode fix below), so the reinstalled file does not fail again on the
 folder. If the record has no sha256 for it, there is nothing to check against: install a reviewed
 version, then `sudo claude-box-setup --plugins-only`. The folder `/etc/claude-box/plugins` is
