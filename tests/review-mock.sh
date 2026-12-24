@@ -140,6 +140,7 @@ EOF
 expect "claude-box-team: installed like the other scripts, plus the team rebuild note, no setup run" team <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-team /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-team) /usr/local/bin/claude-box-team
   # claude-box-team changed: teams built before keep the old builder's files (a build with the
@@ -151,6 +152,7 @@ EOF
 expect "start + review: both installed; a claude-box-team below a folder does not count" scripts <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-review /srv/claude-reviewed/proj/claude-box-start /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-review) /usr/local/bin/claude-box-review
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
@@ -158,6 +160,7 @@ EOF
 expect "changed + new plugin: one install line (root, 644), a cmp each, a map hint for the new one, --plugins-only, a rollback line for the changed one only" plugins <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/esp-idf.plugin /srv/claude-reviewed/proj/plugins/new-one.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/esp-idf.plugin) /etc/claude-box/plugins/esp-idf.plugin
@@ -172,6 +175,7 @@ EOF
 expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
@@ -181,6 +185,7 @@ EOF
 expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only), a rollback line" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-setup /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
@@ -193,6 +198,7 @@ EOF
 expect "setup + deleted plugin: the full setup run, then rm" setup-gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-setup /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
   # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
@@ -204,6 +210,7 @@ EOF
 expect "two deleted plugins: one setup && rm command naming both files" gone2 <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
@@ -217,6 +224,7 @@ EOF
 expect "rename (delete + add, no rename detection): the new name gets a map hint, the old one the guarded rm" rename <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/hello2.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello2.plugin) /etc/claude-box/plugins/hello2.plugin
@@ -233,6 +241,7 @@ EOF
 expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-setup /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
   <G>sudo claude-box-setup        # setup changed: rebuilds the image
@@ -240,17 +249,20 @@ EOF
 expect "deleted script: a note, no install line for a missing file" del-script <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # claude-box-start is deleted by this change – /usr/local/bin/claude-box-start stays installed; remove it by hand if that is intended
 EOF
 expect "claude-box-shell (in the known set): installed like the others, no NEW warning" shell <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-shell /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-shell) /usr/local/bin/claude-box-shell
 EOF
 expect "a top-level script outside the known set (setup start review team shell): NEW warning, own install line each" newtool <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-start /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
   # NEW host script – read it in full before installing: claude-box-aaa
@@ -264,6 +276,7 @@ EOF
 expect "top-level claude-box-* names outside claude-box-[a-z]+: listed quoted, never installed; folders ignored" odd-script <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-start /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
   # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-
@@ -277,6 +290,7 @@ EOF
 expect "symlink plugin / symlinked script: notes only, never installed" link <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # claude-box-team is a symlink in this change – not installable, see the warning below
   # plugins/ln.plugin is a symlink in this change – not installable, see the warning below
 EOF
@@ -285,17 +299,20 @@ EOF
 expect "submodule entries (160000) as a plugin and as a script: notes only, never installed" submod <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # claude-box-sm is a submodule entry in this change – not installable, see the warning below
   # plugins/sm.plugin is a submodule entry in this change – not installable, see the warning below
 EOF
 expect "T type change regular -> symlink: a note, no install, no rm, no rollback" t-tolink <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugins/hello.plugin is a symlink in this change – not installable, see the warning below
 EOF
 HBASIS=lbase expect "T type change symlink -> regular: installed as a NEW plugin (map hint), no rollback line" t-back <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/lk.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/lk.plugin) /etc/claude-box/plugins/lk.plugin
@@ -307,12 +324,14 @@ EOF
 HBASIS=lbase expect "deleted symlink plugin and script: never installable, so notes and NO rm / setup line" gone-link <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # claude-box-lnk (deleted) was no regular file before this change – never installable, nothing to remove
   # plugins/lk2.plugin (deleted) was no regular file before this change – never installable, nothing to remove
 EOF
 utf8_want() { cat <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/ok.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/ok.plugin) /etc/claude-box/plugins/ok.plugin
@@ -405,6 +424,17 @@ check "a: 25 deleted plugins: 20 hints and 20 files in the rm, then '… and 5 m
 check "a: exactly 20 valid new plugins and NEW scripts: all 20 shown, no 'more' line" "$TMP/valid20.out" \
   eval "[[ \$(grep -c \"cmp <(git -C $R show HEAD:plugins/v\" '$TMP/valid20.out') == 20 && \$(grep -c '^  # NEW host script' '$TMP/valid20.out') == 20 ]] \
         && ! grep -q 'not shown' '$TMP/valid20.out'"
+
+# (G5 D-opus.9) every block with command lines says once, right after the guard note, to paste it into bash
+bash_note_ok() {
+  local f
+  for f in "$TMP"/*.raw; do
+    grep -q '^  [^#]' "$f" && ! grep -q '^  nothing to install' "$f" || continue
+    [[ $(grep -cxF '  # paste into bash (bash syntax – not for fish or sh; zsh not tested)' "$f") == 1 ]] \
+      && grep -A1 '^  # each command line checks first' "$f" | tail -n 1 | grep -qF '# paste into bash' || { echo "$f"; return 1; }
+  done
+}
+check "a: D-opus.9: every block with command lines has the one 'paste into bash' line after the guard note" - bash_note_ok
 
 # D-opus.1: no printed command may depend on the cwd it is pasted in. relpaths FILE prints every
 # non-'#' line that names a source by a relative path (a word starting with claude-box- or plugins/,

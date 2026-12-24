@@ -79,7 +79,9 @@ reviewed copy (`/srv/claude-reviewed/<project>/…`) and runs git as `git -C <th
 does the same from any directory you paste it in – never from a sandbox-writable cwd. Every
 command line starts with a merge guard, `git -C <copy> merge-base --is-ancestor <commit> HEAD`:
 pasted before the merge it does nothing but print `✗ not merged yet` (a guard per line, because
-pasted lines run one by one). What it prints: for a changed top-level host script
+pasted lines run one by one). The lines use bash syntax (`{ …; }`, `! cmd`, `<(…)`, `$?`): paste
+them into bash – the block says so in its second line; fish or `sh` would reject them, zsh is not
+tested. What it prints: for a changed top-level host script
 (any `claude-box-<a-z>`) `sudo install -m 755 <copy>/claude-box-… /usr/local/bin/` plus a `cmp`
 line for each, and `sudo claude-box-setup` if setup changed; a script outside the known set
 (`setup start review team shell`) gets its own install line after `# NEW host script – read it in

@@ -275,6 +275,8 @@ install_hints() {
     return 0
   fi
   echo "  # each command line checks first that ${commit:0:12} is merged (pasted before the merge: only a ✗ line)"
+  # The lines use bash syntax ({ …; }, ! cmd, <(…), $?, case) – G5 D-opus.9: fish would reject them (not measured)
+  echo "  # paste into bash (bash syntax – not for fish or sh; zsh not tested)"
   if (( ${#scripts[@]} )); then
     # $q is joined by a loop, never put into a printf FORMAT: %q output can hold backslashes, which
     # a format turns into escapes ('\\' -> '\', '\n' -> a newline) – the path would change
