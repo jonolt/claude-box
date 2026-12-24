@@ -491,7 +491,7 @@ verify() {
   ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs ) || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
   uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" || fail "track 2: UF2 check failed"
   echo "nrf verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
-  echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | tr -s ' \t' ' ' || echo 'not found')"
+  echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
   rm -rf /work/zb1
   # 3. the default build (NCS: sysbuild) – reported, not required; a wrong image must be refused
   rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
