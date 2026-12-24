@@ -133,8 +133,12 @@ Mitigation, enforced by `claude-box-review`:
   If the log cannot be created or written – `/var/log` full, out of inodes or read-only, or the
   folder missing and not creatable – setup warns (`! Warning: run log: …`) and runs on **without**
   a log, so e.g. `--usb-dfu off` still works; the terminal's last line is then
-  `run not logged: <reason>` (a file whose first line could not be written is removed again). If
-  the disk runs full during the run, the last line reads `log: <path> – INCOMPLETE: …`. An unsafe
+  `run not logged: <reason>` (a file whose first line could not be written is removed again). The
+  terminal's last line reads `log: <path> – INCOMPLETE: <why>` if `tee` reported a failed write
+  during the run (its exit status is not 0 – e.g. the disk ran full; the log keeps that gap even if
+  space came back before the end), if `tee` is still running 5 s after setup's end (a leftover
+  child holds its pipe; later output may be missing), or if the log's last line could not be
+  written. An unsafe
   folder state (above) still aborts.
   Not logged (no file, no `log:` line): a run stopped by the very first checks (script placement,
   not run via sudo), and a run stopped while the log is being set up – an unsafe log folder (above),

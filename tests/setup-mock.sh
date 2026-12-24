@@ -284,7 +284,7 @@ chmod 755 "$TMP/stub/stat" "$TMP/stub/chown"
 # The harness: setup's traps and log_start as at the top of setup, then a scripted end
 cat >"$TMP/logh.sh" <<EOF
 set -euo pipefail
-PATH='$TMP/stub':\$PATH
+PATH=\${TEESTUB:+\$TEESTUB:}'$TMP/stub':\$PATH
 source '$TMP/log.sh'
 trap on_signal INT TERM HUP
 LOG_DIR=\$1 mode=\$2; shift 2
@@ -300,6 +300,7 @@ case \$mode in
   sleep) sleep 20; echo "not reached" ;;
   wait)  for _ in \$(seq 100); do [[ -e '$TMP/go' ]] && break; sleep 0.1; done; echo "after the swap" ;;
   many)  for i in \$(seq 2000); do echo "line \$i"; done; echo "after many" >&2 ;;
+  linger) ( exec sleep 7 ) & echo "child left holding the pipe" ;;
   ts)    step_ts "'p': sys build start" ;;
   fds)   echo "\$log_out \$log_err" >'$TMP/logfds'; ls -1 /proc/\$log_tee/fd >'$TMP/teefds' ;;
 esac
@@ -502,8 +503,36 @@ bash -c 'ulimit -f 1; trap "" XFSZ; exec bash "$@"' _ "$TMP/logh.sh" "$D22" many
 F22=$(newlog "$D22")
 check "17 no log: disk full mid-run -> rc 0, terminal complete, 'log: <path> – INCOMPLETE …' last" "$TMP/l22.term" eval \
   "[[ \$rc == 0 ]] && grep -qx 'line 2000' '$TMP/l22.term' && grep -qx 'after many' '$TMP/l22.term' \
-   && [[ \$(tail -1 '$TMP/l22.term') == 'log: $F22 – INCOMPLETE: its last line could not be written (File too large)' ]] \
+   && [[ \$(tail -1 '$TMP/l22.term') == 'log: $F22 – INCOMPLETE: its last line could not be written (File too large); tee exited with status 1 – a write to the log failed during the run (gap)' ]] \
    && head -1 '$F22' | grep -q ' claude-box-setup start, sha256 '"
+# tee fails mid-run and space "comes back" (G5 Franks@opus.2): a tee stub that behaves like GNU tee
+# after a failed write (reports it, stops writing the file, keeps the terminal, exits 1 at EOF);
+# setup's own last line then succeeds – the terminal must still say INCOMPLETE
+REAL_TEE=$(command -v tee); mkdir -p "$TMP/teefail"
+cat >"$TMP/teefail/tee" <<EOF
+#!/bin/bash
+f=\${@: -1}
+[[ \$f == /dev/null ]] && exec '$REAL_TEE' "\$@"
+n=0
+while IFS= read -r l; do printf '%s\\n' "\$l"; if (( n++ < 2 )); then printf '%s\\n' "\$l" >>"\$f"; elif (( n == 4 )); then echo "tee: \$f: No space left on device" >&2; fi; done
+exit 1
+EOF
+chmod 755 "$TMP/teefail/tee"
+mkparent "$TMP/l25"; D25=$TMP/l25/var/log/claude-box
+TEESTUB=$TMP/teefail bash "$TMP/logh.sh" "$D25" many 2>&1 | cat >"$TMP/l25.term"; rc=${PIPESTATUS[0]}
+F25=$(newlog "$D25")
+check "17 log: tee fails mid-run, the last line written (space back) -> 'INCOMPLETE: tee exited with status 1 …' last, rc 0" "$TMP/l25.term" eval \
+  "[[ \$rc == 0 ]] && grep -qx 'after many' '$TMP/l25.term' && tail -1 '$F25' | grep -q ' claude-box-setup end, .* done\$' \
+   && ! grep -qx 'line 2000' '$F25' \
+   && [[ \$(tail -1 '$TMP/l25.term') == 'log: $F25 – INCOMPLETE: tee exited with status 1 – a write to the log failed during the run (gap)' ]]"
+# a child still holding tee's pipe after the 5 s wait -> INCOMPLETE (later output may be missing)
+mkparent "$TMP/l26"; D26=$TMP/l26/var/log/claude-box
+bash "$TMP/logh.sh" "$D26" linger 2>&1 | cat >"$TMP/l26.term"; rc=${PIPESTATUS[0]}
+F26=$(newlog "$D26")
+check "17 log: tee still running after the wait -> 'INCOMPLETE: tee still running after 5 s …' last, rc 0" "$TMP/l26.term" eval \
+  "[[ \$rc == 0 ]] && grep -qF 'log: $F26 – INCOMPLETE: tee still running after 5 s (a child holds its pipe) – later output may be missing' '$TMP/l26.term'"
+check "17 log: control – a plain successful run ends with exactly 'log: <path>'" "$TMP/l1b.term" eval \
+  "tail -1 '$TMP/l1b.term' | grep -qxE 'log: .*/setup-[0-9]{8}-[0-9]{6}\\.log'"
 # a device-only '--usb-dfu off' still completes when the log folder cannot be written (D-opus.4)
 mkparent "$TMP/l23"; D23=$TMP/l23/var/log/claude-box; mkdir -m 550 "$D23"
 sed -e "s#^LOG_DIR='[^']*' #LOG_DIR='$D23' #" -e 's/^log_start --usb-serial 10c4:ea60:X1$/log_start --usb-dfu off/' "$TMP/devlog.sh" >"$TMP/devlog23.sh"

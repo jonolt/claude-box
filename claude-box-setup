@@ -1226,7 +1226,8 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 #           on without a log (D-85 Q2: a device-revoking run like --usb-dfu off must not be blocked);
 #           a file whose line 1 failed is removed again; the terminal's last line is then
 #           'run not logged: <reason>'. If the disk runs full later, tee reports it and the last
-#           line says 'log: <path> – INCOMPLETE …'. An UNSAFE folder state (above) still aborts, as
+#           line says 'log: <path> – INCOMPLETE …' (also when space came back: tee's exit status
+#           counts, log_end). An UNSAFE folder state (above) still aborts, as
 #           do a missing 'tee -p' and an unreadable setup (hash) – those runs leave no log.
 #   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
 #           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
@@ -1378,19 +1379,32 @@ log_unlogged() {
 # log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
 # write the rest (at most 5 s), then the last line, through the log's fd; the terminal gets one
 # more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only), or
-# 'log: <path> – INCOMPLETE …' if the last line could not be written (e.g. the disk ran full), or
-# 'run not logged: <reason>' (log_unlogged)
+# 'log: <path> – INCOMPLETE: <why>' if tee exited non-zero (a write to the log failed during the
+# run – e.g. the disk ran full; tee then stops writing the file, so a gap stays even if space comes
+# back before the end – G5 Franks@opus.2), if tee is still running after the wait (later output may
+# be missing), or if the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
+# tee's status: 'wait' on the process substitution's PID (bash 5.1+; status 127 = cannot tell, e.g.
+# an older bash – then only the other two causes count).
 log_end() {
-  local rc=$1 i=0 res=done m
+  local rc=$1 i=0 res=done m why=() trc
   if [[ -n ${log_nolog:-} ]]; then echo "run not logged: $log_nolog" 2>/dev/null || true; return 0; fi
   [[ -n $log_file ]] || return 0
   exec 1>&"$log_out" 2>&"$log_err"
   while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
+  if [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null; then
+    why+=("tee still running after 5 s (a child holds its pipe) – later output may be missing")
+  elif [[ -n $log_tee ]]; then
+    wait "$log_tee" 2>/dev/null; trc=$?
+    (( trc == 0 || trc == 127 )) || why+=("tee exited with status $trc – a write to the log failed during the run (gap)")
+  fi
   (( rc == 0 )) || res="ABORT $rc"
-  if m=$(printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" 2>&1 >&"$log_fd"); then
+  if ! m=$(printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" 2>&1 >&"$log_fd"); then
+    why=("its last line could not be written (${m##*: })" "${why[@]}")
+  fi
+  if (( ${#why[@]} == 0 )); then
     echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
   else
-    echo "log: $log_file – INCOMPLETE: its last line could not be written (${m##*: })" 2>/dev/null || true
+    m=$(printf '%s; ' "${why[@]}"); echo "log: $log_file – INCOMPLETE: ${m%; }" 2>/dev/null || true
   fi
 }
 # The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
