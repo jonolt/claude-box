@@ -170,7 +170,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only), a rollback line" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -193,7 +193,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'esp-idf' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup && { sudo grep -Eq -- '^[^#]*[[:space:]:](esp-idf)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): esp-idf – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
+  <G>sudo claude-box-setup && { grep -Eq -- '^[^#]*[[:space:]:](esp-idf)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
 EOF
 expect "two deleted plugins: one setup && rm command naming both files" gone2 <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -206,7 +206,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](esp-idf|hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): esp-idf hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { grep -Eq -- '^[^#]*[[:space:]:](esp-idf|hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "rename (delete + add, no rename detection): the new name gets a map hint, the old one the guarded rm" rename <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -221,7 +221,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 
 expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
@@ -406,11 +406,24 @@ git -C "$R2" fetch -q origin setup-plug:setup-plug
 run_hints() {
   grep -v '^  #' "$1" | grep '^  ' | sed 's/^  //' >"$1.sh"
   : >"$1.log"
-  LOG=$1.log MAP=${MAP:-$TMP/no-map} bash -c '
+  # The mapping check reads the scratch mapping $MAP in place of /etc/claude-box/project-plugins,
+  # as a plain grep (logged 'grep map') or – the form before G5 D-opus.7 – as 'sudo grep'. A set
+  # SUDO_GREP_RC makes 'sudo grep' fail with that status WITHOUT running grep: a failed or
+  # cancelled password prompt (sudo exits 1).
+  LOG=$1.log MAP=${MAP:-$TMP/no-map} SUDO_GREP_RC=${SUDO_GREP_RC-} bash -c '
+    mapgrep() {
+      local a=() x; for x; do a+=("${x/#\/etc\/claude-box\/project-plugins/$MAP}"); done
+      command grep "${a[@]}"
+    }
+    grep() {
+      [[ " $* " == *" /etc/claude-box/project-plugins "* ]] || { command grep "$@"; return; }
+      echo "grep map" >>"$LOG"; mapgrep "$@"
+    }
     sudo() {
-      if [[ $1 == grep ]]; then   # the mapping check: real grep on the scratch mapping $MAP
-        local a=() x; shift; for x; do a+=("${x/#\/etc\/claude-box\/project-plugins/$MAP}"); done
-        echo "sudo grep" >>"$LOG"; grep "${a[@]}"; return
+      if [[ $1 == grep ]]; then
+        echo "sudo grep" >>"$LOG"; shift
+        [[ -z $SUDO_GREP_RC ]] || return "$SUDO_GREP_RC"
+        mapgrep "$@"; return
       fi
       echo "sudo $*" >>"$LOG"
     }
@@ -453,31 +466,44 @@ R3=$TMP/srv/reviewed3/proj
 git clone -q "$R" "$R3" && git -C "$R3" checkout -q main && git -C "$R3" fetch -q origin gone:gone
 HREPO=$R3 hints gone >"$TMP/x-gone.txt"
 git -C "$R3" -c user.name=t -c user.email=t@t merge -q --no-ff --no-edit gone
-# map_case NAME RM(yes|no) MAPPING-TEXT|-  ('-': no mapping file at all)
+# map_case NAME WANT MAPPING-TEXT|-  ('-': no mapping file at all; '!': a mapping that maps hello,
+# mode 000 = unreadable). WANT: yes = rm reached; no = 'still mapped – unmap first', rm not reached;
+# keep = 'cannot read … – kept', rm not reached. Every case: the check never runs under sudo.
 map_case() {
   local n=$1 want=$2
-  if [[ $3 == - ]]; then MAP=$TMP/map-absent; rm -f -- "$MAP"; else MAP=$TMP/map-$n; printf '%s\n' "$3" >"$MAP"; fi
+  if [[ $3 == - ]]; then MAP=$TMP/map-absent; rm -f -- "$MAP"
+  elif [[ $3 == ! ]]; then MAP=$TMP/map-$n; printf 'proj: hello\n' >"$MAP"; chmod 000 "$MAP"
+  else MAP=$TMP/map-$n; printf '%s\n' "$3" >"$MAP"; fi
   cp "$TMP/x-gone.txt" "$TMP/x-gone-$n.txt"
   MAP=$MAP run_hints "$TMP/x-gone-$n.txt"
   local log=$TMP/x-gone-$n.txt.log run=$TMP/x-gone-$n.txt.run
   cat "$run" >>"$log"
-  if [[ $want == no ]]; then
-    check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'still mapped – unmap first' printed" "$log" \
+  case $want in
+    no) check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'still mapped – unmap first' printed" "$log" \
       eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' && ! grep -q '^sudo rm' '$log' \
-            && grep -qF '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first' '$run'"
-  else
-    check "a2: deleted plugin, mapping $n: setup runs, then the rm of the installed file" "$log" \
+            && grep -qF '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first' '$run'" ;;
+    keep) check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'cannot read … – kept: hello' printed" "$log" \
+      eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' && ! grep -q '^sudo rm' '$log' \
+            && grep -qF '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello;' '$run'" ;;
+    yes) check "a2: deleted plugin, mapping $n: setup runs, then the rm of the installed file" "$log" \
       eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' \
-            && grep -qxF 'sudo rm -- /etc/claude-box/plugins/hello.plugin' '$log' && ! grep -qF '✗' '$run'"
-  fi
+            && grep -qxF 'sudo rm -- /etc/claude-box/plugins/hello.plugin' '$log' && ! grep -qF '✗' '$run'" ;;
+  esac
+  check "a2: deleted plugin, mapping $n: the mapping check is a plain grep, never under sudo" "$log" \
+    eval "grep -qxF 'grep map' '$log' && ! grep -qxF 'sudo grep' '$log'"
+  [[ $3 != ! ]] || chmod 600 "$MAP"
 }
 map_case only    no  'proj: hello'
 map_case last    no  'other: esp-idf'$'\n''proj: esp-idf hello'
 map_case middle  no  'proj: esp-idf hello foo'
 map_case crlf    no  'proj: hello'$'\r'
-map_case absent  no  -
+map_case absent  keep -
+map_case unreadable keep !
 map_case unmapped yes '# Image plugins per project'$'\n''# myproject: hello'$'\n''  # proj: hello'$'\n''proj: hello-x xhello'$'\n''hello: esp-idf'
 map_case empty   yes ''
+# (G5 D-opus.7) sudo's own failure (rc 1: password prompt failed or cancelled) for a 'sudo grep' while
+# the name IS mapped: the rm must not be reached. Moot with the plain grep (no sudo is asked) – shown here.
+SUDO_GREP_RC=1 map_case sudofail no 'proj: hello'
 
 # ---- (b) the whole script, 'log --summary', on a copy with REVIEWED_ROOT in the temp folder
 sed 's|^REVIEWED_ROOT=/srv/claude-reviewed |REVIEWED_ROOT='"$TMP"'/srv/reviewed |' "$REVIEW" >"$TMP/cbr"

@@ -92,9 +92,11 @@ which shows as delete + add) gets a `#` hint to add its name to a project's line
 pre-merge version (`git -C <copy> show <base>:plugins/<name>.plugin | sudo tee …`) and rebuilds.
 For a deleted plugin file: remove the plugin from its project's line in
 `/etc/claude-box/project-plugins` first, then one command: setup, then a check that no
-non-comment line still maps the name, then `sudo rm -- /etc/claude-box/plugins/<name>.plugin` –
-the file goes only if setup succeeded AND the name is no longer mapped (otherwise `✗ still mapped
-… – unmap first`; an unreadable or missing mapping file also keeps it). A deleted plugin or
+non-comment line still maps the name (a plain `grep`, no sudo – a failed sudo prompt can never
+read as "not mapped"; setup creates the file root-owned, mode 644), then
+`sudo rm -- /etc/claude-box/plugins/<name>.plugin` – the file goes only if setup succeeded AND
+the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
+missing mapping file also keeps it: `✗ cannot read … – kept`). A deleted plugin or
 script that was a symlink or submodule entry was never installable: only a `#` note. A changed
 `claude-box-team` gets a note: teams built before keep the
 old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
