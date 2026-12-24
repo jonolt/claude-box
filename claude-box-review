@@ -175,6 +175,99 @@ check_sensitive() {
   (( ! found ))
 }
 
+# install_hints COMMIT – the "After the merge" lines for the change BASIS...COMMIT: which host
+# files it touches and how to install them from your reviewed copy. Counted are the top-level
+# host scripts claude-box-<a-z> – any such name, so a new script gets its hint too (copies in
+# /usr/local/bin) – and plugins/<name>.plugin (copies in /etc/claude-box/plugins, claude-box-setup
+# step 7). File names are sandbox data and these lines get pasted into a root shell: a top-level
+# claude-box-* name outside that pattern, or a plugin path whose name setup does not accept
+# (PLUGIN_NAME_RE, claude-box-setup), never goes into a command – it is only listed as a '#' line,
+# shell-quoted (%q; show's output is also sanitized). A symlink or submodule entry is not
+# installable (check_sensitive warns about it).
+install_hints() {
+  local commit=$1 meta path newmode status name mode_note
+  local scripts=() plugins=() gone_plugins=() notes=() setup=0 team=0 p
+  local LC_ALL=C   # [a-z] means ASCII, as in setup's parse_plugin; %q escapes every non-ASCII byte
+  local plugin_re='^plugins/([a-z0-9][a-z0-9-]{0,31})\.plugin$'   # = setup's PLUGIN_NAME_RE
+  local script_re='^claude-box-[a-z]+$'   # every top-level host script, also future ones
+  gitn diff -z --raw --no-renames --ignore-submodules=none "$BASIS...$commit" -- >"$workdir/hints" \
+    || abort "✗ ABORT: cannot read changes of box/$branch relative to $BASIS"
+  # --raw -z: ":oldmode newmode oldsha newsha status" NUL "path" NUL (no renames: one path)
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    newmode=${meta#:*\ }; newmode=${newmode%%\ *}
+    status=${meta##*\ }
+    case $newmode in
+      120000) mode_note="a symlink" ;;
+      160000) mode_note="a submodule entry" ;;
+      *)      mode_note="" ;;
+    esac
+    case $path in
+      */*) [[ $path == plugins/*.plugin ]] || continue ;;&   # below a folder: only plugin files count
+      claude-box-*)
+        if [[ ! $path =~ $script_re ]]; then
+          notes+=("$(printf '# unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: %q' "$path")")
+        elif [[ $status == D ]]; then
+          notes+=("# $path is deleted by this change – /usr/local/bin/$path stays installed; remove it by hand if that is intended")
+        elif [[ -n $mode_note ]]; then
+          notes+=("# $path is $mode_note in this change – not installable, see the warning below")
+        else
+          scripts+=("$path")
+          [[ $path != claude-box-setup ]] || setup=1
+          [[ $path != claude-box-team ]] || team=1
+        fi ;;
+      plugins/*.plugin)
+        if [[ ! $path =~ $plugin_re ]]; then
+          notes+=("$(printf '# not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: %q' "$path")")
+        elif [[ $status == D ]]; then
+          gone_plugins+=("${BASH_REMATCH[1]}")
+        elif [[ -n $mode_note ]]; then
+          notes+=("# $path is $mode_note in this change – not installable, see the warning below")
+        else
+          plugins+=("${BASH_REMATCH[1]}")
+        fi ;;
+    esac
+  done <"$workdir/hints"
+  echo "After the merge (from $repo):"
+  if (( ${#scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
+    echo "  nothing to install – no host script or plugin file changed"
+    return 0
+  fi
+  if (( ${#scripts[@]} )); then
+    echo "  sudo install -m 755 ${scripts[*]} /usr/local/bin/"
+    for p in "${scripts[@]}"; do echo "  cmp <(git show HEAD:$p) /usr/local/bin/$p"; done
+  fi
+  if (( ${#plugins[@]} )); then
+    echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
+    echo "  sudo install -o root -g root -m 644$(printf ' plugins/%s.plugin' "${plugins[@]}") /etc/claude-box/plugins/"
+    for name in "${plugins[@]}"; do
+      echo "  cmp <(git show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
+    done
+  fi
+  for name in "${gone_plugins[@]}"; do
+    echo "  # plugins/$name.plugin is deleted by this change. If a project uses it: first, as root, remove '$name'"
+    echo "  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the"
+    echo "  #   project then uses the base image); the setup run below rebuilds, then remove the file:"
+  done
+  if (( setup )); then
+    if (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
+      echo "  sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images"
+    else
+      echo "  sudo claude-box-setup        # setup changed: rebuilds the image"
+    fi
+  elif (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
+    echo "  sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images"
+  fi
+  for name in "${gone_plugins[@]}"; do
+    echo "  sudo rm -- /etc/claude-box/plugins/$name.plugin        # only after that setup run succeeded"
+  done
+  if (( team )); then
+    echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"
+    echo "  #   same spec is 'up to date'). To regenerate a team you use, as you (not root):"
+    echo "  #   claude-box-team build <SPEC.md> --rebuild        (then: claude-box-team list)"
+  fi
+  for p in "${notes[@]}"; do echo "  $p"; done
+}
+
 case $cmd in
   fetch)
     src=$WORK_ROOT/$project/review.bundle
@@ -229,19 +322,11 @@ case $cmd in
     # First entirely into a file (under 'set -e': any git error aborts instead of showing
     # half a view), then display sanitized.
     show() {
-      local merges count base behind path scripts=() setup=0
+      local merges count base behind
       merges=$(gitn rev-list --count --merges "$BASIS..$commit")
       count=$(gitn rev-list --count "$BASIS..$commit")
       base=$(gitn merge-base "$BASIS" "$commit")
       behind=$(gitn rev-list --count "$base..$BASIS")
-      # Which host scripts the change touches – decides what to do after the merge.
-      # Only top-level names count: the copies in /usr/local/bin come from there.
-      while IFS= read -r -d '' path; do
-        case $path in
-          claude-box-setup) scripts+=("$path"); setup=1 ;;
-          claude-box-start|claude-box-review) scripts+=("$path") ;;
-        esac
-      done < <(gitn diff -z --name-only --no-renames --ignore-submodules=none "$BASIS...$commit" --)
       # 0) SUMMARY: what comes, on which base, what it means for the host. Commit
       #    subjects/authors are sandbox data – sanitized below like everything else.
       echo "===== SUMMARY box/$branch ====="
@@ -254,16 +339,8 @@ case $cmd in
         echo "  result can differ from $BASIS...box/$branch. Better: $0 send $project, rebase"
         echo "  in the sandbox, fetch again."
       fi
-      echo "After the merge (from $repo):"
-      if (( ${#scripts[@]} == 0 )); then
-        echo "  nothing to install – no host script changed"
-      else
-        echo "  sudo install -m 755 ${scripts[*]} /usr/local/bin/"
-        for path in "${scripts[@]}"; do
-          echo "  cmp <(git show HEAD:$path) /usr/local/bin/$path"
-        done
-        if (( setup )); then echo "  sudo claude-box-setup        # setup changed: rebuilds the image"; fi
-      fi
+      # What to install after the merge: host scripts and plugin files (install_hints)
+      install_hints "$commit"
       echo
       if ! check_sensitive "$commit"; then echo; fi
       if (( merges > 0 )); then

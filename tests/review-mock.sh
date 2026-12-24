@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  tests/review-mock.sh – checks the "After the merge" hints of 'claude-box-review log': which
+#  install lines a change prints for the top-level host scripts (any claude-box-<a-z>, e.g. a new
+#  claude-box-shell; names outside that pattern are only listed) and for
+#  plugin files plugins/<name>.plugin (installed, changed, deleted), and that a plugin path whose
+#  name setup would refuse (upper case, space, folder, too long, shell text, terminal escapes)
+#  never reaches a pasteable command line – it is only listed, shell-quoted, as a '#' line.
+#  (a) install_hints, cut out of claude-box-review by name (never copied here), on a scratch git
+#      repo: one branch per case, exact expected output.
+#  (b) the whole script, 'log --summary', on a copy whose REVIEWED_ROOT points into the temp folder
+#      (the only change): the hints appear in the summary, and after sanitize no ESC/BEL byte from a
+#      file name reaches the output.
+#  (c) the plugin-name pattern equals setup's PLUGIN_NAME_RE.
+#  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
+#  Run from anywhere:  bash tests/review-mock.sh      (exit 0 = all PASS)
+#  NOT covered: running the printed commands (sudo install, setup --plugins-only) – host only.
+# =============================================================================
+set -uo pipefail
+shopt -s inherit_errexit
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REVIEW=$HERE/../claude-box-review
+SETUP=$HERE/../claude-box-setup
+TMP=$(realpath "$(mktemp -d)")
+trap 'rm -rf -- "$TMP"' EXIT
+npass=0 nfail=0
+
+pass() { echo "PASS $1"; npass=$((npass + 1)); }
+fail() { echo "FAIL $1"; nfail=$((nfail + 1)); [[ -z ${2:-} ]] || sed 's/^/     | /' "$2" | cat -v; }
+check() { local n=$1 f=$2; shift 2; if "$@"; then pass "$n"; else fail "$n" "${f#-}"; fi; }
+# extract NAME – one function of claude-box-review, by name: a one-line 'name() { …; }' or from
+# 'name() {' up to the first line that is only '}'
+extract() {
+  awk -v n="$1" '
+    !on && index($0, n "() {") == 1 { on = 1; print; if ($0 ~ /; *}$/) exit; next }
+    on { print; if ($0 == "}") exit }' "$REVIEW"
+}
+
+for f in abort gitn sanitize install_hints; do extract "$f"; done >"$TMP/fns.sh"
+check "setup: abort, gitn, sanitize, install_hints cut out of claude-box-review" "$TMP/fns.sh" \
+  eval "[[ \$(grep -c '^[a-z_]*() {' '$TMP/fns.sh') == 4 ]]"
+
+# ---- scratch repo: main with the four scripts and two plugins, one branch per case
+R=$TMP/srv/reviewed/proj
+mkdir -p "$R" "$TMP/home"
+export HOME=$TMP/home GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+g() { git -C "$R" -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
+g init -q
+mkdir -p "$R/plugins"
+for f in claude-box-setup claude-box-start claude-box-review claude-box-team README.md \
+         plugins/hello.plugin plugins/esp-idf.plugin; do echo "v1 $f" >"$R/$f"; done
+g add -A && g commit -qm base
+# case NAME CMD – branch NAME from main, CMD run in the repo, all of it committed
+case_branch() {
+  g checkout -q -b "$1" main
+  (cd "$R" && eval "$2") && g add -A && g commit -qm "$1"
+  g checkout -q main
+}
+ESC=$'\e' BEL=$'\a' NL=$'\n'
+case_branch readme      'echo v2 >>README.md'
+case_branch team        'echo v2 >>claude-box-team'
+case_branch scripts     'echo v2 >>claude-box-start; echo v2 >>claude-box-review; mkdir -p tools; echo x >tools/claude-box-team'
+case_branch plugins     'echo v2 >>plugins/esp-idf.plugin; echo new >plugins/new-one.plugin'
+case_branch gone        'git rm -q plugins/hello.plugin'
+case_branch setup-plug  'echo v2 >>claude-box-setup; echo v2 >>plugins/hello.plugin'
+case_branch setup-gone  'echo v2 >>claude-box-setup; git rm -q plugins/esp-idf.plugin'
+case_branch setup-only  'echo v2 >>claude-box-setup'
+case_branch del-script  'git rm -q claude-box-start'
+case_branch shell       'echo new >claude-box-shell'
+case_branch odd-script  "echo x >claude-box-Shell; echo x >claude-box-shell.bak; echo x >claude-box-x1; echo x >claude-box-
+                         echo x >'claude-box-\$(id)'; echo x >\"claude-box-e${ESC}[2J\"; mkdir -p claude-box-dir; echo x >claude-box-dir/claude-box-sub
+                         echo x >claude-box-review.orig; echo v2 >>claude-box-start"
+case_branch link        'ln -s /etc/shadow plugins/ln.plugin; rm claude-box-team; ln -s /bin/sh claude-box-team'
+case_branch odd         "echo x >plugins/Bad.plugin; echo x >'plugins/a b.plugin'; mkdir -p plugins/sub; echo x >plugins/sub/y.plugin
+                         echo x >\"plugins/x${ESC}]0;pwn${BEL}.plugin\"; echo x >'plugins/\$(touch PWNED).plugin'
+                         echo x >\"plugins/n${NL}sudo rm -rf x.plugin\"; echo x >plugins/$(printf 'a%.0s' {1..33}).plugin
+                         echo x >plugins/$(printf 'b%.0s' {1..32}).plugin; echo x >plugins/-x.plugin; echo x >plugins/hello.plugin.bak"
+
+# hints BRANCH – install_hints on BASIS=main...BRANCH, output as 'log' shows it (sanitized)
+hints() {
+  ( set -euo pipefail; source "$TMP/fns.sh"
+    BASIS=main branch=$1 repo=/srv/claude-reviewed/proj workdir=$TMP/w
+    mkdir -p "$workdir"; cd "$R"
+    install_hints "$(git rev-parse "$1")" ) 2>&1 | ( source "$TMP/fns.sh"; sanitize )
+}
+# expect NAME BRANCH – compare with the lines on stdin
+expect() {
+  cat >"$TMP/$2.want"
+  hints "$2" >"$TMP/$2.out"
+  if cmp -s "$TMP/$2.out" "$TMP/$2.want"; then pass "a: $1"; else
+    fail "a: $1"; diff "$TMP/$2.want" "$TMP/$2.out" | sed 's/^/     | /' | cat -v; fi
+}
+
+expect "README only: nothing to install" readme <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  nothing to install – no host script or plugin file changed
+EOF
+expect "claude-box-team: installed like the other scripts, plus the team rebuild note, no setup run" team <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-team /usr/local/bin/
+  cmp <(git show HEAD:claude-box-team) /usr/local/bin/claude-box-team
+  # claude-box-team changed: teams built before keep the old builder's files (a build with the
+  #   same spec is 'up to date'). To regenerate a team you use, as you (not root):
+  #   claude-box-team build <SPEC.md> --rebuild        (then: claude-box-team list)
+EOF
+expect "start + review: both installed; a claude-box-team below a folder does not count" scripts <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-review claude-box-start /usr/local/bin/
+  cmp <(git show HEAD:claude-box-review) /usr/local/bin/claude-box-review
+  cmp <(git show HEAD:claude-box-start) /usr/local/bin/claude-box-start
+EOF
+expect "changed + new plugin: one install line (root, 644), a cmp each, --plugins-only" plugins <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  sudo install -o root -g root -m 644 plugins/esp-idf.plugin plugins/new-one.plugin /etc/claude-box/plugins/
+  cmp <(git show HEAD:plugins/esp-idf.plugin) /etc/claude-box/plugins/esp-idf.plugin
+  cmp <(git show HEAD:plugins/new-one.plugin) /etc/claude-box/plugins/new-one.plugin
+  sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+EOF
+expect "deleted plugin: unmap first, --plugins-only, then rm (no install line)" gone <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
+  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
+  #   project then uses the base image); the setup run below rebuilds, then remove the file:
+  sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+  sudo rm -- /etc/claude-box/plugins/hello.plugin        # only after that setup run succeeded
+EOF
+expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only)" setup-plug <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-setup /usr/local/bin/
+  cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  sudo install -o root -g root -m 644 plugins/hello.plugin /etc/claude-box/plugins/
+  cmp <(git show HEAD:plugins/hello.plugin) /etc/claude-box/plugins/hello.plugin
+  sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
+EOF
+expect "setup + deleted plugin: the full setup run, then rm" setup-gone <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-setup /usr/local/bin/
+  cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
+  # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
+  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
+  #   project then uses the base image); the setup run below rebuilds, then remove the file:
+  sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
+  sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # only after that setup run succeeded
+EOF
+expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-setup /usr/local/bin/
+  cmp <(git show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
+  sudo claude-box-setup        # setup changed: rebuilds the image
+EOF
+expect "deleted script: a note, no install line for a missing file" del-script <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # claude-box-start is deleted by this change – /usr/local/bin/claude-box-start stays installed; remove it by hand if that is intended
+EOF
+expect "a new top-level script (claude-box-shell): installed like the others, no extra line" shell <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-shell /usr/local/bin/
+  cmp <(git show HEAD:claude-box-shell) /usr/local/bin/claude-box-shell
+EOF
+expect "top-level claude-box-* names outside claude-box-[a-z]+: listed quoted, never installed; folders ignored" odd-script <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  sudo install -m 755 claude-box-start /usr/local/bin/
+  cmp <(git show HEAD:claude-box-start) /usr/local/bin/claude-box-start
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-\$\(id\)
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-Shell
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: $'claude-box-e\E[2J'
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-review.orig
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-shell.bak
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: claude-box-x1
+EOF
+expect "symlink plugin / symlinked script: notes only, never installed" link <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # claude-box-team is a symlink in this change – not installable, see the warning below
+  # plugins/ln.plugin is a symlink in this change – not installable, see the warning below
+EOF
+
+# odd names: only the valid 32-char name is installed; every other one is a quoted '#' line
+hints odd >"$TMP/odd.out"
+b32=$(printf 'b%.0s' {1..32})
+check "a: odd: the valid 32-char name is installed (and nothing else is)" "$TMP/odd.out" \
+  eval "[[ \$(grep -c '^  sudo install' '$TMP/odd.out') == 1 ]] && grep -qxF '  sudo install -o root -g root -m 644 plugins/$b32.plugin /etc/claude-box/plugins/' '$TMP/odd.out'"
+check "a: odd: no line outside '#' lines names a plugin file other than the valid one" "$TMP/odd.out" \
+  eval "! grep -v '^  #' '$TMP/odd.out' | sed 's|plugins/$b32\\.plugin||g; s|/etc/claude-box/plugins/||g' | grep -q 'plugins/'"
+check "a: odd: 8 refused names listed (upper case, space, folder, escape, \$(…), newline, 33 chars, leading -)" "$TMP/odd.out" \
+  eval "[[ \$(grep -c '^  # not a plugin file setup accepts' '$TMP/odd.out') == 8 ]]"
+check "a: odd: names are %q-quoted (\$'…' for the escape and the newline, \\\\ before \$( and space)" "$TMP/odd.out" \
+  eval "grep -qF \"\\\$'plugins/x\\E]0;pwn\\a.plugin'\" '$TMP/odd.out' \
+     && grep -qF \"\\\$'plugins/n\\nsudo rm -rf x.plugin'\" '$TMP/odd.out' \
+     && grep -qF 'plugins/\\\$\\(touch\\ PWNED\\).plugin' '$TMP/odd.out' \
+     && grep -qF 'plugins/a\\ b.plugin' '$TMP/odd.out'"
+check "a: odd: no raw ESC/BEL byte and no line starting with 'sudo rm' from a name" "$TMP/odd.out" \
+  eval "! grep -q \$'[\\e\\a]' '$TMP/odd.out' && ! grep -q '^sudo rm' '$TMP/odd.out'"
+check "a: odd: plugins/hello.plugin.bak is not a plugin file (not listed at all)" "$TMP/odd.out" \
+  eval "! grep -qF 'hello.plugin.bak' '$TMP/odd.out'"
+check "a: odd: no file was created by a name (no PWNED)" - eval "[[ ! -e '$R/PWNED' && ! -e '$TMP/PWNED' ]]"
+
+# ---- (b) the whole script, 'log --summary', on a copy with REVIEWED_ROOT in the temp folder
+sed 's|^REVIEWED_ROOT=/srv/claude-reviewed |REVIEWED_ROOT='"$TMP"'/srv/reviewed |' "$REVIEW" >"$TMP/cbr"
+check "b: the copy differs from claude-box-review only in the REVIEWED_ROOT line" - \
+  eval "[[ \$(diff '$REVIEW' '$TMP/cbr' | grep -c '^[<>]') == 2 ]]"
+for b in odd plugins team; do g update-ref "refs/remotes/box/$b" "refs/heads/$b"; done
+bash "$TMP/cbr" log --summary proj odd >"$TMP/b-odd.out" 2>&1; rc=$?
+check "b: log --summary on the odd branch runs (rc 0)" "$TMP/b-odd.out" eval "[[ $rc == 0 ]]"
+check "b: summary has the After-the-merge block with the valid plugin's install line" "$TMP/b-odd.out" \
+  eval "grep -qF 'After the merge (from $TMP/srv/reviewed/proj):' '$TMP/b-odd.out' \
+     && grep -qxF '  sudo install -o root -g root -m 644 plugins/$b32.plugin /etc/claude-box/plugins/' '$TMP/b-odd.out'"
+check "b: no ESC or BEL byte anywhere in the output (sanitize + %q)" "$TMP/b-odd.out" \
+  eval "! grep -q \$'[\\e\\a]' '$TMP/b-odd.out'"
+check "b: the summary runs through to its END line and merge command" "$TMP/b-odd.out" \
+  eval "grep -qF '===== END (summary only)' '$TMP/b-odd.out' && grep -q ' merge proj odd [0-9a-f]\\{40\\}\$' '$TMP/b-odd.out'"
+bash "$TMP/cbr" log --summary proj plugins >"$TMP/b-pl.out" 2>&1; rc=$?
+check "b: plugins branch: --plugins-only line in the summary, before the merge command" "$TMP/b-pl.out" \
+  eval "[[ $rc == 0 ]] && grep -n -- '--plugins-only' '$TMP/b-pl.out' | head -1 | cut -d: -f1 | \
+        { read -r a; z=\$(grep -n ' merge proj plugins [0-9a-f]' '$TMP/b-pl.out' | cut -d: -f1); (( a > 0 && a < z )); }"
+bash "$TMP/cbr" log proj team </dev/null >"$TMP/b-team.out" 2>&1; rc=$?
+check "b: full log (not a tty, no pager) of the team branch shows the team hint" "$TMP/b-team.out" \
+  eval "[[ $rc == 0 ]] && grep -qF 'claude-box-team build <SPEC.md> --rebuild' '$TMP/b-team.out' \
+     && grep -qF '===== OVERALL CHANGE' '$TMP/b-team.out'"
+
+# ---- (c) the pattern is setup's
+re_setup=$(sed -n "s/^PLUGIN_NAME_RE='\^\(.*\)\\$'\$/\1/p" "$SETUP")
+re_review=$(sed -n "s/^  local plugin_re='\^plugins\/(\(.*\))\\\\\\.plugin\\$'.*/\1/p" "$REVIEW")
+check "c: install_hints' plugin name pattern = setup's PLUGIN_NAME_RE ($re_setup)" - \
+  eval "[[ -n '$re_setup' && '$re_setup' == '$re_review' ]]"
+
+echo
+echo "bash $BASH_VERSION – $npass passed, $nfail failed"
+(( nfail == 0 ))
