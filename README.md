@@ -252,7 +252,8 @@ by side). `/etc/claude-box/project-plugins` (root) maps a project to plugins, on
 a header of `# @key: value` lines (`name`, `version`, `depends`, `apt`, `env`, `path`, `git-safe`,
 `writes`) that setup **parses but never runs**, and a bash body with `build` (runs in the image
 build as root; writes below `/opt/<name>` and adds only the entries its `@writes` declares) and `verify`
-(runs like a session: user `box`, read-only system, no network).
+(runs like a session: user `box`, read-only system, no network), and optionally `smoke` (run by
+you in a session; setup never calls it – see *Smoke tests* below).
 
 **Installing a plugin file:** as root, from your reviewed copy only – run it in that copy's folder
 under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never in the work folder
@@ -433,6 +434,46 @@ diff is podman's (paths and change kinds), an edit that keeps a file's size and 
 may not show up – the check catches accidents, not concealment. What a
 plugin puts below `/opt/<name>` (or at a declared `@writes` path) is not inspected, and `@apt`
 packages are trusted like the base image's.
+
+**Smoke tests (optional `smoke` subcommand).** A plugin may add a `smoke` subcommand: repeatable
+checks of the toolchain *in a real session* (with `--serial` devices if needed), beyond what
+`verify` covers. Setup never calls it. You run it, inside a session of a project that uses the
+image:
+
+    bash /opt/<name>/.plugin smoke [ARGS…]
+
+This is the reviewed, hash-checked file in the image, so the test always matches the image. The
+rules:
+
+- It runs as `box` in the session. The system is read-only, and the network is the session's
+  (unlike `verify`, which has none).
+- It writes only below `/work/<name>-smoke*` (for example a work folder `/work/<name>-smoke`,
+  removed at the end, and a log `/work/<name>-smoke.log`). If a tool writes caches, point
+  `HOME`/`TMPDIR` into that folder.
+- It prints one line per test, starting with `PASS` or `FAIL`. `MEAS` (measured, not judged) and
+  `SKIP` (not run, with the reason) are allowed for tests that cannot be judged here; they never
+  count as passed. The last line is `SUMMARY: <n> passed, <m> failed`.
+- Exit status: 0 if no test failed, 1 if any `FAIL`, 2 if the test could not run (bad arguments,
+  `/work` not writable). Status 2 always comes with a message on stderr.
+- Every check asserts the **exact** expected outcome: the exact exit status and the tool's own
+  message text (or exact output). "Anything but success" is not enough. Add a positive control
+  where a check could pass on silence.
+- Two stages. While the checks are being developed, the draft lives outside the image: copy it
+  from your reviewed copy to `/srv/claude-work-inbox/smoke/<plugin>.sh` and run
+  `bash /inbox/smoke/<plugin>.sh` in the session (read-only there; no rebuild per change). Once it
+  is stable, it moves into the plugin as `smoke` (reviewed, gated, rebuilt) and the inbox draft is
+  removed.
+- **No smoke test (decided):** a plugin without `smoke` exits with status 2 and prints nothing,
+  through the dispatcher's `*) exit 2`, the same as for any unknown subcommand. A tool that runs
+  every plugin's smoke treats "status 2 and no output" as "no smoke test" and anything else that
+  is not 0 as a failure. A `smoke` implementation therefore never exits 2 without a message.
+
+`plugins/hello.plugin` has a minimal `smoke` (7 checks; `tests/plugin-mock.sh` runs it against a
+fake tree). `plugins/esp-idf.plugin` has a full one: builds, a mirror check, the tty guards and
+serial tests with `PORT`/`--flash`. The workflow and the pitfalls seen are in
+`docs/plugin-workflow.md`. Changing a plugin file changes its sha256: a host with that plugin
+mapped must reinstall it and run `sudo claude-box-setup --plugins-only` before its projects start
+again (this applies to hello v2 too).
 
 **Sessions in the plugin image (T7b):** `claude-box-start PROJECT` runs a project listed in
 `project-images` in exactly that image, by ID:

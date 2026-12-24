@@ -144,6 +144,46 @@ hellotest() { T; parse_plugin "$HERE/../plugins/hello.plugin" hello && echo "OK 
 run "$TMP/hello" hellotest
 check "env: plugins/hello.plugin parses" "$TMP/hello" eval \
   "[[ \$rc == 0 ]] && has '$TMP/hello' 'OK HELLO_GREETING=hello-from-the-hello-plugin /opt/hello/bin W=.'"
+hellover() { T; parse_plugin "$HERE/../plugins/hello.plugin" hello && echo "VERSION $P_VERSION"; }
+run "$TMP/hellov" hellover
+check "env: hello.plugin v2 (smoke) still parses, version 2" "$TMP/hellov" eval "[[ \$rc == 0 ]] && grep -qx 'VERSION 2' '$TMP/hellov'"
+# hello's smoke (README "Smoke tests"): build, sm_res, sm_expect and smoke cut out of the plugin by
+# name and run against a fake tree – the real build() writes $P/bin/hello, $P/.plugin is the real
+# file (check 7 runs its dispatcher), /work is a scratch folder. Stubs (the box has none of these as
+# in the image): jq, id -u (1000 = box), and touch (the mock tree is writable, the image's /opt is
+# not – the stub prints the EROFS text check 5 expects; that text is unmeasured, D-76).
+HS=$TMP/hsmoke; mkdir -p "$HS/opt/hello" "$HS/work" "$HS/stub"
+for f in build sm_res sm_expect smoke; do extract "$HERE/../plugins/hello.plugin" "$f"; done >"$HS/fns.sh"
+cp "$HERE/../plugins/hello.plugin" "$HS/opt/hello/.plugin"
+printf '#!/bin/sh\n[ "$1 $2" = "-n 1 + 1" ] && echo 2\n' >"$HS/stub/jq"
+printf '#!/bin/sh\n[ "$1" = -u ] && echo 1000\n' >"$HS/stub/id"
+cat >"$HS/stub/touch" <<'EOS'
+#!/bin/sh
+echo "touch: cannot touch '$1': Read-only file system" >&2; exit 1
+EOS
+chmod 755 "$HS/stub/"*
+hsmoke() {  # hsmoke GREETING ROOT [ARG…] – runs smoke; output in $HS/out, rc in hrc
+  local g=$1 r=$2; shift 2
+  ( set -euo pipefail; P=$HS/opt/hello SMOKE_ROOT=$r; source "$HS/fns.sh"; build
+    export HELLO_GREETING=$g PATH=$HS/stub:$P/bin:$PATH; smoke "$@" ) >"$HS/out" 2>&1; hrc=$?
+}
+hsmoke hello-from-the-hello-plugin "$HS/work"
+check "hello smoke: 7 PASS, SUMMARY 7/0, rc 0, nothing left below /work" "$HS/out" eval \
+  '(( hrc == 0 )) && [[ $(grep -c "^PASS " "$HS/out") == 7 && $(grep -c "^FAIL " "$HS/out") == 0 \
+      && $(tail -1 "$HS/out") == "SUMMARY: 7 passed, 0 failed" && -z $(ls -A "$HS/work") ]] \
+   && grep -qxF "PASS 7 unknown subcommand: rc 2, no output (the no-smoke convention) – rc=2" "$HS/out"'
+hsmoke wrong-greeting "$HS/work"
+check "hello smoke: a wrong greeting -> FAIL 1 naming both outputs, SUMMARY 6/1, rc 1" "$HS/out" eval \
+  '(( hrc == 1 )) && grep -qF "FAIL 1 hello greets (@path, @env) – rc=0 (expected 0), output '"'"'wrong-greeting'"'"'" "$HS/out" \
+   && [[ $(tail -1 "$HS/out") == "SUMMARY: 6 passed, 1 failed" && -z $(ls -A "$HS/work") ]]'
+hsmoke hello-from-the-hello-plugin "$HS/work" extra
+check "hello smoke: an argument -> rc 2 with a message, no result lines" "$HS/out" eval \
+  '(( hrc == 2 )) && grep -qxF "smoke: no arguments expected, got: extra" "$HS/out" && ! grep -q "^PASS\|^SUMMARY" "$HS/out"'
+mkdir -p "$HS/ro"; chmod 555 "$HS/ro"
+hsmoke hello-from-the-hello-plugin "$HS/ro"
+check "hello smoke: /work not writable -> rc 2 with a message" "$HS/out" eval \
+  '(( hrc == 2 )) && grep -qxF "smoke: $HS/ro is not writable" "$HS/out"'
+chmod 755 "$HS/ro"
 
 # ---- 1b. @writes validation (parse_plugin -> writes_path_ok; plugins_snapshot for /opt/<plugin>)
 wtest() { T; parse_plugin "$TMP/w.plugin" w && echo "OK ${P_WRITES[*]}."; }

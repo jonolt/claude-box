@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: hello
-# @version: 1
+# @version: 2
 # @apt: jq
 # @env: HELLO_GREETING=hello-from-the-hello-plugin
 # @path: /opt/hello/bin
@@ -14,6 +14,10 @@
 #          nor an earlier plugin's: @depends only orders the builds – call an earlier plugin's tools
 #          by absolute path (/opt/<other>/bin/…).
 # verify – runs like a session: user box, read-only system, no network, fresh home.
+# smoke  – optional, never run by setup: you run it in a session of a project with this image,
+#          'bash /opt/hello/.plugin smoke' (README "Smoke tests"). One PASS/FAIL line per test,
+#          then SUMMARY; exit 0 / 1 (a FAIL) / 2 (could not run, message on stderr). Writes only
+#          below /work/hello-smoke*. A plugin without smoke: '*) exit 2', silent.
 # A plugin that must ADD an entry outside /opt/<name> declares it in its HEADER (comments are not
 # allowed there, so the example is here): one new file or folder directly in /etc, /usr/share,
 # /var/lib or /opt, e.g.
@@ -38,4 +42,43 @@ verify() {
   [ "$(id -u)" = 1000 ]                               # runs as box
   if curl -fsS --max-time 5 https://example.com >/dev/null 2>&1; then echo "network reachable" >&2; exit 1; fi
 }
-case "${1-}" in build|verify) "$1" ;; *) exit 2 ;; esac
+SMOKE_ROOT=/work                     # smoke writes only below $SMOKE_ROOT/hello-smoke*
+sm_res() {  # sm_res PASS|FAIL NAME [TEXT]
+  echo "$1 $2${3:+ – $3}"
+  case $1 in PASS) SM_PASS=$((SM_PASS + 1)) ;; FAIL) SM_FAIL=$((SM_FAIL + 1)) ;; esac
+}
+# sm_expect NAME WANT_RC WANT_OUT RC OUT – PASS only on the exact status AND the exact output
+sm_expect() {
+  if [ "$4" = "$2" ] && [ "$5" = "$3" ]; then sm_res PASS "$1" "rc=$4"
+  else sm_res FAIL "$1" "rc=$4 (expected $2), output ${5@Q} (expected ${3@Q})"; fi
+}
+smoke() {
+  set +e
+  local W=$SMOKE_ROOT/hello-smoke rc out
+  [ $# -eq 0 ] || { echo "smoke: no arguments expected, got: $*" >&2; return 2; }
+  [ -d "$SMOKE_ROOT" ] && [ -w "$SMOKE_ROOT" ] || { echo "smoke: $SMOKE_ROOT is not writable" >&2; return 2; }
+  rm -rf "$W" && mkdir -p "$W" || { echo "smoke: cannot prepare $W" >&2; return 2; }
+  SM_PASS=0 SM_FAIL=0
+  rc=0; out=$(hello 2>&1) || rc=$?
+  sm_expect "1 hello greets (@path, @env)" 0 hello-from-the-hello-plugin "$rc" "$out"
+  rc=0; out=$(env -u HELLO_GREETING hello 2>&1) || rc=$?
+  sm_expect "2 hello without the @env value (its own fallback text)" 0 "no greeting" "$rc" "$out"
+  rc=0; out=$(jq -n '1 + 1' 2>&1) || rc=$?
+  sm_expect "3 jq (@apt)" 0 2 "$rc" "$out"
+  rc=0; out=$(id -u 2>&1) || rc=$?
+  sm_expect "4 runs as box" 0 1000 "$rc" "$out"
+  rc=0; out=$(LC_ALL=C touch "$P/x" 2>&1) || rc=$?
+  sm_expect "5 /opt/hello read-only" 1 "touch: cannot touch '$P/x': Read-only file system" "$rc" "$out"
+  rc=0; out=$({ printf 'ok\n' > "$W/probe" && cat "$W/probe"; } 2>&1) || rc=$?
+  sm_expect "6 writes below $W" 0 ok "$rc" "$out"
+  rc=0; out=$(bash "$P/.plugin" no-such-subcommand 2>&1) || rc=$?
+  sm_expect "7 unknown subcommand: rc 2, no output (the no-smoke convention)" 2 "" "$rc" "$out"
+  cd "$SMOKE_ROOT" && rm -rf "$W"
+  echo "SUMMARY: $SM_PASS passed, $SM_FAIL failed"
+  (( SM_FAIL == 0 ))
+}
+case "${1-}" in
+  build|verify) "$1" ;;
+  smoke) shift; smoke "$@" ;;
+  *) exit 2 ;;
+esac
