@@ -42,7 +42,8 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 : >"$TMP/plugin.sh"
 PFUNCS=(idf_tty_guard dep_name dep_spec pins mirror_has_version check_pins judge_missing_dep judge_guard
         judge_hint count_banners count_heartbeat sm_res sm_judge sm_sec sm_cap sm_cfg smoke smoke_variant
-        smoke_defaults smoke_serial lock_get lock_set smoke_lock)
+        smoke_defaults smoke_serial lock_get lock_set smoke_lock
+        hb_first hb_last judge_continuity sm_capture_res)
 for f in "${PFUNCS[@]}"; do
   extract "$PLUGIN" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || missing+=("plugin:$f"); cat "$TMP/fn" >>"$TMP/plugin.sh"
 done
@@ -52,8 +53,8 @@ if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exi
 
 hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" esp-idf \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${#P_APT[@]}" ) >"$TMP/hdr" 2>&1; }
-check "header: setup's parse_plugin accepts it, @version 7, @path, @git-safe" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=7 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
+check "header: setup's parse_plugin accepts it, @version 8, @path, @git-safe" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=8 path=/opt/esp-idf/bin git=/opt/esp-idf/idf /opt/esp-idf/idf/* apt=10" "$TMP/hdr"'
 
 source "$TMP/plugin.sh"
 
@@ -144,6 +145,23 @@ cp "$L" "$L.orig"; lock_set "$L" espressif/usb_device_uac version 1.3.1; lock_se
 check "lock_set: changes only that component's lines, indentation kept" "$L" eval \
   '[[ $(diff "$L.orig" "$L" | grep -c "^[<>]") == 4 ]] && grep -qxF "    version: 1.3.1" "$L" && grep -qxF "      registry_url: https://components.espressif.com" "$L" \
    && [[ $(lock_get "$L" espressif/tinyusb version) == 0.19.0~3 && $(lock_get "$L" espressif/tinyusb registry_url) == http://127.0.0.1:9 ]]'
+
+printf '%s\n' 'selftest: alive 41' 'x' 'selftest: alive 42' 'selftest: alive 43' >"$TMP/hb"
+check "hb_first / hb_last; none -> empty" - eval '[[ $(hb_first "$TMP/hb") == 41 && $(hb_last "$TMP/hb") == 43 && -z $(hb_first "$TMP/w1") ]]'
+check "judge_continuity: continued / restarted / jumped / unknown" - eval \
+  '[[ $(judge_continuity 40 0 41) == continued && $(judge_continuity 40 2 45) == continued && $(judge_continuity 40 0 1) == restarted \
+     && $(judge_continuity 40 0 40) == restarted && $(judge_continuity 40 0 90) == jumped && $(judge_continuity "" 0 41) == unknown && $(judge_continuity 40 0 "") == unknown ]]'
+SM_LOG=$TMP/smlog SM_PASS=0 SM_FAIL=0
+: >"$TMP/empty"; printf '\n  \n' >"$TMP/blank"
+o1=$(sm_capture_res "9c x" "$TMP/blank" 0 40 0); r1=$?
+o2=$(sm_capture_res "9c x" "$TMP/hb" 0 40 0); r2=$?
+o3=$(sm_capture_res "9c x" "$TMP/cap" 0 40 0)
+o4=$(sm_capture_res "9c x" "$TMP/hb" 1 40 0)
+check "sm_capture_res: NO DATA -> FAIL" - eval '[[ $r1 == 1 && $o1 == "FAIL 9c x – NO DATA"* ]]'
+check "sm_capture_res: heartbeat continued -> MEAS with boots, N range, continuity" - eval \
+  '[[ $r2 == 0 && $o2 == "MEAS 9c x – boots 0, N 41..43, after previous N 40 (+0 s): continued" ]]'
+check "sm_capture_res: a boot + N back to 1 -> MEAS restarted" - eval '[[ $o3 == "MEAS 9c x – boots 1, N 1..2, after previous N 40 (+0 s): restarted" ]]'
+check "sm_capture_res: capture error -> FAIL" - eval '[[ $o4 == "FAIL 9c x – capture failed (rc=1)"* ]]'
 
 # ---- 4. a whole smoke run against fakes
 F=$TMP/fake; mkdir -p "$F"
@@ -236,12 +254,18 @@ runsmoke "$TMP/s6" -- --flash
 check "smoke: --flash without PORT -> rc 2, nothing run" "$TMP/s6" eval '[[ $src == 2 ]] && ! grep -q "^PASS" "$TMP/s6"'
 runsmoke "$TMP/s7" -- /dev/null
 check "smoke: PORT that is no serial device -> capture FAIL, not a vacuous 'no reset' PASS" "$TMP/s7" eval \
-  '[[ $src == 1 ]] && grep -qF "PASS 9a port /dev/null read/write" "$TMP/s7" && grep -qF "FAIL 9c pyserial 5 s – capture failed" "$TMP/s7" \
+  '[[ $src == 1 ]] && grep -qF "PASS 9a port /dev/null read/write" "$TMP/s7" && grep -qF "FAIL 9c pyserial default open, 5 s – capture failed" "$TMP/s7" \
    && ! grep -qF "PASS 9c" "$TMP/s7" && grep -qF "SKIP 9b flash" "$TMP/s7"'
-check "smoke: 9c' (dtr/rts-off open) runs without --flash as a MEAS line, last" "$TMP/s7" eval \
-  '[[ $(grep -E "^(PASS|FAIL|MEAS|SKIP) 9" "$TMP/s7" | tail -1) == "MEAS 9c'"'"' pyserial dtr/rts False before open"* ]]'
+check "smoke: plain 'smoke PORT' skips 9c' (no reset of a running app, D-61), last line" "$TMP/s7" eval \
+  '[[ $(grep -E "^(PASS|FAIL|MEAS|SKIP) 9" "$TMP/s7" | tail -1) == "SKIP 9c'"'"' dtr/rts False open – resets a running app: only with --reset-test" ]] \
+   && ! grep -q "^\(MEAS\|FAIL\) 9c'"'"'" "$TMP/s7"'
+runsmoke "$TMP/s9" -- /dev/null --reset-test
+check "smoke: --reset-test runs 9c' (here: capture failed -> FAIL)" "$TMP/s9" eval \
+  'grep -qF "FAIL 9c'"'"' pyserial dtr/rts False before open, 5 s (--reset-test) – capture failed" "$TMP/s9"'
+runsmoke "$TMP/s10" -- --reset-test
+check "smoke: --reset-test without PORT -> rc 2" "$TMP/s10" eval '[[ $src == 2 ]]'
 check "wrapper hint: one line naming --no-reset and the pyserial trap" "$TMP/w3.err" eval \
-  '[[ $(wc -l <"$TMP/w3.err") == 1 ]] && grep -qF "never dtr/rts=False" "$TMP/w3.err"'
+  '[[ $(wc -l <"$TMP/w3.err") == 1 ]] && grep -qF "dtr/rts=False reset it 2/2" "$TMP/w3.err" && ! grep -q never "$TMP/w3.err"'
 runsmoke "$TMP/s8" -- /dev/nonexistent-port
 check "smoke: missing PORT -> FAIL 9a" "$TMP/s8" eval '[[ $src == 1 ]] && grep -qF "FAIL 9a port /dev/nonexistent-port" "$TMP/s8"'
 

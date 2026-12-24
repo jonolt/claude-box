@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: esp-idf
-# @version: 7
+# @version: 8
 # @apt: python3 python3-venv cmake ninja-build ccache libusb-1.0-0 picocom sox python3-numpy clang-format
 # @path: /opt/esp-idf/bin
 # @git-safe: /opt/esp-idf/idf
@@ -58,11 +58,11 @@
 #           default it RESETS the chip on start, --no-reset keeps the running app (measured, D-50,
 #           and smoke 9e in 3 runs). The wrapper prints a one-line hint to stderr when monitor runs
 #           without a terminal.
-#   pyserial: open the port with pyserial's defaults and never set dtr/rts False on the DevKitC-1
-#           (CP2102N): measured, that open resets the chip (smoke 9c' and v6's 9c, with and
-#           without a flash before it, 2026-12-23); the default open did not (D-50 test 4).
-#           Mechanism recalled, not checked: Linux asserts DTR+RTS on open, clearing them one by
-#           one leaves RTS alone asserted for a moment, and the auto-reset circuit pulls EN low.
+#   Measured on this DevKitC-1 (CP2102N), 2026-12-23: a pyserial open with dtr/rts=False set
+#           before open() reset the chip in 2/2 runs; 'idf monitor --no-reset' did not (0/3);
+#           pyserial's default open: 1 run, no reset. Cause not yet measured
+#           (team/review-9c/MEASURE.md). Recalled, unverified: Linux asserts DTR+RTS on open and
+#           clearing them one by one may leave RTS alone asserted (EN low = reset).
 #   One program per port at a time: a reader holding the port (monitor, picocom, pyserial) breaks
 #   a flash started meanwhile – stop the reader first.
 # Caches go to the session home (ccache, component manager cache). Builds write only to the
@@ -145,7 +145,7 @@ for _idf_a in "$@"; do
   esac
 done
 if [ "$_idf_mon" = 1 ] && ! [ -t 0 ]; then
-  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip (pyserial: default open, never dtr/rts=False – resets)." >&2
+  echo "idf: monitor without a terminal runs until killed – use 'timeout N idf -p PORT monitor'; '--no-reset' keeps the running app, the default resets the chip (DevKitC-1: pyserial with dtr/rts=False reset it 2/2)." >&2
 fi
 unset _idf_a _idf_mon
 EOF
@@ -484,12 +484,15 @@ verify() {
 }
 
 # ---- smoke: run INSIDE a session of a project with this image (as box), not on the host:
-#   bash /opt/esp-idf/.plugin smoke [PORT] [--flash] [--keep]
+#   bash /opt/esp-idf/.plugin smoke [PORT] [--flash] [--reset-test] [--keep]
 # One PASS/FAIL/MEAS/SKIP line per test, then SUMMARY; exit 1 on any FAIL. Writes only below
 # /work/esp-idf-smoke* (its own HOME there: cold caches, nothing in the session home); removes
 # /work/esp-idf-smoke at the end unless --keep (the log /work/esp-idf-smoke.log stays).
-# PORT (e.g. /dev/ttyUSB0, session started with --serial): reads the port without a reset; nothing
-# is written to the chip unless --flash (then the selftest is flashed, replacing the firmware).
+# PORT (e.g. /dev/ttyUSB0, session started with --serial): reads the port with the reset-free
+# idf monitor --no-reset and a pyserial default open; nothing is written to the chip unless --flash
+# (then the selftest is flashed, replacing the firmware). --reset-test adds 9c', which resets a
+# running app (a pyserial open with dtr/rts=False); without it a plain 'smoke PORT' never does
+# (D-61).
 sm_res() {  # sm_res KIND NAME TEXT – KIND: PASS FAIL MEAS SKIP
   echo "$1 $2${3:+ – $3}"
   echo "##### $1 $2${3:+ – $3}" >> "$SM_LOG"
@@ -501,12 +504,10 @@ sm_judge() {  # sm_judge NAME CMD… – PASS/FAIL by CMD's status, its stdout a
 }
 sm_sec() { echo "===== $1" >> "$SM_LOG"; }
 # sm_cap PORT SECONDS FILE [MODE] – pyserial read; the input buffer is dropped after open.
-# MODE default: pyserial's default open, DTR/RTS untouched (D-50 test 4, measured on the
-#   DevKitC-1/CP2102N: 0 boots).
-# MODE off: DTR and RTS set False before open – v6's 9c. Measured: it resets the chip (one boot),
-#   with and without a flash before it (D-59, user run without --flash 2026-12-23). Mechanism
-#   recalled, not checked: the port opens with DTR+RTS asserted, they are cleared one by one, for a
-#   moment RTS alone is asserted, which the auto-reset circuit turns into EN low = reset.
+# MODE default: pyserial's default open, DTR/RTS untouched (D-50 test 4: 1 run, no reset).
+# MODE off: DTR and RTS set False before open – v6's 9c; it reset the DevKitC-1 in 2/2 runs.
+#   Cause not yet measured (team/review-9c/MEASURE.md); a mechanism (open asserts DTR+RTS, they
+#   are cleared one by one) is recalled, unverified.
 sm_cap() {
   timeout $(( $2 + 10 )) /usr/bin/python3 -I - "$1" "$2" "${4:-default}" > "$3" 2>&1 <<'EOF'
 import serial, sys, time
@@ -529,11 +530,11 @@ sm_cfg() { grep -qxF -- "$2" "$1" 2>/dev/null && echo yes || echo no; }
 
 smoke() {
   set +e
-  local port="" flash=0 keep=0 a W=$SMOKE_ROOT/esp-idf-smoke rc out err s c
+  local port="" flash=0 rtest=0 keep=0 a W=$SMOKE_ROOT/esp-idf-smoke rc out err s c
   for a in "$@"; do
-    case $a in --flash) flash=1 ;; --keep) keep=1 ;; /dev/*) port=$a ;; *) echo "smoke: unknown argument $a" >&2; return 2 ;; esac
+    case $a in --flash) flash=1 ;; --reset-test) rtest=1 ;; --keep) keep=1 ;; /dev/*) port=$a ;; *) echo "smoke: unknown argument $a" >&2; return 2 ;; esac
   done
-  (( flash == 0 )) || [ -n "$port" ] || { echo "smoke: --flash needs a PORT" >&2; return 2; }
+  (( flash == 0 && rtest == 0 )) || [ -n "$port" ] || { echo "smoke: --flash and --reset-test need a PORT" >&2; return 2; }
   SM_LOG=$W.log SM_PASS=0 SM_FAIL=0
   [ -d "$SMOKE_ROOT" ] && [ -w "$SMOKE_ROOT" ] || { echo "smoke: $SMOKE_ROOT is not writable" >&2; return 2; }
   rm -rf "$W" && mkdir -p "$W/home" "$W/tmp" && : > "$SM_LOG" || { echo "smoke: cannot prepare $W" >&2; return 2; }
@@ -590,7 +591,7 @@ smoke() {
   sm_sec "10 an edited lock offline (R2-opus.4)"
   smoke_lock "$W/t4"
 
-  if [ -n "$port" ]; then smoke_serial "$port" "$flash" "$W/t1"; else sm_res SKIP "9 serial" "no PORT given"; fi
+  if [ -n "$port" ]; then smoke_serial "$port" "$flash" "$W/t1" "$rtest"; else sm_res SKIP "9 serial" "no PORT given"; fi
 
   (( keep )) || { cd "$SMOKE_ROOT" && rm -rf "$W"; }
   echo "SUMMARY: $SM_PASS passed, $SM_FAIL failed (details: $SM_LOG)"
@@ -714,8 +715,35 @@ smoke_defaults() {  # smoke_defaults DIR – does sdkconfig.defaults change an e
   rm -rf "$d"
 }
 
-smoke_serial() {  # smoke_serial PORT FLASH PROJECT – PROJECT: the built selftest copy
-  local port=$1 flash=$2 t=$3 rc s b h
+# hb_first FILE / hb_last FILE – the first / last heartbeat number N in a capture (empty if none)
+hb_first() { sed -n 's/.*selftest: alive \([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | head -1; }
+hb_last() { sed -n 's/.*selftest: alive \([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -1; }
+# judge_continuity REF GAP FIRST – did the heartbeat go on across a new open? REF: the last N of
+# the previous capture, GAP: seconds between its end and the new open, FIRST: the new capture's
+# first N. continued: REF < FIRST <= REF+GAP+3; restarted: FIRST <= REF (the app rebooted);
+# jumped: FIRST beyond that; unknown: a number missing. (Bishop R9C: positive control for 9c.)
+judge_continuity() {
+  [[ $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ && $3 =~ ^[0-9]+$ ]] || { echo unknown; return; }
+  if (( $3 <= $1 )); then echo restarted
+  elif (( $3 <= $1 + $2 + 3 )); then echo continued
+  else echo jumped; fi
+}
+# sm_capture_res NAME FILE RC REF GAP – the MEAS line of a pyserial capture; FAIL on a capture
+# error or NO DATA (no line at all: port or app problem, e.g. the chip in download mode)
+sm_capture_res() {
+  local f=$2 b first last
+  if [ "$3" != 0 ]; then sm_res FAIL "$1" "capture failed (rc=$3): $(tail -1 "$f" | cut -c1-80)"; return 1; fi
+  if ! grep -q '[^[:space:]]' "$f" 2>/dev/null; then sm_res FAIL "$1" "NO DATA in 5 s (port or app problem; download mode? press EN)"; return 1; fi
+  b=$(count_banners "$f"); first=$(hb_first "$f"); last=$(hb_last "$f")
+  sm_res MEAS "$1" "boots $b, N ${first:-none}..${last:-none}, after previous N ${4:-none} (+${5:-?} s): $(judge_continuity "$4" "$5" "$first")"
+}
+
+# smoke_serial PORT FLASH PROJECT RESETTEST – PROJECT: the built selftest copy. Order: the
+# reset-free reader first (idf monitor --no-reset, 0/3 resets measured), its last heartbeat N is
+# the reference for the pyserial default-open capture (9c, MEAS until team/review-9c/MEASURE.md is
+# done); 9c' (dtr/rts False before open, it reset the board 2/2) only with --reset-test.
+smoke_serial() {
+  local port=$1 flash=$2 t=$3 rtest=${4:-0} rc s b h ref tend gap
   sm_sec "9 serial $port"
   if [ -c "$port" ] && [ -r "$port" ] && [ -w "$port" ]; then sm_res PASS "9a port $port read/write"
   else sm_res FAIL "9a port $port" "missing or no access: $(ls -l "$port" 2>&1)"; return; fi
@@ -728,33 +756,38 @@ smoke_serial() {  # smoke_serial PORT FLASH PROJECT – PROJECT: the built selft
       124) sm_res FAIL "9b flash" "hung (timeout 180 s)"; return ;;
       *) sm_res FAIL "9b flash" "rc=$rc"; return ;;
     esac
-    sleep 3                                   # let the app boot after the flash's own reset (the capture also drops the input buffer)
+    sleep 3                                   # let the app boot after the flash's own reset
   else
     sm_res SKIP "9b flash" "no --flash: the chip keeps its firmware"
   fi
-  rc=0; sm_cap "$port" 5 "$t/cap.txt" || rc=$?; cat "$t/cap.txt" >> "$SM_LOG"
-  b=$(count_banners "$t/cap.txt"); h=$(count_heartbeat "$t/cap.txt")
-  if [ "$rc" != 0 ]; then sm_res FAIL "9c pyserial 5 s" "capture failed (rc=$rc): $(tail -1 "$t/cap.txt" | cut -c1-80)"
-  elif [ "$b" = 0 ]; then sm_res PASS "9c pyserial 5 s (default open), no reset" "boots 0"; else sm_res FAIL "9c pyserial 5 s (default open), no reset" "boots $b"; fi
-  if (( flash )); then
-    if (( h >= 3 )); then sm_res PASS "9d heartbeat via pyserial" "$h lines"; else sm_res FAIL "9d heartbeat via pyserial" "$h lines (expected >= 3)"; fi
-  else
-    sm_res MEAS "9d heartbeat via pyserial" "$h lines (only the v6+ selftest prints them)"
-  fi
   rc=0
   (cd "$t" && timeout 10 idf -p "$port" monitor --no-reset </dev/null) > "$t/mon.txt" 2>&1 || rc=$?
+  tend=$SECONDS
   cat "$t/mon.txt" >> "$SM_LOG"
-  b=$(count_banners "$t/mon.txt"); h=$(count_heartbeat "$t/mon.txt")
+  b=$(count_banners "$t/mon.txt"); h=$(count_heartbeat "$t/mon.txt"); ref=$(hb_last "$t/mon.txt")
   if [ "$rc" != 124 ] && [ "$rc" != 0 ]; then sm_res FAIL "9e monitor --no-reset" "rc=$rc (expected 124: runs until the timeout): $(tail -1 "$t/mon.txt" | cut -c1-80)"
-  elif [ "$b" = 0 ]; then sm_res PASS "9e monitor --no-reset, no boot banner" "rc=$rc"; else sm_res FAIL "9e monitor --no-reset" "boots $b (rc=$rc)"; fi
+  elif [ "$b" = 0 ]; then sm_res PASS "9e monitor --no-reset, no boot banner" "rc=$rc, N ${ref:-none}"; else sm_res FAIL "9e monitor --no-reset" "boots $b (rc=$rc)"; fi
   if (( flash )); then
     if (( h >= 5 )); then sm_res PASS "9f heartbeat via monitor" "$h lines"; else sm_res FAIL "9f heartbeat via monitor" "$h lines (expected >= 5)"; fi
   else
     sm_res MEAS "9f heartbeat via monitor" "$h lines, rc=$rc (124 = ran until timeout)"
   fi
-  # last, as it resets the chip (measured): documents the trap
-  rc=0; sm_cap "$port" 5 "$t/cap-off.txt" off || rc=$?; cat "$t/cap-off.txt" >> "$SM_LOG"
-  sm_res MEAS "9c' pyserial dtr/rts False before open (resets the chip; expected boots 1)" "rc=$rc, boots $(count_banners "$t/cap-off.txt"), heartbeat lines $(count_heartbeat "$t/cap-off.txt")"
+  gap=$((SECONDS - tend)); rc=0
+  sm_cap "$port" 5 "$t/cap.txt" || rc=$?; cat "$t/cap.txt" >> "$SM_LOG"
+  sm_capture_res "9c pyserial default open, 5 s" "$t/cap.txt" "$rc" "$ref" "$gap"
+  h=$(count_heartbeat "$t/cap.txt")
+  if (( flash )); then
+    if (( h >= 3 )); then sm_res PASS "9d heartbeat via pyserial" "$h lines"; else sm_res FAIL "9d heartbeat via pyserial" "$h lines (expected >= 3)"; fi
+  else
+    sm_res MEAS "9d heartbeat via pyserial" "$h lines (only the v6+ selftest prints them)"
+  fi
+  if (( rtest )); then  # resets a running app (2/2 measured): only on request, last
+    ref=$(hb_last "$t/cap.txt"); rc=0           # opened right after 9c: gap ~1 s
+    sm_cap "$port" 5 "$t/cap-off.txt" off || rc=$?; cat "$t/cap-off.txt" >> "$SM_LOG"
+    sm_capture_res "9c' pyserial dtr/rts False before open, 5 s (--reset-test)" "$t/cap-off.txt" "$rc" "$ref" 1
+  else
+    sm_res SKIP "9c' dtr/rts False open" "resets a running app: only with --reset-test"
+  fi
 }
 
 case "${1-}" in
