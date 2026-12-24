@@ -186,7 +186,7 @@ check_sensitive() {
 # installable (check_sensitive warns about it).
 install_hints() {
   local commit=$1 meta path oldmode newmode status name mode_note
-  local scripts=() plugins=() new_plugins=() gone_plugins=() notes=() setup=0 team=0 p
+  local scripts=() new_scripts=() plugins=() new_plugins=() gone_plugins=() notes=() setup=0 team=0 p
   local LC_ALL=C   # [a-z] means ASCII, as in setup's parse_plugin; %q escapes every non-ASCII byte
   local plugin_re='^plugins/([a-z0-9][a-z0-9-]{0,31})\.plugin$'   # = setup's PLUGIN_NAME_RE
   local script_re='^claude-box-[a-z]+$'   # every top-level host script, also future ones
@@ -211,6 +211,8 @@ install_hints() {
           notes+=("# $path is deleted by this change – /usr/local/bin/$path stays installed; remove it by hand if that is intended")
         elif [[ -n $mode_note ]]; then
           notes+=("# $path is $mode_note in this change – not installable, see the warning below")
+        elif [[ ! $path =~ ^claude-box-(setup|start|review|team|shell)$ ]]; then
+          new_scripts+=("$path")   # not one of the known host scripts (G5 Franks@sonnet.6)
         else
           scripts+=("$path")
           [[ $path != claude-box-setup ]] || setup=1
@@ -242,7 +244,7 @@ install_hints() {
   [[ $commit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || abort "✗ ABORT: install_hints: not a commit hash: $commit"
   local g="{ git -C $q merge-base --is-ancestor $commit HEAD || ! echo '✗ not merged yet – run the merge command first' >&2; } && "
   echo "After the merge (from $repo):"
-  if (( ${#scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
+  if (( ${#scripts[@]} + ${#new_scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
     echo "  nothing to install – no host script or plugin file changed"
     return 0
   fi
@@ -251,6 +253,13 @@ install_hints() {
     echo "  ${g}sudo install -m 755$(printf " ${q//%/%%}/%s" "${scripts[@]}") /usr/local/bin/"
     for p in "${scripts[@]}"; do echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
   fi
+  # A host script outside the known set: it would run as you or as root on the host – one install
+  # line each, after a warning, so it can be skipped on its own
+  for p in "${new_scripts[@]}"; do
+    echo "  # NEW host script – read it in full before installing: $p"
+    echo "  ${g}sudo install -m 755 $q/$p /usr/local/bin/"
+    echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"
+  done
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
     echo "  ${g}sudo install -o root -g root -m 644$(printf " ${q//%/%%}/plugins/%s.plugin" "${plugins[@]}") /etc/claude-box/plugins/"

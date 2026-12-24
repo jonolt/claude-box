@@ -72,6 +72,7 @@ case_branch setup-gone  'echo v2 >>claude-box-setup; git rm -q plugins/esp-idf.p
 case_branch setup-only  'echo v2 >>claude-box-setup'
 case_branch del-script  'git rm -q claude-box-start'
 case_branch shell       'echo new >claude-box-shell'
+case_branch newtool     'echo new >claude-box-newtool; echo new >claude-box-aaa; echo v2 >>claude-box-start'
 case_branch odd-script  "echo x >claude-box-Shell; echo x >claude-box-shell.bak; echo x >claude-box-x1; echo x >claude-box-
                          echo x >'claude-box-\$(id)'; echo x >\"claude-box-e${ESC}[2J\"; mkdir -p claude-box-dir; echo x >claude-box-dir/claude-box-sub
                          echo x >claude-box-review.orig; echo v2 >>claude-box-start"
@@ -211,12 +212,25 @@ After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   # claude-box-start is deleted by this change – /usr/local/bin/claude-box-start stays installed; remove it by hand if that is intended
 EOF
-expect "a new top-level script (claude-box-shell): installed like the others, no extra line" shell <<'EOF'
+expect "claude-box-shell (in the known set): installed like the others, no NEW warning" shell <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-shell /usr/local/bin/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-shell) /usr/local/bin/claude-box-shell
 EOF
+expect "a top-level script outside the known set (setup start review team shell): NEW warning, own install line each" newtool <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-start /usr/local/bin/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
+  # NEW host script – read it in full before installing: claude-box-aaa
+  <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-aaa /usr/local/bin/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-aaa) /usr/local/bin/claude-box-aaa
+  # NEW host script – read it in full before installing: claude-box-newtool
+  <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-newtool /usr/local/bin/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-newtool) /usr/local/bin/claude-box-newtool
+EOF
+
 expect "top-level claude-box-* names outside claude-box-[a-z]+: listed quoted, never installed; folders ignored" odd-script <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
