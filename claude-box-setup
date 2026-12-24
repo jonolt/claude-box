@@ -2183,6 +2183,23 @@ EOF
   chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
 fi
 
+# session_lock_held FILE – true only if a lock file of claude-box-start (FILE: a regular file, no
+# symlink) is held by a running session; the probe of steps 6b and 6c (the rules for it are at the
+# 6c caller: runs as $SUDO_USER, read-only open, shared non-blocking try, 5 s, last line "held").
+session_lock_held() {
+  local f=$1 lock_state="" lock_probe
+  [[ -f $f && ! -L $f ]] || return 1
+  # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+  lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$f")
+  if command -v setpriv >/dev/null; then
+    lock_state=$(log_fds_close; setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
+                   -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+  elif command -v runuser >/dev/null; then
+    lock_state=$(log_fds_close; runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+  fi
+  [[ ${lock_state##*$'\n'} == held ]]
+}
+
 # STEP 6b – enable ONE USB device for 'claude-box-start --usb' (udev rule)
 # Why: for reverse engineering, Claude must talk to a microcontroller's bootloader via
 # libusb/dfu-util. Without --usb the container still sees NO device.
@@ -2220,6 +2237,16 @@ case $usb_arg in
 esac
 if [[ -n $USB_DFU || -e $UDEV_RULE || -e $CONF/usb-dfu ]]; then
   command -v udevadm >/dev/null || abort "6b ✗ ABORT: 'udevadm' is missing (systemd-udev)"
+  # A running --usb session holds start's $lockdir/claude-box.usb.lock (exclusive, for the whole
+  # session) and was handed the device node at its start. The udev trigger below re-applies the
+  # rules to that node: with a changed or removed VID:PID it falls back to its default owner, and
+  # the session can lose access – also in the middle of a DFU flash (G5 D-opus.3). Notice only, as
+  # in 6c (same probe, same limits: only the default runtime dir /run/user/<uid> is looked at).
+  usb_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.usb.lock
+  if session_lock_held "$usb_lock"; then
+    echo "! Warning: a --usb session is running – the device's node is reset now; that session may lose access"
+    echo "  to it (also mid-flash) – if it does, re-plug the device and restart that session"
+  fi
   if [[ -n $USB_DFU ]]; then
     # Write to temp files first, then root-owned to the destination (like sudoers in step 5)
     rm -f -- "$tmp"   # temp file from step 5 (otherwise it would be left behind)
@@ -2250,6 +2277,11 @@ if [[ -n $USB_DFU || -e $UDEV_RULE || -e $CONF/usb-dfu ]]; then
   else
     echo "6b ✓ USB: no enablement (rule and $CONF/usb-dfu removed)"
   fi
+elif [[ $usb_arg == off ]]; then
+  # 'off' with nothing left to remove (G5 D-opus.5): e.g. an earlier 'off' was interrupted after
+  # the files were removed but before the udev trigger – a device still plugged in may then still be
+  # owned by "$U" (until it is re-plugged); setup no longer knows its VID:PID
+  echo "6b ✓ USB: no enablement (nothing was enabled – a device that was enabled before: re-plug the device to drop access)"
 else
   echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
 fi
@@ -2409,20 +2441,9 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   # very instant can abort with "another --serial session is already using the port(s)" – start
   # it again.
   serial_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.serial.lock
-  if [[ -f $serial_lock && ! -L $serial_lock ]]; then
-    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
-    lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
-    lock_state=
-    if command -v setpriv >/dev/null; then
-      lock_state=$(log_fds_close; setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
-                     -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
-    elif command -v runuser >/dev/null; then
-      lock_state=$(log_fds_close; runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
-    fi
-    if [[ ${lock_state##*$'\n'} == held ]]; then
-      echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
-      echo "  a removed board may lose access in that session"
-    fi
+  if session_lock_held "$serial_lock"; then
+    echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
+    echo "  a removed board may lose access in that session"
   fi
   if (( ${#USB_SERIAL[@]} )); then
     rm -f -- "$tmp"

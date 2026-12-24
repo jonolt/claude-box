@@ -219,6 +219,41 @@ check "16 wiring: the plugin snapshot is skipped in a device-only run" - \
 check "16 wiring: devices_only is set only in the option block" - \
   eval "[[ \$(grep -c 'devices_only=' '$SETUP') == 2 ]]"
 
+# ---- 4b. step 6b (top-level slice from 'UDEV_RULE=' to the 6c header) with stubs: udevadm logs,
+# install copies, session_lock_held answers $HELD; the rule path points into $TMP (TEST ONLY rewrite)
+slice "$SETUP" 'UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules' "# STEP 6c – enable the USB serial port(s) for 'claude-box-start --serial' (udev rule)" \
+  | sed "s#^UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules#UDEV_RULE=\$CONF/71-claude-box-dfu.rules#" >"$TMP/s6b.sh"
+grep -qF 'UDEV_RULE=$CONF/71-claude-box-dfu.rules' "$TMP/s6b.sh" && grep -qF '6b ✓ USB' "$TMP/s6b.sh" || { echo "FAIL extract: step 6b slice"; exit 1; }
+extract "$SETUP" entries >"$TMP/entries.sh"
+s6b() {  # s6b OUT USB_ARG [OLD] – OLD: a stored VID:PID (conf file and rule present)
+  local out=$1 ua=$2 old=${3-}
+  rm -rf "$TMP/c6b"; mkdir -p "$TMP/c6b"; : >"$TMP/udev.log"
+  if [[ -n $old ]]; then printf '# x\n%s\n' "$old" >"$TMP/c6b/usb-dfu"; : >"$TMP/c6b/71-claude-box-dfu.rules"; fi
+  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/entries.sh"
+    CONF=$TMP/c6b U=claude SUDO_USER=$(id -un) usb_arg=$ua tmp=""
+    udevadm() { echo "udevadm $*" >>"$TMP/udev.log"; }
+    install() { cp -- "${@: -2:1}" "${@: -1}"; }
+    session_lock_held() { echo "probe $1" >>"$TMP/udev.log"; [[ ${HELD:-0} == 1 ]]; }
+    source "$TMP/s6b.sh" ) >"$out" 2>&1
+  rc=$?
+}
+s6b "$TMP/b1" off
+check "6b: 'off' with nothing stored (e.g. an interrupted earlier 'off') -> says re-plug the device, no udev call (D-opus.5)" "$TMP/b1" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/b1' 're-plug the device to drop access' && ! grep -q '^udevadm' '$TMP/udev.log'"
+s6b "$TMP/b2" ""
+check "6b: no option, nothing stored -> the usual 'enable with' line, no re-plug text" "$TMP/b2" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/b2' '6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)' && hasnt '$TMP/b2' 're-plug'"
+s6b "$TMP/b3" off 2886:0045
+check "6b: 'off' with a stored VID:PID -> files removed, its node triggered, no re-plug text" "$TMP/b3" eval \
+  "[[ \$rc == 0 && ! -e '$TMP/c6b/usb-dfu' && ! -e '$TMP/c6b/71-claude-box-dfu.rules' ]] && has '$TMP/b3' 'rule and $TMP/c6b/usb-dfu removed' \
+   && grep -qx 'udevadm trigger --subsystem-match=usb --attr-match=idVendor=2886 --attr-match=idProduct=0045' '$TMP/udev.log' && hasnt '$TMP/b3' 're-plug'"
+HELD=1 s6b "$TMP/b4" 2886:0046 2886:0045
+check "6b: a --usb session holds start's lock -> warning before the udev trigger, run goes on (D-opus.3, Bishop.4)" "$TMP/b4" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/b4' '! Warning: a --usb session is running' && has '$TMP/b4' 'only 2886:0046 enabled' \
+   && [[ \$(head -1 '$TMP/udev.log') == 'probe /run/user/'\$(id -u)'/claude-box.usb.lock' ]] && grep -q '^udevadm trigger' '$TMP/udev.log'"
+HELD=0 s6b "$TMP/b5" 2886:0046 2886:0045
+check "6b: no --usb session -> no warning" "$TMP/b5" eval "[[ \$rc == 0 ]] && hasnt '$TMP/b5' 'session is running' && grep -q '^probe ' '$TMP/udev.log'"
+
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).
