@@ -89,7 +89,11 @@ Mitigation, enforced by `claude-box-review`:
   `podman info` failing as claude (reported as such, not as a missing image); the base or proxy
   image missing (first install); the base image's `claude-box.pins` label differing from the
   script's pins (pins bumped, not rebuilt yet). Then run plain `sudo claude-box-setup` first and
-  the device command again. A plugin file is not read in a device-only run. Combined
+  the device command again. "Current" is checked only that far: the label holds the base image's
+  pins (Debian, Claude Code version, installer URL and sha256); the proxy image has no pins label,
+  so a proxy built from an older Alpine pin (or an older setup) is not detected, nor a base image
+  change without a pin bump (e.g. an edited Containerfile) – a device-only run does not refresh
+  them; plain `sudo claude-box-setup` does. A plugin file is not read in a device-only run. Combined
   with `--update` or `--plugins-only`, the device options are applied and the images are built as
   before. There is no single run for "cached full build + device change": `--update` rebuilds
   without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
@@ -527,6 +531,26 @@ orphaned child processes. Without it PID 1 was `claude` itself, which does not r
 the 512-process limit were counted in one session (2026-12-25); forks fail at the limit – a suspected
 cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends with 139, also with
 `--read-only` (measured on Ubuntu, podman 5.7.0, D-110).
+
+## Tests
+
+Seven mock suites run without root, podman, network or hardware (each writes only to a mktemp
+folder it removes; exit 0 = all PASS). They cut the code under test out of the scripts by name, so
+they test the committed code; what each does NOT cover is in its header. Run all after a change:
+
+- `bash tests/plugin-mock.sh` – image plugins (T7a: parsing, rendered Containerfiles, image checks)
+  and plugin-image sessions (T7b: `project-images`/mapping/build-record checks, setup/start parity,
+  the printed remedy lines run for real), `--base-only` runs; the longest suite.
+- `bash tests/serial-mock.sh` – serial-port list and match logic (mock sysfs, stubbed udev).
+- `bash tests/inbox-mock.sh` – the notes start prints when `/inbox` is not mounted.
+- `bash tests/warn-mock.sh` – warnings, the pause before Claude starts, the start-lock handling.
+- `bash tests/setup-mock.sh` – setup's run control: device-only run and the run log.
+- `bash tests/esp-idf-plugin-mock.sh` – the podman-free parts of `plugins/esp-idf.plugin`
+  (header, `idf` wrapper guard, pin list, mirror check, `smoke` judging on fakes).
+- `bash tests/exit-mock.sh` – how start ends a session: exit code kept and named in the
+  `Session ended: exit N` line, cleanup on a non-zero exit, terminal reset, `--init`.
+
+Host-only behaviour (podman, real ACLs, sudo, udev, `/dev` nodes) is not covered by any of them.
 
 ## Known gaps
 
