@@ -91,7 +91,7 @@ hints() {
 }
 # expect NAME BRANCH – compare with the lines on stdin
 # In the expected text, <G> stands for the exact merge guard of BRANCH's commit and <c> for its
-# short hash (they differ per run): the guard is pinned here, once, word for word.
+# short hash, <B>/<b> for main's hash (they differ per run): the guard is pinned here, once, word for word.
 guard() {
   printf "{ git -C %s merge-base --is-ancestor %s HEAD || ! echo '✗ not merged yet – run the merge command first' >&2; } && " \
     "${2:-/srv/claude-reviewed/proj}" "$(git -C "$R" rev-parse "$1")"
@@ -101,7 +101,8 @@ expect() {
   cat >"$TMP/$2.want"
   h=$(git -C "$R" rev-parse "$2"); G=$(guard "$2")
   hints "$2" >"$TMP/$2.raw"
-  out=$(<"$TMP/$2.raw"); out=${out//"$G"/<G>}; out=${out//"${h:0:12}"/<c>}
+  local b; b=$(git -C "$R" rev-parse main)
+  out=$(<"$TMP/$2.raw"); out=${out//"$G"/<G>}; out=${out//"${h:0:12}"/<c>}; out=${out//"$b"/<B>}; out=${out//"${b:0:12}"/<b>}
   printf '%s\n' "$out" >"$TMP/$2.out"
   if cmp -s "$TMP/$2.out" "$TMP/$2.want"; then pass "a: $1"; else
     fail "a: $1"; diff "$TMP/$2.want" "$TMP/$2.out" | sed 's/^/     | /' | cat -v; fi
@@ -129,7 +130,7 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-review) /usr/local/bin/claude-box-review
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
 EOF
-expect "changed + new plugin: one install line (root, 644), a cmp each, a map hint for the new one, --plugins-only" plugins <<'EOF'
+expect "changed + new plugin: one install line (root, 644), a cmp each, a map hint for the new one, --plugins-only, a rollback line for the changed one only" plugins <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
@@ -140,6 +141,8 @@ After the merge (from /srv/claude-reviewed/proj):
   #   line in /etc/claude-box/project-plugins ('project: … new-one'; if it replaces a plugin deleted
   #   below, in that plugin's place) before the setup run below
   <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+  # rollback 'esp-idf' if that rebuild fails (the version before this merge, <b>):
+  #   git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin | sudo tee /etc/claude-box/plugins/esp-idf.plugin >/dev/null && sudo claude-box-setup --plugins-only
 EOF
 expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -150,7 +153,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
   <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
-expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only)" setup-plug <<'EOF'
+expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only), a rollback line" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-setup /usr/local/bin/
@@ -159,6 +162,8 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/hello.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello.plugin) /etc/claude-box/plugins/hello.plugin
   <G>sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
+  # rollback 'hello' if that rebuild fails (the version before this merge, <b>):
+  #   git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin | sudo tee /etc/claude-box/plugins/hello.plugin >/dev/null && sudo claude-box-setup --plugins-only
 EOF
 expect "setup + deleted plugin: the full setup run, then rm" setup-gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -344,6 +349,16 @@ EOF
 check "a2: merge guard: after the merge every line runs, absolute sources from the reviewed copy" "$TMP/x-sp.txt.log" \
   cmp -s "$TMP/x-sp.txt.log" "$TMP/x-sp.want"
 check "a2: ... and no ✗ line" "$TMP/x-sp.txt.run" eval "! grep -q '✗' '$TMP/x-sp.txt.run'"
+# the '#' rollback line, uncommented and EXECUTED after the merge: sudo tee stubbed to capture stdin
+sed -n 's/^  #   \(git -C .* show [0-9a-f]*:plugins\/hello\.plugin | sudo tee .*\)$/\1/p' "$TMP/x-sp.txt" >"$TMP/x-rb.sh"
+LOG=$TMP/x-rb.log bash -c '
+  sudo() { echo "sudo $*" >>"$LOG"; [[ $1 != tee ]] || cat >"$LOG.tee"; }
+  source "$1"' _ "$TMP/x-rb.sh" >"$TMP/x-rb.run" 2>&1
+rollback_ok() {
+  [[ $(wc -l <"$TMP/x-rb.sh") == 1 && $(<"$TMP/x-rb.log.tee") == 'v1 plugins/hello.plugin' ]] \
+    && [[ $(<"$TMP/x-rb.log") == $'sudo tee /etc/claude-box/plugins/hello.plugin\nsudo claude-box-setup --plugins-only' ]]
+}
+check "a2: rollback line (uncommented, run after the merge) writes the pre-merge plugin file, then --plugins-only" "$TMP/x-rb.log" rollback_ok
 
 # deleted plugin (G5 D-opus.2): the printed chain EXECUTED after the merge against a scratch
 # mapping $MAP (the stub's grep reads it in place of /etc/claude-box/project-plugins): the rm is
