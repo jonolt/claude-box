@@ -206,7 +206,7 @@ install_hints() {
       */*) [[ $path == plugins/*.plugin ]] || continue ;;&   # below a folder: only plugin files count
       claude-box-*)
         if [[ ! $path =~ $script_re ]]; then
-          notes+=("$(printf '# unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: %q' "$path")")
+          printf -v p '# unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: %q' "$path"; notes+=("$p")
         elif [[ $status == D ]]; then
           notes+=("# $path is deleted by this change – /usr/local/bin/$path stays installed; remove it by hand if that is intended")
         elif [[ -n $mode_note ]]; then
@@ -220,7 +220,7 @@ install_hints() {
         fi ;;
       plugins/*.plugin)
         if [[ ! $path =~ $plugin_re ]]; then
-          notes+=("$(printf '# not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: %q' "$path")")
+          printf -v p '# not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: %q' "$path"; notes+=("$p")
         elif [[ $status == D ]]; then
           gone_plugins+=("${BASH_REMATCH[1]}")
         elif [[ -n $mode_note ]]; then
@@ -325,7 +325,10 @@ install_hints() {
     echo "  #   A change to the MANIFEST format also needs the matching verify_team change in claude-box-start"
     echo "  #   (its own copy of verify_team) – check both in this review."
   fi
-  for p in "${notes[@]}"; do echo "  $p"; done
+  # At most 20 notes (G5 Franks@sonnet.8: a change with thousands of odd names would otherwise bury the
+  # block; printf -v above, so no fork per name either)
+  for p in "${notes[@]:0:20}"; do echo "  $p"; done
+  (( ${#notes[@]} <= 20 )) || echo "  # … and $(( ${#notes[@]} - 20 )) more not shown (see the overall change)"
 }
 
 case $cmd in

@@ -76,6 +76,8 @@ case_branch newtool     'echo new >claude-box-newtool; echo new >claude-box-aaa;
 case_branch odd-script  "echo x >claude-box-Shell; echo x >claude-box-shell.bak; echo x >claude-box-x1; echo x >claude-box-
                          echo x >'claude-box-\$(id)'; echo x >\"claude-box-e${ESC}[2J\"; mkdir -p claude-box-dir; echo x >claude-box-dir/claude-box-sub
                          echo x >claude-box-review.orig; echo v2 >>claude-box-start"
+case_branch many25      'for i in $(seq -w 1 25); do echo x >plugins/X$i.plugin; done'
+case_branch many20      'for i in $(seq -w 1 20); do echo x >plugins/X$i.plugin; done'
 case_branch link        'ln -s /etc/shadow plugins/ln.plugin; rm claude-box-team; ln -s /bin/sh claude-box-team'
 case_branch odd         "echo x >plugins/Bad.plugin; echo x >'plugins/a b.plugin'; mkdir -p plugins/sub; echo x >plugins/sub/y.plugin
                          echo x >\"plugins/x${ESC}]0;pwn${BEL}.plugin\"; echo x >'plugins/\$(touch PWNED).plugin'
@@ -281,6 +283,14 @@ check "a: odd: no raw ESC/BEL byte and no line starting with 'sudo rm' from a na
 check "a: odd: plugins/hello.plugin.bak is not a plugin file (not listed at all)" "$TMP/odd.out" \
   eval "! grep -qF 'hello.plugin.bak' '$TMP/odd.out'"
 check "a: odd: no file was created by a name (no PWNED)" - eval "[[ ! -e '$R/PWNED' && ! -e '$TMP/PWNED' ]]"
+
+# notes cap (G5 Franks@sonnet.8): 20 notes, then one "… and N more" line
+hints many25 >"$TMP/many25.out"; hints many20 >"$TMP/many20.out"
+check "a: 25 refused names: the first 20 listed, then '… and 5 more not shown'" "$TMP/many25.out" \
+  eval "[[ \$(grep -c '^  # not a plugin file' '$TMP/many25.out') == 20 ]] && grep -qF 'not installed: plugins/X20.plugin' '$TMP/many25.out' \
+        && ! grep -qF 'X21' '$TMP/many25.out' && [[ \$(tail -n 1 '$TMP/many25.out') == '  # … and 5 more not shown (see the overall change)' ]]"
+check "a: exactly 20 refused names: all 20 listed, no 'more' line" "$TMP/many20.out" \
+  eval "[[ \$(grep -c '^  # not a plugin file' '$TMP/many20.out') == 20 ]] && ! grep -q 'more not shown' '$TMP/many20.out'"
 
 # D-opus.1: no printed command may depend on the cwd it is pasted in. relpaths FILE prints every
 # non-'#' line that names a source by a relative path (a word starting with claude-box- or plugins/,
