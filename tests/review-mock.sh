@@ -66,6 +66,7 @@ case_branch scripts     'echo v2 >>claude-box-start; echo v2 >>claude-box-review
 case_branch plugins     'echo v2 >>plugins/esp-idf.plugin; echo new >plugins/new-one.plugin'
 case_branch gone        'git rm -q plugins/hello.plugin'
 case_branch gone2       'git rm -q plugins/hello.plugin plugins/esp-idf.plugin'
+case_branch rename      'git mv plugins/hello.plugin plugins/hello2.plugin'
 case_branch setup-plug  'echo v2 >>claude-box-setup; echo v2 >>plugins/hello.plugin'
 case_branch setup-gone  'echo v2 >>claude-box-setup; git rm -q plugins/esp-idf.plugin'
 case_branch setup-only  'echo v2 >>claude-box-setup'
@@ -127,23 +128,26 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-review) /usr/local/bin/claude-box-review
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
 EOF
-expect "changed + new plugin: one install line (root, 644), a cmp each, --plugins-only" plugins <<'EOF'
+expect "changed + new plugin: one install line (root, 644), a cmp each, a map hint for the new one, --plugins-only" plugins <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
   <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/esp-idf.plugin /srv/claude-reviewed/proj/plugins/new-one.plugin /etc/claude-box/plugins/
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/esp-idf.plugin) /etc/claude-box/plugins/esp-idf.plugin
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/new-one.plugin) /etc/claude-box/plugins/new-one.plugin
+  # new plugin 'new-one': no project gets it until it is mapped – as root, add 'new-one' to a project's
+  #   line in /etc/claude-box/project-plugins ('project: … new-one'; if it replaces a plugin deleted
+  #   below, in that plugin's place) before the setup run below
   <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
 EOF
-expect "deleted plugin: unmap first, --plugins-only, then rm (no install line)" gone <<'EOF'
+expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
-  #   installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
+  #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
+  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only)" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -162,23 +166,39 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-setup) /usr/local/bin/claude-box-setup
   # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
-  #   installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
+  #   project line still maps 'esp-idf' the installed file is removed (one command, joined by &&):
+  <G>sudo claude-box-setup && { sudo grep -Eq -- '^[^#]*[[:space:]:](esp-idf)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): esp-idf – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
 EOF
 expect "two deleted plugins: one setup && rm command naming both files" gone2 <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
   # plugins/esp-idf.plugin is deleted by this change. If a project uses it: first, as root, remove 'esp-idf'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
-  #   installed file is removed (one command, joined by &&):
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
+  #   project line still maps 'esp-idf' the installed file is removed (one command, joined by &&):
   # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
-  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the
-  #   installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
+  #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
+  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](esp-idf|hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): esp-idf hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
+expect "rename (delete + add, no rename detection): the new name gets a map hint, the old one the guarded rm" rename <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/hello2.plugin /etc/claude-box/plugins/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello2.plugin) /etc/claude-box/plugins/hello2.plugin
+  # new plugin 'hello2': no project gets it until it is mapped – as root, add 'hello2' to a project's
+  #   line in /etc/claude-box/project-plugins ('project: … hello2'; if it replaces a plugin deleted
+  #   below, in that plugin's place) before the setup run below
+  # plugins/hello.plugin is deleted by this change. If a project uses it: first, as root, remove 'hello'
+  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
+  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
+  #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
+  <G>sudo claude-box-setup --plugins-only && { sudo grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; [ $? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first, then paste this line again' >&2; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+EOF
+
 expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
   # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
@@ -275,7 +295,7 @@ check "a: D-opus.1: the repo path is %q-quoted in sources, git -C and the guard 
 # clone R2 of the scratch repo whose path the hints name – before and after merging the branch
 R2=$TMP/srv/reviewed2/proj
 git clone -q "$R" "$R2" && git -C "$R2" checkout -q main
-for b in setup-plug gone; do git -C "$R2" fetch -q origin "$b:$b"; done
+git -C "$R2" fetch -q origin setup-plug:setup-plug
 # run_hints FILE – every non-'#' command line of FILE, in a bash whose sudo/cmp only log; stdout+stderr
 # go to FILE.run, the stub calls to FILE.log. (Pasted lines: one failed line does not stop the next.)
 run_hints() {
@@ -310,6 +330,39 @@ EOF
 check "a2: merge guard: after the merge every line runs, absolute sources from the reviewed copy" "$TMP/x-sp.txt.log" \
   cmp -s "$TMP/x-sp.txt.log" "$TMP/x-sp.want"
 check "a2: ... and no ✗ line" "$TMP/x-sp.txt.run" eval "! grep -q '✗' '$TMP/x-sp.txt.run'"
+
+# deleted plugin (G5 D-opus.2): the printed chain EXECUTED after the merge against a scratch
+# mapping $MAP (the stub's grep reads it in place of /etc/claude-box/project-plugins): the rm is
+# reached only if no non-comment line maps the name
+R3=$TMP/srv/reviewed3/proj
+git clone -q "$R" "$R3" && git -C "$R3" checkout -q main && git -C "$R3" fetch -q origin gone:gone
+HREPO=$R3 hints gone >"$TMP/x-gone.txt"
+git -C "$R3" -c user.name=t -c user.email=t@t merge -q --no-ff --no-edit gone
+# map_case NAME RM(yes|no) MAPPING-TEXT|-  ('-': no mapping file at all)
+map_case() {
+  local n=$1 want=$2
+  if [[ $3 == - ]]; then MAP=$TMP/map-absent; rm -f -- "$MAP"; else MAP=$TMP/map-$n; printf '%s\n' "$3" >"$MAP"; fi
+  cp "$TMP/x-gone.txt" "$TMP/x-gone-$n.txt"
+  MAP=$MAP run_hints "$TMP/x-gone-$n.txt"
+  local log=$TMP/x-gone-$n.txt.log run=$TMP/x-gone-$n.txt.run
+  cat "$run" >>"$log"
+  if [[ $want == no ]]; then
+    check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'still mapped – unmap first' printed" "$log" \
+      eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' && ! grep -q '^sudo rm' '$log' \
+            && grep -qF '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): hello – unmap first' '$run'"
+  else
+    check "a2: deleted plugin, mapping $n: setup runs, then the rm of the installed file" "$log" \
+      eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' \
+            && grep -qxF 'sudo rm -- /etc/claude-box/plugins/hello.plugin' '$log' && ! grep -qF '✗' '$run'"
+  fi
+}
+map_case only    no  'proj: hello'
+map_case last    no  'other: esp-idf'$'\n''proj: esp-idf hello'
+map_case middle  no  'proj: esp-idf hello foo'
+map_case crlf    no  'proj: hello'$'\r'
+map_case absent  no  -
+map_case unmapped yes '# Image plugins per project'$'\n''# myproject: hello'$'\n''  # proj: hello'$'\n''proj: hello-x xhello'$'\n''hello: esp-idf'
+map_case empty   yes ''
 
 # ---- (b) the whole script, 'log --summary', on a copy with REVIEWED_ROOT in the temp folder
 sed 's|^REVIEWED_ROOT=/srv/claude-reviewed |REVIEWED_ROOT='"$TMP"'/srv/reviewed |' "$REVIEW" >"$TMP/cbr"

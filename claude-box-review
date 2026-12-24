@@ -185,8 +185,8 @@ check_sensitive() {
 # shell-quoted (%q; show's output is also sanitized). A symlink or submodule entry is not
 # installable (check_sensitive warns about it).
 install_hints() {
-  local commit=$1 meta path newmode status name mode_note
-  local scripts=() plugins=() gone_plugins=() notes=() setup=0 team=0 p
+  local commit=$1 meta path oldmode newmode status name mode_note
+  local scripts=() plugins=() new_plugins=() gone_plugins=() notes=() setup=0 team=0 p
   local LC_ALL=C   # [a-z] means ASCII, as in setup's parse_plugin; %q escapes every non-ASCII byte
   local plugin_re='^plugins/([a-z0-9][a-z0-9-]{0,31})\.plugin$'   # = setup's PLUGIN_NAME_RE
   local script_re='^claude-box-[a-z]+$'   # every top-level host script, also future ones
@@ -194,6 +194,7 @@ install_hints() {
     || abort "✗ ABORT: cannot read changes of box/$branch relative to $BASIS"
   # --raw -z: ":oldmode newmode oldsha newsha status" NUL "path" NUL (no renames: one path)
   while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    oldmode=${meta#:}; oldmode=${oldmode%%\ *}
     newmode=${meta#:*\ }; newmode=${newmode%%\ *}
     status=${meta##*\ }
     case $newmode in
@@ -224,6 +225,8 @@ install_hints() {
           notes+=("# $path is $mode_note in this change – not installable, see the warning below")
         else
           plugins+=("${BASH_REMATCH[1]}")
+          # new to the host: added, or before this change not a regular file (never installable)
+          [[ $status != A && $oldmode == 100* ]] || new_plugins+=("${BASH_REMATCH[1]}")
         fi ;;
     esac
   done <"$workdir/hints"
@@ -255,15 +258,33 @@ install_hints() {
       echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done
   fi
+  for name in "${new_plugins[@]}"; do
+    echo "  # new plugin '$name': no project gets it until it is mapped – as root, add '$name' to a project's"
+    echo "  #   line in /etc/claude-box/project-plugins ('project: … $name'; if it replaces a plugin deleted"
+    echo "  #   below, in that plugin's place) before the setup run below"
+  done
   for name in "${gone_plugins[@]}"; do
     echo "  # plugins/$name.plugin is deleted by this change. If a project uses it: first, as root, remove '$name'"
     echo "  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the"
-    echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds the"
-    echo "  #   installed file is removed (one command, joined by &&):"
+    echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no"
+    echo "  #   project line still maps '$name' the installed file is removed (one command, joined by &&):"
   done
-  local cmd="" rm=""
+  local cmd="" rm="" alt
   if (( ${#gone_plugins[@]} )); then
-    rm=" && sudo rm --$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")"
+    # The rm runs only if no mapping line still names a deleted plugin (G5 D-opus.2: setup succeeds
+    # with the old file still mapped, the rm then breaks every later setup run and that project's
+    # start). The test follows setup's own parser, plugins_snapshot in claude-box-setup (main 76dbdac):
+    #   [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    #   local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
+    # i.e. a mapped name is a whole word after the ':' (single spaces) on a line that is no
+    # comment; neither a project nor a plugin name can hold '#'. The grep is looser on purpose
+    # (any blank or ':' before the name, any blank or the line end after it, '#' nowhere before
+    # it): a false "still mapped" only skips the rm, a missed mapping would remove a used file.
+    # Names here passed plugin_re (a-z 0-9 -), so they are literal in the regex. grep rc 1 (no
+    # match) is the only "not mapped"; rc 2 (file missing or unreadable) also keeps the file.
+    alt=$(IFS='|'; echo "${gone_plugins[*]}")
+    rm=" && { sudo grep -Eq -- '^[^#]*[[:space:]:]($alt)([[:space:]]|\$)' /etc/claude-box/project-plugins; [ \$? -eq 1 ] || ! echo '✗ still mapped in /etc/claude-box/project-plugins (or it is unreadable): ${gone_plugins[*]} – unmap first, then paste this line again' >&2; }"
+    rm+=" && sudo rm --$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")"
   fi
   if (( setup )); then
     if (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
