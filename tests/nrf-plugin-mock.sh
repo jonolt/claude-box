@@ -140,16 +140,26 @@ fi
 
 # ---- 2. the west-ncs wrapper's build part on a fake west
 mkdir -p "$TMP/bin"
-# fake west: logs its args; 'build' writes zephyr.uf2 below the -d folder (FAKE_BASE, default
-# 0x27000) unless FAKE_NOUF2; FAKE_RC: its exit status
+# fake west: logs its args; 'build' writes zephyr.uf2 below its build folder (FAKE_BASE, default
+# 0x27000) unless FAKE_NOUF2; FAKE_RC: its exit status. The build folder as west picks it
+# (ASSUMPTION, recalled): -d, else the cwd if it holds CMakeCache.txt, else build.dir-fmt
+# (FAKE_DIRFMT), else ./build. 'config build.dir-fmt': prints FAKE_DIRFMT (rc 0), else rc 1
+# (unset); FAKE_CFG_RC forces its status. Its log line goes to stderr (stdout is the value).
 cat >"$TMP/bin/west" <<EOF
 #!/bin/bash
+if [ "\${1-}" = config ]; then
+  echo "FAKE-WEST-CONFIG \$*" >&2
+  [ -n "\${FAKE_CFG_RC-}" ] && exit "\$FAKE_CFG_RC"
+  [ -n "\${FAKE_DIRFMT-}" ] && { echo "\$FAKE_DIRFMT"; exit 0; }
+  exit 1
+fi
 echo "FAKE-WEST \$#:\$*"
-d=build; prev=""
+d=""; prev=""
 for a in "\$@"; do
   [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }
   case \$a in -d|--build-dir) prev=1 ;; --build-dir=*) d=\${a#--build-dir=} ;; -d?*) d=\${a#-d} ;; esac
 done
+if [ -z "\$d" ]; then if [ -f CMakeCache.txt ]; then d=.; elif [ -n "\${FAKE_DIRFMT-}" ]; then d=\$FAKE_DIRFMT; else d=build; fi; fi
 if [ "\${1-}" = build ] && [ -z "\${FAKE_NOUF2-}" ]; then mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_BASE:-0x27000}"; fi
 exit "\${FAKE_RC:-0}"
 EOF
@@ -157,7 +167,7 @@ chmod 755 "$TMP/bin/west"
 { echo '#!/bin/bash'; echo 'set -e'; west_ncs_run; } >"$TMP/west-ncs"; chmod 755 "$TMP/west-ncs"
 check "wrapper: bash -n" - bash -n "$TMP/west-ncs"
 W=$TMP/wd; mkdir -p "$W"
-wn() { local o=$1; shift; rc=0; ( cd "$W" && env PATH="$TMP/bin:$PATH" "$@" ) >"$o.out" 2>"$o.err" </dev/null || rc=$?; cat "$o.out" "$o.err" >"$o"; }
+wn() { local o=$1; shift; rc=0; ( cd "${WD:-$W}" && env PATH="$TMP/bin:$PATH" "$@" ) >"$o.out" 2>"$o.err" </dev/null || rc=$?; cat "$o.out" "$o.err" >"$o"; }
 wn "$TMP/n1" "$TMP/west-ncs" build -b xiao_ble --no-sysbuild app
 check "wrapper: build -> west run with args intact, default ./build checked: 'UF2 ok' at 0x27000, rc 0" "$TMP/n1" eval \
   '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST 5:build -b xiao_ble --no-sysbuild app" "$TMP/n1.out" && grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/n1.err"'
@@ -190,7 +200,10 @@ wn "$TMP/n8" env FAKE_RC=1 FAKE_BASE=0x0 "$TMP/west-ncs" build app
 check "wrapper: west build fails -> its status, no UF2 check" "$TMP/n8" eval '[[ $rc == 1 ]] && ! grep -qF "UF2" "$TMP/n8.err"'
 rm -rf "$W/build"
 wn "$TMP/n9" env FAKE_NOUF2=1 "$TMP/west-ncs" build app
-check "wrapper: no zephyr.uf2 -> rc 0 with a note naming CONFIG_BUILD_OUTPUT_UF2" "$TMP/n9" eval '[[ $rc == 0 ]] && grep -qF "CONFIG_BUILD_OUTPUT_UF2=y?" "$TMP/n9.err"'
+check "wrapper: build rc 0 but no zephyr.uf2 -> exit 4 (not 0) naming CONFIG_BUILD_OUTPUT_UF2 and NRF_UF2_BASE=off" "$TMP/n9" eval \
+  '[[ $rc == 4 ]] && grep -qF "CONFIG_BUILD_OUTPUT_UF2=y?" "$TMP/n9.err" && grep -qF "no zephyr.uf2 below build was checked" "$TMP/n9.err" && grep -qF "NRF_UF2_BASE=off" "$TMP/n9.err"'
+wn "$TMP/n9b" env FAKE_NOUF2=1 NRF_UF2_BASE=off "$TMP/west-ncs" build -t menuconfig
+check "wrapper: no zephyr.uf2 with NRF_UF2_BASE=off -> rc 0, check skipped (the escape)" "$TMP/n9b" eval '[[ $rc == 0 ]] && grep -qF "UF2 check skipped" "$TMP/n9b.err"'
 mkdir -p "$W/build/a/zephyr" "$W/build/b/zephyr"; "$F/mkuf2" "$W/build/a/zephyr/zephyr.uf2" 0x27000; "$F/mkuf2" "$W/build/b/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
 wn "$TMP/n10" env FAKE_NOUF2=1 "$TMP/west-ncs" build app
 check "wrapper: sysbuild layout, one of two images wrong -> exit 3" "$TMP/n10" eval '[[ $rc == 3 ]] && grep -qF "b/zephyr/zephyr.uf2: starts at 0x0" "$TMP/n10.err"'
@@ -198,6 +211,28 @@ rm -rf "$W/build"; mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephy
 wn "$TMP/n11" "$TMP/west-ncs" -z /x build -b 'a b' "app dir"
 check "wrapper: -z VALUE before the command; arguments with spaces intact" "$TMP/n11" eval \
   '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST 6:-z /x build -b a b app dir" "$TMP/n11.out" && grep -qF "UF2 ok" "$TMP/n11.err"'
+# NRF-4 finding 1: the build folder without -d – cwd build dir, build.dir-fmt, refusal before the build
+rm -rf "$W/build"; mkdir -p "$W/build"; : >"$W/build/CMakeCache.txt"
+WD=$W/build wn "$TMP/n12" env FAKE_BASE=0x0 "$TMP/west-ncs" build
+check "wrapper: 'cd build && west-ncs build' (cwd holds CMakeCache.txt) with a 0x0 zephyr.uf2 -> exit 3, ./zephyr checked" "$TMP/n12" eval \
+  '[[ $rc == 3 ]] && grep -qF "./zephyr/zephyr.uf2: starts at 0x0" "$TMP/n12.err" && grep -qF "$GUARD_TEXT" "$TMP/n12.err"'
+WD=$W/build wn "$TMP/n12b" "$TMP/west-ncs" build
+check "wrapper: 'cd build && west-ncs build' with a 0x27000 image -> rc 0, UF2 ok, build.dir-fmt not asked" "$TMP/n12b" eval \
+  '[[ $rc == 0 ]] && grep -qF "UF2 ok – ./zephyr/zephyr.uf2: start 0x27000" "$TMP/n12b.err" && ! grep -qF FAKE-WEST-CONFIG "$TMP/n12b.err"'
+rm -rf "$W/build"
+wn "$TMP/n13" env FAKE_DIRFMT=outfmt FAKE_BASE=0x26000 "$TMP/west-ncs" build -b xiao_ble app
+check "wrapper: build.dir-fmt 'outfmt' (no -d) -> that folder is checked, 0x26000 refused (exit 3)" "$TMP/n13" eval \
+  '[[ $rc == 3 ]] && grep -qF "outfmt/zephyr/zephyr.uf2: starts at 0x26000" "$TMP/n13.err" && grep -qF "FAKE-WEST-CONFIG config build.dir-fmt" "$TMP/n13.err"'
+rm -rf "$W/outfmt"
+wn "$TMP/n14" env "FAKE_DIRFMT=build/{board}" FAKE_BASE=0x0 "$TMP/west-ncs" build -b xiao_ble app
+check "wrapper: build.dir-fmt with a {placeholder} (no -d) -> exit 4 before building, says pass -d" "$TMP/n14" eval \
+  '[[ $rc == 4 ]] && ! grep -q "^FAKE-WEST [0-9]*:build" "$TMP/n14.out" && grep -qF "cannot tell the build folder" "$TMP/n14.err" && grep -qF "pass -d DIR" "$TMP/n14.err"'
+wn "$TMP/n15" env FAKE_CFG_RC=2 "$TMP/west-ncs" build app
+check "wrapper: west config fails (rc 2, no -d) -> exit 4 before building" "$TMP/n15" eval '[[ $rc == 4 ]] && ! grep -q "^FAKE-WEST [0-9]*:build" "$TMP/n15.out"'
+wn "$TMP/n16" env "FAKE_DIRFMT=build/{board}" "$TMP/west-ncs" build -d given app
+check "wrapper: with -d the build.dir-fmt is not asked (a {placeholder} there does not matter)" "$TMP/n16" eval \
+  '[[ $rc == 0 ]] && grep -qF "given/zephyr/zephyr.uf2: start 0x27000" "$TMP/n16.err" && ! grep -qF FAKE-WEST-CONFIG "$TMP/n16.err"'
+rm -rf "$W/given"
 
 # ---- 3. sum_pick, zephyr_version, judge_default
 A=$(printf 'a%.0s' {1..64}) B=$(printf 'b%.0s' {1..64}) C=$(printf 'c%.0s' {1..64})
@@ -219,7 +254,9 @@ check "zephyr_version: 4.4.99; a missing key or file -> status 1" - eval \
   '[[ $(zephyr_version "$TMP/V") == 4.4.99 ]] && ! zephyr_version "$TMP/V2" && ! zephyr_version "$TMP/nope"'
 check "judge_default: 0+ok pass, 0+bad fail, 3+bad pass, 3 without bad fail, other rc pass with a note" - eval \
   'judge_default 0 " ok ok" >/dev/null && ! judge_default 0 " ok bad" >/dev/null && judge_default 3 " bad" >/dev/null \
-   && ! judge_default 3 " ok" >/dev/null && [[ $(judge_default 1 "") == "build failed (rc 1)"* ]] && [[ $(judge_default 0 "") == *"no zephyr.uf2"* ]]'
+   && ! judge_default 3 " ok" >/dev/null && [[ $(judge_default 1 "") == "build failed (rc 1)"* ]]'
+check "judge_default: 0 with no zephyr.uf2 fail (the wrapper must exit 4); 4 with none pass; 4 with an image fail" - eval \
+  '! judge_default 0 "" >/dev/null && [[ $(judge_default 4 "") == *"no zephyr.uf2 (wrapper exit 4)"* ]] && ! judge_default 4 " ok" >/dev/null'
 
 # ---- 4. build() against fakes
 B=$TMP/fb; mkdir -p "$B" "$TMP/rel"; ARCH=$(uname -m)
@@ -318,6 +355,21 @@ check "build: wrapper env: ZEPHYR_BASE, variant zephyr, ZEPHYR_SDK_INSTALL_DIR, 
 rc=0; env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" >/dev/null 2>"$TMP/ne" || rc=$?
 check "build: ncs-env without a command -> usage, rc 2; with one -> runs it in the env" "$TMP/ne" eval \
   '[[ $rc == 2 ]] && grep -qF usage "$TMP/ne" && [[ $(env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" sh -c "echo \$ZEPHYR_SDK_INSTALL_DIR") == "$O/zephyr-sdk-1.0.1" ]]'
+# NRF-4 finding 1: ncs-env refuses what would build or flash without the UF2 check; the rest runs
+ne() { : >"$B/log"; rc=0; env -i PATH=/usr/bin:/bin FAKEB="$B" "$O/bin/ncs-env" "$@" >"$TMP/ne" 2>&1 || rc=$?; }
+for c in "west build -b xiao_ble app" "west -v build" "west -z /x build -d b app" "$O/venv/bin/west build" "west flash" "ninja" "ninja -C build" "cmake --build build"; do
+  # shellcheck disable=SC2086
+  ne $c
+  check "build: ncs-env refuses '$c' -> exit 4, points to west-ncs, nothing run" "$TMP/ne" eval \
+    '[[ $rc == 4 ]] && grep -qF "ncs-env: refusing" "$TMP/ne" && grep -qF "west-ncs build" "$TMP/ne" && [[ ! -s $B/log ]]'
+done
+for c in "west list" "west -z /x list" "west config build.dir-fmt"; do
+  # shellcheck disable=SC2086
+  ne $c
+  check "build: ncs-env runs '$c' (the venv's west)" "$TMP/ne" eval '[[ $rc == 0 ]] && grep -qF "west ${c#west }" "$B/log"'
+done
+ne sh -c 'echo "cmake --version" ninja'
+check "build: ncs-env runs other commands (the words cmake/ninja/--build as arguments do not trigger)" "$TMP/ne" eval '[[ $rc == 0 ]] && grep -qxF "cmake --version ninja" "$TMP/ne"'
 check "build: selftest-bare: linker script 0x27000/0xC6000 + RAM 0x20006000/0x3A000, project flags, UF2 call, workspace uf2conv" - eval \
   'grep -qF "FLASH (rx)  : ORIGIN = 0x00027000, LENGTH = 0x000C6000" "$O/selftest-bare/app.ld" && grep -qF "RAM   (rwx) : ORIGIN = 0x20006000, LENGTH = 0x0003A000" "$O/selftest-bare/app.ld" \
    && grep -qF -- "-mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Os -g3 -std=c11 -Wall -Wextra -Werror" "$O/selftest-bare/Makefile" \
@@ -386,7 +438,7 @@ cat >"$OV/venv/bin/west" <<EOF
 case \$1 in --version) echo "West version: v9.9"; exit 0 ;; list) exit 0 ;; build) ;; *) exit 0 ;; esac
 d=build sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
-if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
+if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; [ -n "\${FAKE_SB_NOUF2-}" ] && exit 0; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
 mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))"
 echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc6000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
@@ -419,6 +471,9 @@ runverify "$TMP/v6" FAKE_SB_RC=1
 check "verify: default build fails -> reported, verify passes" "$TMP/v6" eval '[[ $vrc == 0 ]] && grep -qF "default build: build failed (rc 1)" "$TMP/v6"'
 runverify "$TMP/v7" FAKE_SB_BASE=0x0 NRF_UF2_BASE=off
 check "verify: wrapper check off and a wrong default image -> verify fails (its own check)" "$TMP/v7" eval '[[ $vrc != 0 ]] && grep -qF "the wrapper'"'"'s check missed it" "$TMP/v7"'
+runverify "$TMP/v7b" FAKE_SB_NOUF2=1
+check "verify: default build writes no zephyr.uf2 -> the wrapper exits 4, reported, verify passes" "$TMP/v7b" eval \
+  '[[ $vrc == 0 ]] && grep -qF "default build: builds, but no zephyr.uf2 (wrapper exit 4)" "$TMP/v7b"'
 runverify "$TMP/v8" FAKE_GIT_REFUSE=1
 check "verify: git refuses the workspace (safe.directory) -> fails" "$TMP/v8" eval '[[ $vrc != 0 ]] && grep -qF "safe.directory" "$TMP/v8"'
 

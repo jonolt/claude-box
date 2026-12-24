@@ -61,7 +61,8 @@
 #   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built by verify
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
 #                      every zephyr.uf2 below the build folder (see "UF2 check")
-#   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …)
+#   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
+#                      refuses west build, west flash, ninja and cmake --build (exit 4, use west-ncs)
 #   BUILD-INFO         versions, commits, checksums, the frozen manifest, pip freeze, sizes
 # Size: the project's own estimate for track 2 is ~8-10 GB (fw/TOOLCHAIN.md:29, not shallow);
 #   this image's real size is in BUILD-INFO ('--- sizes'). Not measured yet.
@@ -79,11 +80,15 @@
 #     0x27000 code partition is NOT known: verify builds it too and prints the result
 #     ("nrf verify: default build: …"); the UF2 check below refuses a wrong base either way.
 #   UF2 check: after a successful 'west-ncs build', each zephyr.uf2 below the build folder (-d/
-#     --build-dir, default ./build) must start at NRF_UF2_BASE (default 0x27000), carry family
+#     --build-dir; else the cwd if it holds CMakeCache.txt; else west's build.dir-fmt if it is a
+#     plain folder; else ./build) must start at NRF_UF2_BASE (default 0x27000), carry family
 #     NRF_UF2_FAMILY (0xADA52840) in every block, end at or below NRF_UF2_END (0xED000, the
 #     bootloader) and hold a vector table (initial SP in RAM, odd reset vector inside the app).
 #     Otherwise the wrapper exits 3: an image at 0x26000 "flashes over UF2 without complaint and
-#     then never runs" (fw/TOOLCHAIN.md:61). NRF_UF2_BASE=off skips the check (e.g. an MCUboot image).
+#     then never runs" (fw/TOOLCHAIN.md:61). Exit 4: no zephyr.uf2 was checked after a successful
+#     build, or (before building) the build folder cannot be told (build.dir-fmt with a
+#     {placeholder}: pass -d). NRF_UF2_BASE=off skips the check (e.g. an MCUboot image, or
+#     -t menuconfig / --cmake-only, which write no UF2).
 #
 # Devices: none needed to build. Logs: start the session with --serial on a USB-UART bridge
 #   (like the ESP board's CP2102N), e.g. the XIAO's UART pins on a CP210x/FTDI cable with a USB
@@ -184,12 +189,20 @@ EOF
 # west_ncs_run – the west-ncs wrapper's part after the env: any command but 'build' is exec'd;
 # 'build' runs, and on success every zephyr.uf2 below its build folder goes through the UF2 check
 # (exit 3 on a wrong one). The build folder: -d DIR, -dDIR, --build-dir DIR, --build-dir=DIR after
-# the command word; default ./build. Words after '--' (cmake args) are not parsed. -z/--zephyr-base
-# before the command take a value.
+# the command word. Words after '--' (cmake args) are not parsed. -z/--zephyr-base before the
+# command take a value. Without -d (NRF-4, finding 1 – the check must not be skippable silently):
+#   1. the cwd holds CMakeCache.txt -> the cwd is the build folder ('cd build && west-ncs build');
+#   2. else 'west config build.dir-fmt' (read offline from west's config files): unset -> ./build;
+#      a plain value -> that folder; a value with a {placeholder}, or west config failing in any
+#      other way -> exit 4 BEFORE the build (the output folder is not known: pass -d);
+#   3. a build that ends rc 0 with no zephyr.uf2 checked -> exit 4 (e.g. -t menuconfig,
+#      --cmake-only, CONFIG_BUILD_OUTPUT_UF2 off: set NRF_UF2_BASE=off for those).
+# ASSUMPTION (conf 5, [MEMORY]): west build without -d uses the cwd when it is a build folder,
+# else build.dir-fmt (default 'build'); 'west config KEY' prints nothing and exits 1 when unset.
 west_ncs_run() {
   printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
   cat <<'EOF'
-_ncs_cmd="" _ncs_bdir=build _ncs_next=""
+_ncs_cmd="" _ncs_bdir="" _ncs_next=""
 for _ncs_a in "$@"; do
   if [ -n "$_ncs_next" ]; then
     [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
@@ -211,9 +224,25 @@ for _ncs_a in "$@"; do
   fi
 done
 [ "$_ncs_cmd" = build ] || exec west "$@"
+_ncs_off=""; [ "${NRF_UF2_BASE:-}" = off ] && _ncs_off=1
+if [ -z "$_ncs_bdir" ] && [ -z "$_ncs_off" ]; then
+  if [ -f CMakeCache.txt ]; then
+    _ncs_bdir=.
+  else
+    _ncs_frc=0; _ncs_fmt=$(west config build.dir-fmt) || _ncs_frc=$?
+    if [ -z "$_ncs_fmt" ] && { [ "$_ncs_frc" = 0 ] || [ "$_ncs_frc" = 1 ]; }; then
+      _ncs_bdir=build
+    elif [ "$_ncs_frc" = 0 ] && [[ $_ncs_fmt != *[{}]* ]]; then
+      _ncs_bdir=$_ncs_fmt
+    else
+      echo "west-ncs: cannot tell the build folder (west config build.dir-fmt: rc $_ncs_frc, '${_ncs_fmt}') – not building; pass -d DIR (or NRF_UF2_BASE=off to skip the UF2 check)" >&2
+      exit 4
+    fi
+  fi
+fi
 _ncs_rc=0; west "$@" || _ncs_rc=$?
 [ "$_ncs_rc" = 0 ] || exit "$_ncs_rc"
-if [ "${NRF_UF2_BASE:-}" = off ]; then echo "west-ncs: UF2 check skipped (NRF_UF2_BASE=off)" >&2; exit 0; fi
+if [ -n "$_ncs_off" ]; then echo "west-ncs: UF2 check skipped (NRF_UF2_BASE=off)" >&2; exit 0; fi
 _ncs_n=0
 while IFS= read -r -d '' _ncs_u; do
   _ncs_n=$((_ncs_n + 1))
@@ -225,8 +254,39 @@ while IFS= read -r -d '' _ncs_u; do
     exit 3
   fi
 done < <(find "$_ncs_bdir" -name zephyr.uf2 -type f -print0 2>/dev/null)
-[ "$_ncs_n" -gt 0 ] || echo "west-ncs: no zephyr.uf2 below $_ncs_bdir (CONFIG_BUILD_OUTPUT_UF2=y?) – nothing checked" >&2
+if [ "$_ncs_n" = 0 ]; then
+  echo "west-ncs: the build succeeded but no zephyr.uf2 below $_ncs_bdir was checked (CONFIG_BUILD_OUTPUT_UF2=y? a build without a UF2, e.g. -t menuconfig: NRF_UF2_BASE=off) – exit 4" >&2
+  exit 4
+fi
 exit 0
+EOF
+}
+
+# ncs_env_run – the ncs-env wrapper's part after the env: runs "$@", except the commands that
+# would build or flash without west-ncs's UF2 check (NRF-4, finding 1): west build / west flash
+# (global options before the command word skipped, -z/--zephyr-base with its value), ninja, and
+# cmake --build. Those exit 4 with a pointer to west-ncs. Not caught: the same commands hidden in
+# a shell (ncs-env sh -c 'west build'), 'python3 -m west', make with a Makefile generator.
+ncs_env_run() {
+  cat <<'EOF'
+[ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }
+_ncs_no() { echo "ncs-env: refusing '$*' – it would skip the UF2 check; build with west-ncs build (e.g. west-ncs build -b xiao_ble --no-sysbuild APP)" >&2; exit 4; }
+case ${1##*/} in
+    west)
+      _ncs_skip=""
+      for _ncs_a in "${@:2}"; do
+        if [ -n "$_ncs_skip" ]; then _ncs_skip=""; continue; fi
+        case $_ncs_a in
+          -z|--zephyr-base) _ncs_skip=1 ;;
+          -*) ;;
+          build|flash) _ncs_no "$@" ;;
+          *) break ;;
+        esac
+      done ;;
+    ninja) _ncs_no "$@" ;;
+    cmake) for _ncs_a in "${@:2}"; do [ "$_ncs_a" = --build ] && _ncs_no "$@"; done ;;
+esac
+exec "$@"
 EOF
 }
 
@@ -416,9 +476,7 @@ build() {
 
   # 6. wrappers
   { echo '#!/bin/bash'; echo 'set -e'; ncs_env; west_ncs_run; } > "$P/bin/west-ncs"
-  { echo '#!/bin/bash'; echo 'set -e'; ncs_env
-    echo '[ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }'
-    echo 'exec "$@"'; } > "$P/bin/ncs-env"
+  { echo '#!/bin/bash'; echo 'set -e'; ncs_env; ncs_env_run; } > "$P/bin/ncs-env"
   chmod 755 "$P/bin/west-ncs" "$P/bin/ncs-env"
 
   # 7. BUILD-INFO
@@ -451,13 +509,16 @@ build() {
 }
 
 # judge_default RC CHECKS – verify's reading of the default (sysbuild) build: RC its status, CHECKS
-# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Status 1 = the UF2 check let a wrong
-# image pass (the wrapper is broken); else 0 with a text.
+# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Status 1 = the wrapper's check is
+# broken (a wrong image passed, rc 0 with no zephyr.uf2, exit 3/4 against verify's own findings);
+# else 0 with a text.
 judge_default() {
   case $1 in
     0) [[ $2 == *bad* ]] && { echo "rc 0 but a zephyr.uf2 fails the UF2 check – the wrapper's check missed it"; return 1; }
        [[ $2 == *ok* ]] && { echo "builds, every zephyr.uf2 at 0x27000"; return 0; }
-       echo "builds, but no zephyr.uf2 found"; return 0 ;;
+       echo "rc 0 but no zephyr.uf2 found – the wrapper should have exited 4"; return 1 ;;
+    4) [[ -z $2 ]] || { echo "the wrapper exited 4 (nothing checked) but zephyr.uf2 files exist"; return 1; }
+       echo "builds, but no zephyr.uf2 (wrapper exit 4) – use --no-sysbuild"; return 0 ;;
     3) [[ $2 == *bad* ]] || { echo "the wrapper refused (exit 3) but every zephyr.uf2 passes the UF2 check"; return 1; }
        echo "the wrapper refused a wrong UF2 (exit 3) – use --no-sysbuild"; return 0 ;;
     *) echo "build failed (rc $1) – use --no-sysbuild"; return 0 ;;
