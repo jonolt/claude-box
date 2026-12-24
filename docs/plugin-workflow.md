@@ -76,7 +76,7 @@ plugin file").
    `/srv/claude-work-inbox/<name>-build[-N].log` so that the box can read it as
    `/inbox/<name>-build[-N].log`. The esp-idf logs are `/inbox/esp-idf-build{,-2,-3,-4,-5}.log`;
    they were captured with `| tee`. Setup also writes its own run log
-   `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (root-only, mode 600; README "Run log") – copy it to
+   `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (UTC name; root-only, mode 600; README "Run log") – copy it to
    the inbox explicitly (`sudo cat … > /srv/claude-work-inbox/…`).
 7. Success means the lines `✓ verify <name>` and `7 ✓ project '<p>': image <id> … verified`
    (D-41, D-67). A failure fails closed: the image is not used (D-39).

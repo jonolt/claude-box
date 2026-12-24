@@ -99,7 +99,8 @@ Mitigation, enforced by `claude-box-review`:
   without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
   `sudo claude-box-setup`, then the device command (or the other way round).
 - **Run log:** every setup run (any options, also an abort or Ctrl-C; exceptions below) writes a copy of its terminal
-  output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (folder `root:root 0750`, file `0600`:
+  output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (the name in UTC, so names sort by time
+  also across a DST change; folder `root:root 0750`, file `0600`:
   read it with `sudo less`). Line 1: start time (ISO 8601 with zone), setup's sha256 and path, the
   options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
   Ctrl-C). The terminal's last line names the file: `log: /var/log/claude-box/setup-….log` (also

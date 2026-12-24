@@ -88,7 +88,7 @@
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
-#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (root, 0600; the last 20 kept;
+#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (UTC; root, 0600; the last 20 kept;
 #  a full or read-only /var/log: a warning, the run goes on unlogged).
 #  --usb-dfu/--usb-serial ALONE is a device-only run: steps 1–6c, no image is built or changed
 #  (needs an installed box). With --update, --plugins-only or --base-only the images are built as
@@ -1160,7 +1160,7 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 }
 
 # SETUP RUN LOG (item 17): every run (from here on: after the step-0 placement and root checks,
-# which need no log) writes a copy of its terminal output to $LOG_DIR/setup-YYYYMMDD-HHMMSS.log.
+# which need no log) writes a copy of its terminal output to $LOG_DIR/setup-YYYYMMDD-HHMMSS.log (UTC).
 #   folder  root:root 0750, created if missing; it must be a real folder (no symlink) owned by root
 #           that nobody else can write (root_policy), in a root-owned parent that is not
 #           world-writable – else setup aborts before anything is changed. A group-writable parent
@@ -1296,7 +1296,7 @@ log_start() {
   log_prune
   # One name per second: a run in the same second (it fails at setup's lock anyway) waits a second
   for i in 1 2 3; do
-    n=setup-$(date +%Y%m%d-%H%M%S).log; p=/proc/self/fd/$log_dfd/$n
+    n=setup-$(date -u +%Y%m%d-%H%M%S).log; p=/proc/self/fd/$log_dfd/$n   # UTC: names sort by time across DST
     [[ -e $p || -L $p ]] || break
     n=""; sleep 1
   done

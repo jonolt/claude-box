@@ -287,6 +287,14 @@ check "17 log: terminal output unchanged (no start/end line), then 'log: <path>'
 bash "$TMP/logh.sh" "$D1" ok >"$TMP/l1b.term" 2>&1
 check "17 log: no options -> 'options: (none)'" - eval "head -1 '$(newlog "$D1")' | grep -q 'options: (none)\$'"
 
+# 5a2. the name is UTC (G5 S-opus.5, Franks@sonnet.7): under a zone 14 h ahead the name's date and hour
+# are those of 'date -u' (taken before and after the run), not the local ones
+mkparent "$TMP/l24"; D24=$TMP/l24/var/log/claude-box
+u1=$(date -u +%Y%m%d-%H); TZ=XYZ-14 bash "$TMP/logh.sh" "$D24" ok >"$TMP/l24.term" 2>&1; rc=$?; u2=$(date -u +%Y%m%d-%H)
+n24=$(logs "$D24"); n24=${n24#setup-}
+check "17 log: the file name is UTC (TZ 14 h ahead: name = date -u, not local time)" "$TMP/l24.term" eval \
+  "[[ \$rc == 0 && ( \${n24:0:11} == $u1 || \${n24:0:11} == $u2 ) && \$(TZ=XYZ-14 date +%Y%m%d-%H) != \${n24:0:11} ]]"
+
 # 5b. abort and another exit code
 mkparent "$TMP/l2"; D2=$TMP/l2/var/log/claude-box
 bash "$TMP/logh.sh" "$D2" abort >"$TMP/l2.term" 2>&1; rc=$?; F2=$(newlog "$D2")
