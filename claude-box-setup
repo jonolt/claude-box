@@ -220,14 +220,52 @@ check_4c() {
 # (ls -A DIR/. would need both, so it would miss r-only and x-only folders.) GNU ls exit status: 0 ok,
 # 1 minor problem (e.g. an entry it could not stat), 2 serious (e.g. cannot open) – anything but 2
 # counts as access (fail closed). The old test probes stay as an extra OR: never weaker than before.
-# The caller checks 'sudo -u USER true' first, so a broken sudo is not read as "no access".
+# The caller checks 'sudo -u USER true' first, so a broken sudo is not read as "no access", and
+# runs access_probe_check (below) before the first use. $caa_why: which probe answered "access"
+# and its exit status (for the abort text: rc 1 is also what a failing sudo or env gives).
+# Measured on Ubuntu 26.04.1 (uutils coreutils 0.10.0, sudo-rs 0.2.13; team/host probe, D-83):
+# ls gives rc 2 on a denied open, as GNU ls; uutils 'test' ignores ACLs (the D-20 false negative).
 can_access_as() {
   local u=$1 d=$2 rc
   sudo -u "$u" env LC_ALL=C ls -A -- "$d" >/dev/null 2>&1; rc=$?
+  caa_why="'ls -A' exit status $rc"
   (( rc != 2 )) && return 0
   sudo -u "$u" env LC_ALL=C ls -d -- "$d/." >/dev/null 2>&1; rc=$?
+  caa_why="'ls -d DIR/.' exit status $rc"
   (( rc != 2 )) && return 0
-  sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d"
+  caa_why="'test -r' or 'test -x' true"
+  sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d" \
+    || { caa_why="'ls -A' and 'ls -d DIR/.' exit status 2, 'test -r'/'-x' false"; return 1; }
+}
+caa_why=""
+# access_probe_check – runtime control of can_access_as on THIS host, once per run, before its first
+# answer counts (D-81 (4), G5 Franks@sonnet.1): in a fresh root folder (0711, so "$U" can pass
+# through), a folder owned by "$U" with mode 700 MUST give access, a root-only folder with mode 700
+# must give NONE – else the probes do not mean what the checks of step 4/4d assume, and setup aborts
+# ("probe unreliable on this host") with the versions of ls, test and sudo. Removed again at once
+# (and by the EXIT hook after an abort or Ctrl-C).
+access_probe_ok=0 access_probe_dir=""
+access_probe_cleanup() { if [[ -n $access_probe_dir ]]; then rm -rf -- "$access_probe_dir"; access_probe_dir=""; fi; }
+access_probe_check() {
+  local pos=0 neg=0 pw nw
+  (( access_probe_ok )) && return 0
+  exit_hooks+=(access_probe_cleanup)
+  access_probe_dir=$(mktemp -d /tmp/claude-box-probe.XXXXXX) \
+    || abort "✗ ABORT: cannot create a temp folder in /tmp for the access probe (step 4/4d)"
+  chmod 711 -- "$access_probe_dir"
+  mkdir -m 700 -- "$access_probe_dir/own" "$access_probe_dir/root"
+  chown -h -- "$U" "$access_probe_dir/own"
+  if can_access_as "$U" "$access_probe_dir/own"; then pos=1; fi; pw=$caa_why
+  if can_access_as "$U" "$access_probe_dir/root"; then neg=1; fi; nw=$caa_why
+  access_probe_cleanup
+  if (( pos && ! neg )); then access_probe_ok=1; return 0; fi
+  abort "✗ ABORT: the access probe is unreliable on this host – steps 4/4d could not tell whether '$U' can read your folders" \
+        "control: a folder of '$U' (mode 700) gave $( ((pos)) && echo "access" || echo "NO access") ($pw) – expected access" \
+        "control: a root-only folder (mode 700) gave $( ((neg)) && echo "ACCESS" || echo "no access") ($nw) – expected none" \
+        "ls:   $(ls --version 2>&1 | head -1 || true)" \
+        "test: $(env test --version 2>&1 | head -1 || true)" \
+        "sudo: $(sudo --version 2>&1 | head -1 || true)" \
+        "setup needs: ls exit status 2 when it cannot open a folder, and 'sudo -u $U' working – please report these lines"
 }
 # If the folder is missing, everything is fine (step 4d creates it). If "$U" does not exist yet
 # (first install), only the access probe is skipped – step 4d catches up on it.
@@ -239,8 +277,9 @@ check_4d() {
   id "$U" &>/dev/null || return 0
   # First make sure "sudo -u" works at all – otherwise an error would read as "no access"
   sudo -u "$U" true || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  access_probe_check
   if can_access_as "$U" "$REVIEWED_ROOT"; then
-    abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"))" \
+    abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"); found by: $caa_why)" \
             "fix: chmod 700 '$REVIEWED_ROOT' (and remove any ACL for $U: setfacl -x u:$U '$REVIEWED_ROOT')"
   fi
 }
@@ -1868,9 +1907,10 @@ check_4_home() {
   local home=$1 mode
   # Otherwise a broken sudo would pass as "no access"
   sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  access_probe_check
   if can_access_as "$U" "$home"; then
     mode=$(stat -c %a "$home")
-    abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"))" \
+    abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"); found by: $caa_why)" \
             "Fix – one of the two options, then run setup again:" \
             "  a) lock out only '$U', all other permissions stay (ACL):" \
             "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \

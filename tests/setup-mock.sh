@@ -538,16 +538,31 @@ check "17 wiring: each step_ts sits right before its sub-step" - eval \
 # program found on PATH, as under the real sudo – not bash's builtin). You own the folders, so the
 # owner bits decide. NOT covered: real ACLs and sudo (host, W1), another ls than the box's.
 extract "$SETUP" can_access_as >"$TMP/caa.sh"; extract "$SETUP" check_4d >"$TMP/c4d.sh"; extract "$SETUP" check_4_home >"$TMP/c4h.sh"
-check "4 isolation: can_access_as, check_4d, check_4_home extracted" - eval \
-  "[[ -s $TMP/caa.sh && -s $TMP/c4d.sh && -s $TMP/c4h.sh ]]"
+# the runtime control (D-81 (4)), TEST ONLY rewritten: its temp folder goes below $TMP, and the
+# root-only folder gets mode 000 (the test user owns it – mode 700 would give it access; 000 is
+# what "root's, 700" is for '$U' on the host)
+{ extract "$SETUP" access_probe_cleanup; extract "$SETUP" access_probe_check; } \
+  | sed -e "s#mktemp -d /tmp/claude-box-probe#mktemp -d $TMP/claude-box-probe#" \
+        -e 's#^  mkdir -m 700 -- "$access_probe_dir/own" "$access_probe_dir/root"$#  mkdir -m 700 -- "$access_probe_dir/own"; mkdir -m 000 -- "$access_probe_dir/root"#' >"$TMP/apc.sh"
+check "4 isolation: can_access_as, check_4d, check_4_home, access_probe_check extracted (control rewrite applied)" - eval \
+  "[[ -s $TMP/caa.sh && -s $TMP/c4d.sh && -s $TMP/c4h.sh ]] && grep -qF 'mkdir -m 000 -- \"\$access_probe_dir/root\"' '$TMP/apc.sh' && grep -qF 'mktemp -d $TMP/claude-box-probe' '$TMP/apc.sh'"
 mkdir -p "$TMP/notest"; printf '#!/bin/sh\nexit 1\n' >"$TMP/notest/test"; chmod 755 "$TMP/notest/test"
+# LS=deny|allow: a stub ls that always gives rc 2 (denied) or 0, whatever the folder (a host whose ls
+# does not mean what setup assumes); SUDO1=PREFIX: sudo -u fails with rc 1 (no program run) for paths starting with PREFIX
+mkdir -p "$TMP/lsdeny" "$TMP/lsallow"
+printf '#!/bin/sh\nexit 2\n' >"$TMP/lsdeny/ls"; printf '#!/bin/sh\nexit 0\n' >"$TMP/lsallow/ls"; chmod 755 "$TMP/lsdeny/ls" "$TMP/lsallow/ls"
 iso() {  # iso NOTEST FUNC ARG… – runs FUNC with the stubs; NOTEST=1: 'test' always answers no (D-20)
   local nt=$1; shift
-  ( source "$TMP/abort.sh"; source "$TMP/caa.sh"; source "$TMP/c4d.sh"; source "$TMP/c4h.sh"
-    sudo() { [[ $1 == -u ]] && shift 2; env "$@"; }
+  ( source "$TMP/abort.sh"; source "$TMP/caa.sh"; source "$TMP/c4d.sh"; source "$TMP/c4h.sh"; source "$TMP/apc.sh"
+    exit_hooks=() access_probe_ok=0 access_probe_dir="" caa_why=""
+    sudo() { [[ $1 == -u ]] && shift 2
+             if [[ -n ${SUDO1:-} && " $* " == *" $SUDO1"* ]]; then echo "sudo: stub failure" >&2; return 1; fi
+             env "$@"; }
     U=$(id -un) SUDO_USER=$(id -un)
     (( nt )) && PATH=$TMP/notest:$PATH
-    "$@" ) >"$TMP/iso.out" 2>&1
+    [[ ${LS:-} == deny ]] && PATH=$TMP/lsdeny:$PATH
+    [[ ${LS:-} == allow ]] && PATH=$TMP/lsallow:$PATH
+    "$@"; rc=$?; for h in "${exit_hooks[@]}"; do "$h"; done; exit $rc ) >"$TMP/iso.out" 2>&1
 }
 for m in 700 500 400 100 000; do mkdir -p "$TMP/iso$m"; chmod "$m" "$TMP/iso$m"; done
 for m in 700 500 400 100; do
@@ -574,6 +589,35 @@ check "4 isolation: home mode 000 -> passes" "$TMP/iso.out" eval "(( rc == 0 ))"
 check "4 wiring: both sites use can_access_as; test -r/-x only inside it" - eval \
   "grep -qF 'if can_access_as \"\$U\" \"\$REVIEWED_ROOT\"; then' '$TMP/c4d.sh' && grep -qF 'if can_access_as \"\$U\" \"\$home\"; then' '$TMP/c4h.sh' \
    && grep -qxF 'check_4_home \"\$home\"' '$SETUP' && [[ \$(grep -c 'sudo -u \"\$[a-zA-Z_]*\" test -[rx]' '$SETUP') == 1 ]] && grep -qF 'test -r \"\$d\" || sudo -u \"\$u\" test -x \"\$d\"' '$TMP/caa.sh'"
+# the runtime control (D-81 (4), G5 Franks@sonnet.1): on this box it passes (the checks above ran
+# with it); an ls that says "denied" for everything, or "ok" for everything, is caught before any
+# answer counts – abort "unreliable" with the versions, for check_4d and check_4_home alike
+iso 1 access_probe_check; rc=$?
+check "4 control: own 700 folder -> access, root-only folder -> none: passes, temp folder removed" "$TMP/iso.out" eval \
+  "(( rc == 0 )) && [[ ! -s $TMP/iso.out && -z \$(ls -d $TMP/claude-box-probe.* 2>/dev/null) ]]"
+LS=deny REVIEWED_ROOT=$TMP/iso700 iso 1 check_4d; rc=$?
+check "4 control: ls always 'denied' (and test always no) -> 4d aborts 'unreliable', names the failed positive control, ls/test/sudo versions" "$TMP/iso.out" eval \
+  "(( rc == 1 )) && has '$TMP/iso.out' 'the access probe is unreliable on this host' \
+   && has '$TMP/iso.out' \"a folder of '\$(id -un)' (mode 700) gave NO access ('ls -A' and 'ls -d DIR/.' exit status 2, 'test -r'/'-x' false) – expected access\" \
+   && grep -q '^    ls:   ' '$TMP/iso.out' && grep -q '^    test: ' '$TMP/iso.out' && grep -q '^    sudo: ' '$TMP/iso.out' \
+   && hasnt '$TMP/iso.out' 'can read or enter' && [[ -z \$(ls -d $TMP/claude-box-probe.* 2>/dev/null) ]]"
+LS=allow iso 0 check_4_home "$TMP/iso000"; rc=$?
+check "4 control: ls always 'ok' -> step 4 aborts 'unreliable' (root-only folder gave ACCESS, ls rc 0) instead of passing or blaming the home" "$TMP/iso.out" eval \
+  "(( rc == 1 )) && has '$TMP/iso.out' 'the access probe is unreliable on this host' \
+   && has '$TMP/iso.out' \"a root-only folder (mode 700) gave ACCESS ('ls -A' exit status 0) – expected none\" && hasnt '$TMP/iso.out' 'can read or enter'"
+# sudo failing with rc 1 (G5 Franks@opus.9): for the probe folders it is caught by the control; for
+# the checked folder alone it counts as access (fail closed) and the abort names the probe and its rc
+SUDO1=$TMP/claude-box-probe iso 1 check_4_home "$TMP/iso000"; rc=$?
+check "4 control: sudo rc 1 on the control folders -> 'unreliable'" "$TMP/iso.out" eval \
+  "(( rc == 1 )) && has '$TMP/iso.out' 'the access probe is unreliable on this host'"
+SUDO1=$TMP/iso000 REVIEWED_ROOT=$TMP/iso000 iso 1 check_4d; rc=$?
+check "4 control: sudo rc 1 on the checked folder only -> 4d aborts (fail closed), text names 'ls -A' exit status 1" "$TMP/iso.out" eval \
+  "(( rc == 1 )) && grep -qF \"can read or enter $TMP/iso000 (\" '$TMP/iso.out' && has '$TMP/iso.out' \"found by: 'ls -A' exit status 1)\""
+iso 1 check_4_home "$TMP/iso500"; rc=$?
+check "4 isolation: the 'can read or enter' text names the probe that found access and its exit status" "$TMP/iso.out" eval \
+  "(( rc == 1 )) && has '$TMP/iso.out' \"found by: 'ls -A' exit status 0)\""
+check "4 wiring: check_4d and check_4_home run access_probe_check after 'sudo -u true', before can_access_as" - eval \
+  "grep -A1 -F 'commands cannot be run as' '$TMP/c4d.sh' | grep -qx '  access_probe_check' && grep -A1 -F 'commands cannot be run as' '$TMP/c4h.sh' | grep -qx '  access_probe_check'"
 for m in 700 500 400 100 000; do chmod 700 "$TMP/iso$m"; done   # so the EXIT trap can remove them
 
 echo

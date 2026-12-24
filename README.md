@@ -60,7 +60,11 @@ The central, non-obvious risk this project is built around:
 Mitigation, enforced by `claude-box-review`:
 
 - The host **never** runs `git` inside the sandbox work tree. A **trusted** copy lives in a
-  separate directory the sandbox account cannot read or enter (`0700`).
+  separate directory the sandbox account cannot read or enter (`0700`). Setup checks this (and
+  your home, step 4) by really listing and entering the folder as `claude` (`ls`, so ACLs count),
+  after a control on this host: a folder of `claude` must give access and a root-only one none,
+  else setup aborts "the access probe is unreliable on this host" and prints the `ls`, `test` and
+  `sudo` versions.
 - Work crosses the boundary as a **`git bundle`** (data-only — no config, no hooks), fetched
   into a quarantine with object-integrity checks, inspected (symlinks, submodules, binaries,
   and dangerous paths are flagged), and only merged after you approve the exact commit hash.
