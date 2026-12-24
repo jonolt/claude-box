@@ -325,16 +325,22 @@ install_hints() {
   [[ -z $cmd ]] || echo "  $g$cmd"
   # Rollback of a CHANGED plugin (G5 S-opus.2b): a newly installed plugin version also stops the
   # project's old image (start refuses it) – if the rebuild fails, this puts back the version the
-  # host had: the file as in $BASIS when 'log' ran (= HEAD^1 of the merge commit). tee writes into
-  # the existing file, so its owner and mode (root, 644, from install) stay. ASSUMPTION: the
-  # installed copy came from $BASIS (installed after the last merge, as these hints say).
+  # host had: the file as in $BASIS when 'log' ran (= HEAD^1 of the merge commit). No
+  # 'git show | sudo tee' (G5 D-opus.8, Franks@sonnet fix list): a pasted shell has no pipefail, so
+  # a failed git show (e.g. from a root shell: "dubious ownership"; or $BASIS no longer has the
+  # file) would truncate the installed plugin to 0 bytes and still run setup. git show writes a
+  # temp file first; only if that succeeds does install replace the plugin (owner and mode set as in
+  # the install line above) and setup run; the temp file is removed in every case.
+  # ASSUMPTION: the installed copy came from $BASIS (installed after the last merge, as these hints
+  # say). No '--' before "$t": mktemp prints an absolute path (never an option), and the install
+  # options are the same as in the plugin install line above.
   local base name_new
   base=$(gitn rev-parse --verify --quiet "refs/heads/$BASIS^{commit}") \
     || abort "✗ ABORT: install_hints: cannot read $BASIS"
   for name in "${plugins[@]}"; do
     for name_new in "${new_plugins[@]}"; do [[ $name != "$name_new" ]] || continue 2; done
     echo "  # rollback '$name' if that rebuild fails (the version before this merge, ${base:0:12}):"
-    echo "  #   git -C $q show $base:plugins/$name.plugin | sudo tee /etc/claude-box/plugins/$name.plugin >/dev/null && sudo claude-box-setup --plugins-only"
+    echo "  #   t=\$(mktemp) && git -C $q show $base:plugins/$name.plugin >\"\$t\" && sudo install -o root -g root -m 644 \"\$t\" /etc/claude-box/plugins/$name.plugin && sudo claude-box-setup --plugins-only; rm -f -- \"\$t\""
   done
   if (( team )); then
     echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"

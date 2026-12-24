@@ -89,7 +89,9 @@ plugins a project uses), a `cmp` against the installed copy and `sudo claude-box
 --plugins-only` (or the one full setup run, if setup changed too); a new plugin (or a rename,
 which shows as delete + add) gets a `#` hint to add its name to a project's line in
 `/etc/claude-box/project-plugins`; a changed plugin gets a `#` rollback line that puts back the
-pre-merge version (`git -C <copy> show <base>:plugins/<name>.plugin | sudo tee …`) and rebuilds.
+pre-merge version and rebuilds: `git -C <copy> show <base>:plugins/<name>.plugin` into a temp file,
+then `sudo install -o root -g root -m 644` of that file and setup, joined by `&&` – a failed
+`git show` changes nothing and runs no setup (no `| sudo tee`, which would empty the installed file).
 For a deleted plugin file: remove the plugin from its project's line in
 `/etc/claude-box/project-plugins` first, then one command: setup, then a check that no
 non-comment line still maps the name (a plain `grep`, no sudo – a failed sudo prompt can never

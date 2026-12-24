@@ -161,7 +161,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   below, in that plugin's place) before the setup run below
   <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
   # rollback 'esp-idf' if that rebuild fails (the version before this merge, <b>):
-  #   git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin | sudo tee /etc/claude-box/plugins/esp-idf.plugin >/dev/null && sudo claude-box-setup --plugins-only
+  #   t=$(mktemp) && git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/esp-idf.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
 EOF
 expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -182,7 +182,7 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello.plugin) /etc/claude-box/plugins/hello.plugin
   <G>sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
   # rollback 'hello' if that rebuild fails (the version before this merge, <b>):
-  #   git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin | sudo tee /etc/claude-box/plugins/hello.plugin >/dev/null && sudo claude-box-setup --plugins-only
+  #   t=$(mktemp) && git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/hello.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
 EOF
 expect "setup + deleted plugin: the full setup run, then rm" setup-gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -448,16 +448,44 @@ EOF
 check "a2: merge guard: after the merge every line runs, absolute sources from the reviewed copy" "$TMP/x-sp.txt.log" \
   cmp -s "$TMP/x-sp.txt.log" "$TMP/x-sp.want"
 check "a2: ... and no ✗ line" "$TMP/x-sp.txt.run" eval "! grep -q '✗' '$TMP/x-sp.txt.run'"
-# the '#' rollback line, uncommented and EXECUTED after the merge: sudo tee stubbed to capture stdin
-sed -n 's/^  #   \(git -C .* show [0-9a-f]*:plugins\/hello\.plugin | sudo tee .*\)$/\1/p' "$TMP/x-sp.txt" >"$TMP/x-rb.sh"
-LOG=$TMP/x-rb.log bash -c '
-  sudo() { echo "sudo $*" >>"$LOG"; [[ $1 != tee ]] || cat >"$LOG.tee"; }
-  source "$1"' _ "$TMP/x-rb.sh" >"$TMP/x-rb.run" 2>&1
-rollback_ok() {
-  [[ $(wc -l <"$TMP/x-rb.sh") == 1 && $(<"$TMP/x-rb.log.tee") == 'v1 plugins/hello.plugin' ]] \
-    && [[ $(<"$TMP/x-rb.log") == $'sudo tee /etc/claude-box/plugins/hello.plugin\nsudo claude-box-setup --plugins-only' ]]
+# the '#' rollback line (the line after "# rollback 'hello' …"), uncommented and EXECUTED after the
+# merge. sudo is stubbed: it logs, and 'sudo install … SRC DST' / 'sudo tee DST' write into the
+# scratch target $TGT (stands for /etc/claude-box/plugins/hello.plugin, pre-filled with the
+# "installed" new version). run_rb NAME [git-fails]: with git-fails, git is a function that prints a
+# fatal error and exits 128 (as from a root shell: "dubious ownership"; or BASIS lost the file).
+sed -n "/^  # rollback 'hello' /{n;s/^  #   //p;}" "$TMP/x-sp.txt" >"$TMP/x-rb.sh"
+run_rb() {
+  local n=$1
+  printf 'INSTALLED v2\n' >"$TMP/x-rb-$n.tgt"; : >"$TMP/x-rb-$n.log"
+  LOG=$TMP/x-rb-$n.log TGT=$TMP/x-rb-$n.tgt FAILGIT=${2:-} TMPDIR=$TMP/rbtmp-$n bash -c '
+    mkdir -p "$TMPDIR"
+    [[ -z $FAILGIT ]] || git() { echo "fatal: detected dubious ownership" >&2; return 128; }
+    sudo() {
+      echo "sudo $*" >>"$LOG"
+      case $1 in
+        install) cat -- "${@: -2:1}" >"$TGT" ;;
+        tee)     cat >"$TGT" ;;
+      esac
+    }
+    source "$1"
+    [[ -z $(ls -A "$TMPDIR") ]] || echo "temp file left: $(ls -A "$TMPDIR")"' _ "$TMP/x-rb.sh" >"$TMP/x-rb-$n.run" 2>&1
 }
-check "a2: rollback line (uncommented, run after the merge) writes the pre-merge plugin file, then --plugins-only" "$TMP/x-rb.log" rollback_ok
+run_rb ok
+rollback_ok() {
+  [[ $(wc -l <"$TMP/x-rb.sh") == 1 && $(<"$TMP/x-rb-ok.tgt") == 'v1 plugins/hello.plugin' ]] \
+    && [[ $(<"$TMP/x-rb-ok.log") == $'sudo install -o root -g root -m 644 '"$TMP"/rbtmp-ok/*$' /etc/claude-box/plugins/hello.plugin\nsudo claude-box-setup --plugins-only' ]] \
+    && ! grep -q 'temp file left' "$TMP/x-rb-ok.run"
+}
+check "a2: rollback line (uncommented, run after the merge) writes the pre-merge plugin file, then --plugins-only" "$TMP/x-rb-ok.log" rollback_ok
+# (G5 D-opus.8) git show FAILS: the installed plugin stays as it was (no truncation), no install,
+# no setup run, and the temp file is gone
+run_rb gitfail fail
+rollback_gitfail_ok() {
+  [[ $(<"$TMP/x-rb-gitfail.tgt") == 'INSTALLED v2' && ! -s "$TMP/x-rb-gitfail.log" ]] \
+    && grep -qF 'fatal: detected dubious ownership' "$TMP/x-rb-gitfail.run" && ! grep -q 'temp file left' "$TMP/x-rb-gitfail.run"
+}
+check "a2: rollback line with a failing git show: installed plugin unchanged, no sudo call (no setup), temp file removed" \
+  "$TMP/x-rb-gitfail.run" rollback_gitfail_ok
 
 # deleted plugin (G5 D-opus.2): the printed chain EXECUTED after the merge against a scratch
 # mapping $MAP (the stub's grep reads it in place of /etc/claude-box/project-plugins): the rm is
