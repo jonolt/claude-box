@@ -112,9 +112,10 @@ Mitigation, enforced by `claude-box-review`:
   options; last line: end time, duration in seconds and `done` or `ABORT <exit code>` (130 =
   Ctrl-C). The terminal's last line names the file: `log: /var/log/claude-box/setup-….log` (also
   after an abort and in a device-only run). The installed setup has no VERSION file, so line 1
-  names the script by sha256; to find its commit, in your reviewed copy:
-  `sha256sum claude-box-setup` (the checked-out commit), or for older ones
-  `git log --format=%h -- claude-box-setup | while read -r c; do git show "$c:claude-box-setup" | sha256sum | grep -q '^<sha256> ' && echo "$c"; done`. Step 7 prints `[HH:MM:SS]` lines per project when the
+  names the script by sha256; to find its commit in your reviewed copy (absolute paths, so it does
+  not matter which folder you run it in – never take the work folder's copy):
+  `sha256sum /srv/claude-reviewed/<repo>/claude-box-setup` (the checked-out commit), or for older ones
+  `git -C /srv/claude-reviewed/<repo> log --format=%h -- claude-box-setup | while read -r c; do git -C /srv/claude-reviewed/<repo> show "$c:claude-box-setup" | sha256sum | grep -q '^<sha256> ' && echo "$c"; done`. Step 7 prints `[HH:MM:SS]` lines per project when the
   sys, bodies and final builds, the image checks and the verify start, and when the image is
   recorded. The newest 20 logs are kept, older ones (only files named exactly like that) are
   deleted; aborted runs (also a mistyped option or `--show-updates`) count toward the 20, so a
