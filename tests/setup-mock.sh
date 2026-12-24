@@ -240,7 +240,7 @@ s6b() {  # s6b OUT USB_ARG [OLD] – OLD: a stored VID:PID (conf file and rule p
     udevadm() { echo "udevadm $*" >>"$TMP/udev.log"; }
     install() { cp -- "${@: -2:1}" "${@: -1}"; }
     session_lock_held() { echo "probe $1" >>"$TMP/udev.log"; [[ ${HELD:-0} == 1 ]]; }
-    source "$TMP/s6b.sh" ) >"$out" 2>&1
+    TMPDIR=$TMP/c6b; source "$TMP/s6b.sh"; rc=$?; rm -f -- "$tmp"; exit $rc ) >"$out" 2>&1   # setup's EXIT trap removes $tmp
   rc=$?
 }
 s6b "$TMP/b1" off
@@ -259,6 +259,7 @@ check "6b: a --usb session holds start's lock -> warning before the udev trigger
    && [[ \$(head -1 '$TMP/udev.log') == 'probe /run/user/'\$(id -u)'/claude-box.usb.lock' ]] && grep -q '^udevadm trigger' '$TMP/udev.log'"
 HELD=0 s6b "$TMP/b5" 2886:0046 2886:0045
 check "6b: no --usb session -> no warning" "$TMP/b5" eval "[[ \$rc == 0 ]] && hasnt '$TMP/b5' 'session is running' && grep -q '^probe ' '$TMP/udev.log'"
+check "6b: the mock's temp files stay below \$TMP (none left in the 6b conf folder)" - eval "[[ -z \$(find '$TMP/c6b' -name 'tmp.*') ]]"
 
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
