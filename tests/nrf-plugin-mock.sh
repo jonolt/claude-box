@@ -68,6 +68,9 @@ check "header text: build only / no flash wrapper, SWD rule, --recover, offline 
   'grep -qF "BUILD ONLY" "$PLUGIN" && grep -qF "no flash wrapper" "$PLUGIN" && grep -qF "NEVER flash over SWD" "$PLUGIN" \
    && grep -qF -- "--recover" "$PLUGIN" && grep -qF "'"'"'west-ncs update'"'"' (and west init, pip install) needs the network" "$PLUGIN" \
    && grep -qF "chosen by Gibbs (D-92), NOT by the project" "$PLUGIN"'
+check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
+  'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
+   && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty (recorded, not invented)" - eval \
   'grep -qx "NCS_TAG=v3.4.3" "$PLUGIN" && grep -qx "ZEPHYR_EXPECT=4.4 .*" "$PLUGIN" && grep -qx "SDK_VERSION=1.0.1" "$PLUGIN" \
    && grep -qE "^NCS_COMMIT=\"\" " "$PLUGIN" && grep -qE "^SDK_SUM_SHA256=\"\" " "$PLUGIN" && ! grep -qE "[0-9a-f]{64}" "$PLUGIN"'

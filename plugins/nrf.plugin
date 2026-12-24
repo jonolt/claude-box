@@ -48,9 +48,11 @@
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
 #                      registered in ~/.cmake/packages (setup.sh -c would write into the build HOME,
 #                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead
-#   ncs/               west workspace at v3.4.3 (west init -m sdk-nrf --mr v3.4.3; west update
-#                      --narrow --fetch-opt=--depth=1: shallow, no other branches/tags). The
-#                      manifest's default groups, no name allowlist (no west.yml in the project or
+#   ncs/               west workspace at v3.4.3. 'west init -m sdk-nrf --mr v3.4.3' clones the
+#                      manifest repo ncs/nrf in full (history and tags; ASSUMPTION, recalled: init
+#                      has no depth option). Only 'west update --narrow --fetch-opt=--depth=1' is
+#                      shallow: the other projects at their manifest revision, no other branches/
+#                      tags. The manifest's default groups, no name allowlist (no west.yml in the project or
 #                      the box to justify one from). 'west manifest --freeze' is in BUILD-INFO
 #   venv/              Python venv: west + zephyr/scripts/requirements.txt + nrf/scripts/requirements.txt
 #                      (versions as PyPI resolved them at build time, no hashes; 'pip freeze' in BUILD-INFO)
