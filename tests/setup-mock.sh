@@ -580,6 +580,7 @@ check "17 wiring: each step_ts sits right before its sub-step" - eval \
 # program found on PATH, as under the real sudo – not bash's builtin). You own the folders, so the
 # owner bits decide. NOT covered: real ACLs and sudo (host, W1), another ls than the box's.
 extract "$SETUP" can_access_as >"$TMP/caa.sh"; extract "$SETUP" check_4d >"$TMP/c4d.sh"; extract "$SETUP" check_4_home >"$TMP/c4h.sh"
+extract "$SETUP" log_fds_close >"$TMP/lfc.sh"
 # the runtime control (D-81 (4)), TEST ONLY rewritten: its temp folder goes below $TMP, and the
 # root-only folder gets mode 000 (the test user owns it – mode 700 would give it access; 000 is
 # what "root's, 700" is for '$U' on the host)
@@ -595,9 +596,12 @@ mkdir -p "$TMP/lsdeny" "$TMP/lsallow"
 printf '#!/bin/sh\nexit 2\n' >"$TMP/lsdeny/ls"; printf '#!/bin/sh\nexit 0\n' >"$TMP/lsallow/ls"; chmod 755 "$TMP/lsdeny/ls" "$TMP/lsallow/ls"
 iso() {  # iso NOTEST FUNC ARG… – runs FUNC with the stubs; NOTEST=1: 'test' always answers no (D-20)
   local nt=$1; shift
-  ( source "$TMP/abort.sh"; source "$TMP/caa.sh"; source "$TMP/c4d.sh"; source "$TMP/c4h.sh"; source "$TMP/apc.sh"
+  ( source "$TMP/abort.sh"; source "$TMP/lfc.sh"; source "$TMP/caa.sh"; source "$TMP/c4d.sh"; source "$TMP/c4h.sh"; source "$TMP/apc.sh"
     exit_hooks=() access_probe_ok=0 access_probe_dir="" caa_why=""
+    # LOGFDS=1: the run log's fds are open as after log_start; the stub lists the fds its child sees
+    if [[ -n ${LOGFDS:-} ]]; then exec {log_out}>&1 {log_err}>&2 {log_fd}>>"$TMP/lfd.log"; echo "$log_out $log_err $log_fd" >"$TMP/lfd.n"; fi
     sudo() { [[ $1 == -u ]] && shift 2
+             [[ -z ${LOGFDS:-} ]] || ls -1 /proc/self/fd >>"$TMP/lfd.seen"
              if [[ -n ${SUDO1:-} && " $* " == *" $SUDO1"* ]]; then echo "sudo: stub failure" >&2; return 1; fi
              env "$@"; }
     U=$(id -un) SUDO_USER=$(id -un)
@@ -660,6 +664,18 @@ check "4 isolation: the 'can read or enter' text names the probe that found acce
   "(( rc == 1 )) && has '$TMP/iso.out' \"found by: 'ls -A' exit status 0)\""
 check "4 wiring: check_4d and check_4_home run access_probe_check after 'sudo -u true', before can_access_as" - eval \
   "grep -A1 -F 'commands cannot be run as' '$TMP/c4d.sh' | grep -qx '  access_probe_check' && grep -A1 -F 'commands cannot be run as' '$TMP/c4h.sh' | grep -qx '  access_probe_check'"
+# the probes run as '$U' after log_start: none of them may get the run log's fds (G5 Franks@sonnet.3) –
+# the 'sudo -u true' first, the control, and the checked folder (all four probes: 000 needs every one)
+: >"$TMP/lfd.seen"; LOGFDS=1 iso 1 check_4_home "$TMP/iso000"; rc=$?
+read -r lo le lf <"$TMP/lfd.n" 2>/dev/null || lo="" le="" lf=""
+check "4 fds: the sudo -u probes of check_4_home (true, control, ls -A, ls -d, test -r/-x) get none of the log's fds" "$TMP/lfd.seen" eval \
+  "(( rc == 0 )) && [[ \$lf =~ ^[0-9]+\$ && \$(grep -c . '$TMP/lfd.seen') -ge 4 ]] && grep -qx 1 '$TMP/lfd.seen' && ! grep -qxE \"\$lo|\$le|\$lf\" '$TMP/lfd.seen'"
+: >"$TMP/lfd.seen"; LOGFDS=1 REVIEWED_ROOT=$TMP/iso000 iso 1 check_4d; rc=$?
+read -r lo le lf <"$TMP/lfd.n" 2>/dev/null || lo="" le="" lf=""
+check "4d fds: check_4d's sudo -u probes get none of the log's fds" "$TMP/lfd.seen" eval \
+  "(( rc == 0 )) && [[ \$lf =~ ^[0-9]+\$ ]] && [[ -s '$TMP/lfd.seen' ]] && ! grep -qxE \"\$lo|\$le|\$lf\" '$TMP/lfd.seen'"
+check "4 wiring: every 'sudo -u \"\$U\"/\"\$u\"' program call in setup runs after log_fds_close (as_claude's included)" - eval \
+  "[[ -z \$(grep -nE 'sudo -u \"\\\$[uU]\"' '$SETUP' | grep -v '^[0-9]*: *#' | grep -vF 'log_fds_close') ]]"
 for m in 700 500 400 100 000; do chmod 700 "$TMP/iso$m"; done   # so the EXIT trap can remove them
 
 echo

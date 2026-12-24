@@ -225,16 +225,21 @@ check_4c() {
 # and its exit status (for the abort text: rc 1 is also what a failing sudo or env gives).
 # Measured on Ubuntu 26.04.1 (uutils coreutils 0.10.0, sudo-rs 0.2.13; team/host probe, D-83):
 # ls gives rc 2 on a denied open, as GNU ls; uutils 'test' ignores ACLs (the D-20 false negative).
+# Each probe runs in a subshell that first closes the run log's fds (log_fds_close, as as_claude):
+# they run after log_start, and bash's {var} fds are not close-on-exec – without this, the
+# programs run as USER would get the log's writable fd unless sudo closes it (G5 Franks@sonnet.3;
+# ASSUMPTION: sudo and sudo-rs close fds >= 3 by default – from memory, not measured; this does
+# not rely on it).
 can_access_as() {
   local u=$1 d=$2 rc
-  sudo -u "$u" env LC_ALL=C ls -A -- "$d" >/dev/null 2>&1; rc=$?
+  ( log_fds_close; sudo -u "$u" env LC_ALL=C ls -A -- "$d" ) >/dev/null 2>&1; rc=$?
   caa_why="'ls -A' exit status $rc"
   (( rc != 2 )) && return 0
-  sudo -u "$u" env LC_ALL=C ls -d -- "$d/." >/dev/null 2>&1; rc=$?
+  ( log_fds_close; sudo -u "$u" env LC_ALL=C ls -d -- "$d/." ) >/dev/null 2>&1; rc=$?
   caa_why="'ls -d DIR/.' exit status $rc"
   (( rc != 2 )) && return 0
   caa_why="'test -r' or 'test -x' true"
-  sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d" \
+  ( log_fds_close; sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d" ) \
     || { caa_why="'ls -A' and 'ls -d DIR/.' exit status 2, 'test -r'/'-x' false"; return 1; }
 }
 caa_why=""
@@ -276,7 +281,7 @@ check_4d() {
                "check: ls -ld $REVIEWED_ROOT"
   id "$U" &>/dev/null || return 0
   # First make sure "sudo -u" works at all – otherwise an error would read as "no access"
-  sudo -u "$U" true || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  ( log_fds_close; sudo -u "$U" true ) || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
   access_probe_check
   if can_access_as "$U" "$REVIEWED_ROOT"; then
     abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"); found by: $caa_why)" \
@@ -1913,7 +1918,7 @@ fi
 check_4_home() {
   local home=$1 mode
   # Otherwise a broken sudo would pass as "no access"
-  sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  ( log_fds_close; sudo -u "$U" true ) || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
   access_probe_check
   if can_access_as "$U" "$home"; then
     mode=$(stat -c %a "$home")
