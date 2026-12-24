@@ -15,7 +15,10 @@
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/review-mock.sh      (exit 0 = all PASS)
 #  (a2) the printed lines EXECUTED in a clone, with sudo and cmp stubbed (they only log): the merge
-#      guard before/after the merge.
+#      guard before/after the merge, the rollback line, and the deleted-plugin chain against a
+#      scratch mapping (rm not reached while a non-comment line maps the name).
+#  Also: no printed command names a relative source path or runs git without -C /<abs>; submodule
+#  entries (160000), T type changes both ways, deleted symlinks, a UTF-8 caller locale.
 #  NOT covered: the real sudo install / claude-box-setup runs – host only.
 # =============================================================================
 set -uo pipefail
@@ -83,11 +86,25 @@ case_branch odd         "echo x >plugins/Bad.plugin; echo x >'plugins/a b.plugin
                          echo x >\"plugins/x${ESC}]0;pwn${BEL}.plugin\"; echo x >'plugins/\$(touch PWNED).plugin'
                          echo x >\"plugins/n${NL}sudo rm -rf x.plugin\"; echo x >plugins/$(printf 'a%.0s' {1..33}).plugin
                          echo x >plugins/$(printf 'b%.0s' {1..32}).plugin; echo x >plugins/-x.plugin; echo x >plugins/hello.plugin.bak"
+# (G5 Franks@opus.7, Franks@sonnet.9) submodule entries (gitlinks, mode 160000) as a plugin and as a
+# script – set in the index only (no add -A: there is no folder in the work tree)
+g checkout -q -b submod main \
+  && g update-index --add --cacheinfo "160000,$(printf '1%.0s' {1..40}),plugins/sm.plugin" \
+  && g update-index --add --cacheinfo "160000,$(printf '2%.0s' {1..40}),claude-box-sm" \
+  && g commit -qm submod && g checkout -q main
+# T type changes: regular -> symlink here; symlink -> regular and a deleted symlink against base 'lbase'
+case_branch t-tolink    'rm plugins/hello.plugin; ln -s esp-idf.plugin plugins/hello.plugin'
+case_branch lbase       'ln -s /etc/shadow plugins/lk.plugin; ln -s /etc/shadow plugins/lk2.plugin; ln -s /bin/sh claude-box-lnk'
+g checkout -q -b t-back lbase && rm "$R/plugins/lk.plugin" && echo real >"$R/plugins/lk.plugin" \
+  && g add -A && g commit -qm t-back && g checkout -q main
+g checkout -q -b gone-link lbase && g rm -q plugins/lk2.plugin claude-box-lnk && g commit -qm gone-link && g checkout -q main
+# a non-ASCII name: refused and %q-escaped also when the CALLER runs a UTF-8 locale
+case_branch utf8        "echo x >plugins/$'\303\251'.plugin; echo x >claude-box-$'\303\251'; echo x >plugins/ok.plugin"
 
 # hints BRANCH – install_hints on BASIS=main...BRANCH, output as 'log' shows it (sanitized)
 hints() {
   ( set -euo pipefail; source "$TMP/fns.sh"
-    BASIS=main branch=$1 repo=${HREPO:-/srv/claude-reviewed/proj} workdir=$TMP/w
+    BASIS=${HBASIS:-main} branch=$1 repo=${HREPO:-/srv/claude-reviewed/proj} workdir=$TMP/w
     mkdir -p "$workdir"; cd "$R"
     install_hints "$(git rev-parse "$1")" ) 2>&1 | ( source "$TMP/fns.sh"; sanitize )
 }
@@ -257,6 +274,58 @@ After the merge (from /srv/claude-reviewed/proj):
   # claude-box-team is a symlink in this change – not installable, see the warning below
   # plugins/ln.plugin is a symlink in this change – not installable, see the warning below
 EOF
+
+# ---- review-mock gaps (G5 Franks@opus.7, Franks@sonnet.9)
+expect "submodule entries (160000) as a plugin and as a script: notes only, never installed" submod <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # claude-box-sm is a submodule entry in this change – not installable, see the warning below
+  # plugins/sm.plugin is a submodule entry in this change – not installable, see the warning below
+EOF
+expect "T type change regular -> symlink: a note, no install, no rm, no rollback" t-tolink <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # plugins/hello.plugin is a symlink in this change – not installable, see the warning below
+EOF
+HBASIS=lbase expect "T type change symlink -> regular: installed as a NEW plugin (map hint), no rollback line" t-back <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/lk.plugin /etc/claude-box/plugins/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/lk.plugin) /etc/claude-box/plugins/lk.plugin
+  # new plugin 'lk': no project gets it until it is mapped – as root, add 'lk' to a project's
+  #   line in /etc/claude-box/project-plugins ('project: … lk'; if it replaces a plugin deleted
+  #   below, in that plugin's place) before the setup run below
+  <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+EOF
+HBASIS=lbase expect "deleted symlink plugin and script: never installable, so notes and NO rm / setup line" gone-link <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # claude-box-lnk (deleted) was no regular file before this change – never installable, nothing to remove
+  # plugins/lk2.plugin (deleted) was no regular file before this change – never installable, nothing to remove
+EOF
+utf8_want() { cat <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/ok.plugin /etc/claude-box/plugins/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/ok.plugin) /etc/claude-box/plugins/ok.plugin
+  # new plugin 'ok': no project gets it until it is mapped – as root, add 'ok' to a project's
+  #   line in /etc/claude-box/project-plugins ('project: … ok'; if it replaces a plugin deleted
+  #   below, in that plugin's place) before the setup run below
+  <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+  # unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: $'claude-box-\303\251'
+  # not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: $'plugins/\303\251.plugin'
+EOF
+}
+# the caller's UTF-8 locale must not reach install_hints (its 'local LC_ALL=C'): non-ASCII names are
+# refused and %q gives \ooo escapes, not the raw bytes. A box without a UTF-8 locale FAILs the first check.
+u8=$(locale -a 2>/dev/null | grep -iEm1 '^(C|en_US)\.utf-?8$' || true)
+check "a: UTF-8: a UTF-8 locale is available for the next check ($u8)" - eval "[[ -n '$u8' ]]"
+# (want text from a file, not a pipe: expect must run in THIS shell, or its pass/fail count is lost)
+utf8_want >"$TMP/utf8.in"
+LC_ALL=$u8 expect "UTF-8 caller locale ($u8): non-ASCII names refused and \\ooo-quoted as under C" utf8 <"$TMP/utf8.in"
+LC_ALL=C expect "C caller locale: the same output" utf8 <"$TMP/utf8.in"
 
 # odd names: only the valid 32-char name is installed; every other one is a quoted '#' line
 hints odd >"$TMP/odd.out"

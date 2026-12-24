@@ -207,6 +207,8 @@ install_hints() {
       claude-box-*)
         if [[ ! $path =~ $script_re ]]; then
           printf -v p '# unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: %q' "$path"; notes+=("$p")
+        elif [[ $status == D && $oldmode != 100* ]]; then
+          notes+=("# $path (deleted) was no regular file before this change – never installable, nothing to remove")
         elif [[ $status == D ]]; then
           notes+=("# $path is deleted by this change – /usr/local/bin/$path stays installed; remove it by hand if that is intended")
         elif [[ -n $mode_note ]]; then
@@ -221,6 +223,10 @@ install_hints() {
       plugins/*.plugin)
         if [[ ! $path =~ $plugin_re ]]; then
           printf -v p '# not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: %q' "$path"; notes+=("$p")
+        elif [[ $status == D && $oldmode != 100* ]]; then
+          # a deleted symlink or submodule entry was never installable: no rm (an installed file of
+          # that name did not come from this repo)
+          notes+=("# $path (deleted) was no regular file before this change – never installable, nothing to remove")
         elif [[ $status == D ]]; then
           gone_plugins+=("${BASH_REMATCH[1]}")
         elif [[ -n $mode_note ]]; then
