@@ -81,6 +81,12 @@ case_branch odd-script  "echo x >claude-box-Shell; echo x >claude-box-shell.bak;
                          echo x >claude-box-review.orig; echo v2 >>claude-box-start"
 case_branch many25      'for i in $(seq -w 1 25); do echo x >plugins/X$i.plugin; done'
 case_branch many20      'for i in $(seq -w 1 20); do echo x >plugins/X$i.plugin; done'
+# valid names per class (G5 Franks@sonnet fix list): 25 / 20 new plugins and NEW host scripts; 25
+# deleted plugins against a base 'gbase' that has them
+case_branch valid25     'for i in $(seq -w 1 25); do echo x >plugins/v$i.plugin; done; for c in {a..y}; do echo x >claude-box-x$c; done'
+case_branch valid20     'for i in $(seq -w 1 20); do echo x >plugins/v$i.plugin; done; for c in {a..t}; do echo x >claude-box-x$c; done'
+case_branch gbase       'for i in $(seq -w 1 25); do echo x >plugins/g$i.plugin; done'
+g checkout -q -b gone25 gbase && g rm -q 'plugins/g*.plugin' && g commit -qm gone25 && g checkout -q main
 case_branch link        'ln -s /etc/shadow plugins/ln.plugin; rm claude-box-team; ln -s /bin/sh claude-box-team'
 case_branch odd         "echo x >plugins/Bad.plugin; echo x >'plugins/a b.plugin'; mkdir -p plugins/sub; echo x >plugins/sub/y.plugin
                          echo x >\"plugins/x${ESC}]0;pwn${BEL}.plugin\"; echo x >'plugins/\$(touch PWNED).plugin'
@@ -360,6 +366,45 @@ check "a: 25 refused names: the first 20 listed, then '… and 5 more not shown'
         && ! grep -qF 'X21' '$TMP/many25.out' && [[ \$(tail -n 1 '$TMP/many25.out') == '  # … and 5 more not shown (see the overall change)' ]]"
 check "a: exactly 20 refused names: all 20 listed, no 'more' line" "$TMP/many20.out" \
   eval "[[ \$(grep -c '^  # not a plugin file' '$TMP/many20.out') == 20 ]] && ! grep -q 'more not shown' '$TMP/many20.out'"
+
+# cap per class for VALID names (G5 Franks@sonnet fix list): 20 printed, then one '#' line with the
+# count and a git command that lists the full change – that command, run in the repo, gives all 25
+HREPO=$R hints valid25 >"$TMP/valid25.out"; HREPO=$R hints valid20 >"$TMP/valid20.out"
+HREPO=$R HBASIS=gbase hints gone25 >"$TMP/gone25.out"
+# listed FILE WHAT – run the 'list:' git command of FILE's "… and N more WHAT" line; prints its line count
+listed() { local c; c=$(sed -n "s/^  # … and [0-9]* more $2 not shown .* – list: //p" "$1"); [[ -n $c ]] && eval "$c" | wc -l; }
+v25_ok() {
+  local f=$TMP/valid25.out
+  [[ $(grep -c "cmp <(git -C $R show HEAD:plugins/v" "$f") == 20 ]] \
+    && [[ $(grep 'sudo install -o root' "$f" | grep -o 'plugins/v[0-9]*\.plugin' | wc -l) == 20 ]] \
+    && [[ $(grep -c "^  # new plugin 'v" "$f") == 20 ]] && ! grep -q 'v2[1-5]' "$f" \
+    && grep -qF "  # … and 5 more plugin files not shown (not installed) – list: git -C $R diff --name-only --no-renames " "$f" \
+    && [[ $(listed "$f" 'plugin files') == 25 ]]
+}
+check "a: 25 valid new plugins: 20 installed / cmp / map hints, then '… and 5 more plugin files' with a list command (lists 25)" \
+  "$TMP/valid25.out" v25_ok
+v25s_ok() {
+  local f=$TMP/valid25.out
+  [[ $(grep -c '^  # NEW host script' "$f") == 20 && $(grep -c 'sudo install -m 755' "$f") == 20 ]] \
+    && ! grep -qE 'claude-box-x[u-y]' "$f" \
+    && grep -qF '  # … and 5 more NEW host scripts not shown (not installed) – list: ' "$f" \
+    && [[ $(listed "$f" 'NEW host scripts') == 25 ]]
+}
+check "a: 25 valid NEW host scripts: 20 shown with install + cmp, then '… and 5 more NEW host scripts' (list gives 25)" \
+  "$TMP/valid25.out" v25s_ok
+g25_ok() {
+  local f=$TMP/gone25.out
+  [[ $(grep -c '^  # plugins/g[0-9]*\.plugin is deleted by this change' "$f") == 20 ]] \
+    && [[ $(grep 'sudo rm --' "$f" | grep -o '/etc/claude-box/plugins/g[0-9]*\.plugin' | wc -l) == 20 ]] \
+    && ! grep -q 'g2[1-5]' "$f" \
+    && grep -qF '  # … and 5 more deleted plugin files not shown (not removed below) – list: ' "$f" \
+    && [[ $(listed "$f" 'deleted plugin files') == 25 ]]
+}
+check "a: 25 deleted plugins: 20 hints and 20 files in the rm, then '… and 5 more deleted plugin files' (list gives 25)" \
+  "$TMP/gone25.out" g25_ok
+check "a: exactly 20 valid new plugins and NEW scripts: all 20 shown, no 'more' line" "$TMP/valid20.out" \
+  eval "[[ \$(grep -c \"cmp <(git -C $R show HEAD:plugins/v\" '$TMP/valid20.out') == 20 && \$(grep -c '^  # NEW host script' '$TMP/valid20.out') == 20 ]] \
+        && ! grep -q 'not shown' '$TMP/valid20.out'"
 
 # D-opus.1: no printed command may depend on the cwd it is pasted in. relpaths FILE prints every
 # non-'#' line that names a source by a relative path (a word starting with claude-box- or plugins/,

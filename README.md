@@ -105,7 +105,10 @@ old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), 
 MANIFEST format needs the matching `verify_team` change in `claude-box-start` (check both). File names come from the sandbox: a `plugins/….plugin` path whose name setup would refuse
 (`[a-z0-9][a-z0-9-]{0,31}`), a top-level `claude-box-*` name outside `claude-box-[a-z]+`, a
 symlink, a submodule entry and a deleted script are never put into a command – they are
-listed as `#` lines, shell-quoted (at most 20, then `… and N more`). Test: `bash tests/review-mock.sh`.
+listed as `#` lines, shell-quoted (at most 20, then `… and N more`). Valid names are capped the
+same way per class (NEW host scripts, installed plugins, deleted plugins: at most 20 each); for the
+rest nothing is installed or removed, one `# … and N more … – list: git -C <copy> diff --name-only …`
+line gives the command that lists them all. Test: `bash tests/review-mock.sh`.
 
 ## USB-DFU passthrough (optional, off by default)
 

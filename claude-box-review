@@ -249,6 +249,26 @@ install_hints() {
   # guard line: lines get pasted one by one, and a failed first line does not stop the next.
   [[ $commit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || abort "✗ ABORT: install_hints: not a commit hash: $commit"
   local g="{ git -C $q merge-base --is-ancestor $commit HEAD || ! echo '✗ not merged yet – run the merge command first' >&2; } && "
+  local base name_new
+  base=$(gitn rev-parse --verify --quiet "refs/heads/$BASIS^{commit}") \
+    || abort "✗ ABORT: install_hints: cannot read $BASIS"
+  # At most $cap names per class (G5 Franks@sonnet fix list, as for the notes below): NEW host
+  # scripts, installed plugins (install source list, cmp, map hint, rollback) and deleted plugins
+  # (hint and rm). The rest get one '#' line each class with the count and a git command that lists
+  # the full change; nothing is printed – so nothing installed or removed – for them. The known
+  # scripts are at most 5 (setup start review team shell). A new-plugin map hint is printed only for
+  # a plugin that is installed above it.
+  local cap=20 more_new=0 more_plug=0 more_gone=0 keep=() list
+  list="git -C $q diff --name-only --no-renames $base...$commit"
+  if (( ${#new_scripts[@]} > cap )); then more_new=$(( ${#new_scripts[@]} - cap )); new_scripts=("${new_scripts[@]:0:cap}"); fi
+  if (( ${#plugins[@]} > cap )); then
+    more_plug=$(( ${#plugins[@]} - cap )); plugins=("${plugins[@]:0:cap}")
+    for name_new in "${new_plugins[@]}"; do
+      for name in "${plugins[@]}"; do [[ $name != "$name_new" ]] || { keep+=("$name_new"); break; }; done
+    done
+    new_plugins=("${keep[@]}")
+  fi
+  if (( ${#gone_plugins[@]} > cap )); then more_gone=$(( ${#gone_plugins[@]} - cap )); gone_plugins=("${gone_plugins[@]:0:cap}"); fi
   echo "After the merge (from $repo):"
   if (( ${#scripts[@]} + ${#new_scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
     echo "  nothing to install – no host script or plugin file changed"
@@ -269,6 +289,7 @@ install_hints() {
     echo "  ${g}sudo install -m 755 $q/$p /usr/local/bin/"
     echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"
   done
+  (( ! more_new )) || echo "  # … and $more_new more NEW host scripts not shown (not installed) – list: $list -- 'claude-box-*'"
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
     src=""; for name in "${plugins[@]}"; do src+=" $q/plugins/$name.plugin"; done
@@ -276,6 +297,7 @@ install_hints() {
     for name in "${plugins[@]}"; do
       echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done
+    (( ! more_plug )) || echo "  # … and $more_plug more plugin files not shown (not installed) – list: $list --diff-filter=d -- 'plugins/*.plugin'"
   fi
   for name in "${new_plugins[@]}"; do
     echo "  # new plugin '$name': no project gets it until it is mapped – as root, add '$name' to a project's"
@@ -288,6 +310,7 @@ install_hints() {
     echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no"
     echo "  #   project line still maps '$name' the installed file is removed (one command, joined by &&):"
   done
+  (( ! more_gone )) || echo "  # … and $more_gone more deleted plugin files not shown (not removed below) – list: $list --diff-filter=D -- 'plugins/*.plugin'"
   local cmd="" rm="" alt
   if (( ${#gone_plugins[@]} )); then
     # The rm runs only if no mapping line still names a deleted plugin (G5 D-opus.2: setup succeeds
@@ -334,9 +357,6 @@ install_hints() {
   # ASSUMPTION: the installed copy came from $BASIS (installed after the last merge, as these hints
   # say). No '--' before "$t": mktemp prints an absolute path (never an option), and the install
   # options are the same as in the plugin install line above.
-  local base name_new
-  base=$(gitn rev-parse --verify --quiet "refs/heads/$BASIS^{commit}") \
-    || abort "✗ ABORT: install_hints: cannot read $BASIS"
   for name in "${plugins[@]}"; do
     for name_new in "${new_plugins[@]}"; do [[ $name != "$name_new" ]] || continue 2; done
     echo "  # rollback '$name' if that rebuild fails (the version before this merge, ${base:0:12}):"
