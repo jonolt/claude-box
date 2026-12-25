@@ -1,9 +1,9 @@
 #!/bin/bash
-# @name: nrf
+# @name: ncs3-4
 # @version: 1
 # @apt: gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file
-# @path: /opt/nrf/bin
-# @git-safe: /opt/nrf/ncs/*
+# @path: /opt/ncs3-4/bin
+# @git-safe: /opt/ncs3-4/ncs/*
 # ---- body ----
 # nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
 # Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
@@ -94,7 +94,7 @@
 #               fix, a hashed setuptools then --no-build-isolation, is not done in v1).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
 #     --freeze' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
-#     build); pip_constraints() = a constraints block (empty in v1; /opt/nrf/pip-constraints.txt is
+#     build); pip_constraints() = a constraints block (empty in v1; /opt/ncs3-4/pip-constraints.txt is
 #     always written: the lock's 9 name==version lines, then the block's lines, and the requirements install gets
 #     -c with it; BUILD-INFO names its sha256 and whether the block is empty).
 #     To fill: BUILD-INFO line 1 -> NCS_COMMIT, 'west-freeze sha256' -> NCS_FREEZE_SHA256, the
@@ -108,7 +108,7 @@
 #     hashed install fails LOUDLY in build() before west init, naming the Python version (BUILD-INFO
 #     'python' records it on success); then pin west==1.4.0 without hashes or a matching python.
 #
-# Layout (everything below /opt/nrf, read-only in the image):
+# Layout (everything below /opt/ncs3-4, read-only in the image):
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
 #                      registered in ~/.cmake/packages (setup.sh -c would write into the build HOME,
 #                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead.
@@ -228,7 +228,7 @@
 # hashes; recorded by pip freeze).
 
 set -euo pipefail
-P=/opt/nrf
+P=/opt/ncs3-4
 NCS_TAG=v3.4.3
 NCS_COMMIT=""            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)
 NCS_URL=https://github.com/nrfconnect/sdk-nrf
@@ -475,9 +475,9 @@ sum_pick() {
           if (NF == 2 && n ~ /\.tar\.xz$/ && index(n, a) && index(n, b)) print $1 " " n }' "$1")
   n=$(printf '%s' "$out" | grep -c . || true)
   if [ "$n" != 1 ]; then
-    echo "nrf: $1 has $n .tar.xz assets with '$2' and '$3' (need exactly one)${out:+: ${out//$'\n'/, }}" >&2; return 1
+    echo "ncs3-4: $1 has $n .tar.xz assets with '$2' and '$3' (need exactly one)${out:+: ${out//$'\n'/, }}" >&2; return 1
   fi
-  [[ $out =~ ^[0-9a-f]{64}\ [A-Za-z0-9._+-]+$ ]] || { echo "nrf: unexpected line in $1: $out" >&2; return 1; }
+  [[ $out =~ ^[0-9a-f]{64}\ [A-Za-z0-9._+-]+$ ]] || { echo "ncs3-4: unexpected line in $1: $out" >&2; return 1; }
   printf '%s\n' "$out"
 }
 
@@ -490,7 +490,7 @@ zephyr_version() {
                    print x["VERSION_MAJOR"] "." x["VERSION_MINOR"] "." x["PATCHLEVEL"] }' "$1" 2>/dev/null
 }
 
-fail() { echo "nrf: $*" >&2; exit 1; }
+fail() { echo "ncs3-4: $*" >&2; exit 1; }
 
 # pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines, e.g. the
 # '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: the constraints file then holds
@@ -622,8 +622,8 @@ EOF
 # included file that is missing or an include chain deeper than 8
 req_tree() {
   local f=$1 d=${2:-0} l inc
-  [ "$d" -le 8 ] || { echo "nrf: requirement includes deeper than 8 at $f" >&2; return 1; }
-  [ -f "$f" ] || { echo "nrf: requirement file $f missing" >&2; return 1; }
+  [ "$d" -le 8 ] || { echo "ncs3-4: requirement includes deeper than 8 at $f" >&2; return 1; }
+  [ -f "$f" ] || { echo "ncs3-4: requirement file $f missing" >&2; return 1; }
   printf '%s\n' "$f"
   while IFS= read -r l || [ -n "$l" ]; do
     [[ $l =~ ^[[:space:]]*(-r|--requirement|-c|--constraint)[[:space:]=]*([^[:space:]#]+) ]] || continue
@@ -637,7 +637,7 @@ selftest_files() {
   local b=$P/selftest-bare z=$P/selftest-zephyr
   mkdir -p "$b" "$z/src"
   cat > "$b/app.ld" <<'EOF'
-/* nrf plugin selftest: the XIAO nRF52840 app slot above S140 7.3.0, as the project's
+/* ncs3-4 plugin selftest: the XIAO nRF52840 app slot above S140 7.3.0, as the project's
    fw/m1/xiao_nrf52840_s140v7.ld:19-22. Not meant to be flashed. */
 MEMORY
 {
@@ -656,7 +656,7 @@ SECTIONS
 }
 EOF
   cat > "$b/startup.c" <<'EOF'
-/* nrf plugin selftest: two vector entries and the .data/.bss setup. No peripheral register is
+/* ncs3-4 plugin selftest: two vector entries and the .data/.bss setup. No peripheral register is
    touched. Not meant to be flashed. */
 #include <stdint.h>
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;
@@ -687,7 +687,7 @@ int main(void)
 EOF
   # recipes start with '>' (.RECIPEPREFIX): no tabs to lose in this file
   sed "s#@UF2CONV@#$1#" > "$b/Makefile" <<'EOF'
-# nrf plugin selftest – the project's fw/m1 flags (fw/m1/Makefile:68-80) and UF2 call (:150-151)
+# ncs3-4 plugin selftest – the project's fw/m1 flags (fw/m1/Makefile:68-80) and UF2 call (:150-151)
 CROSS      ?= arm-none-eabi-
 CC         := $(CROSS)gcc
 OBJCOPY    := $(CROSS)objcopy
@@ -724,7 +724,7 @@ EOF
 #include <zephyr/sys/printk.h>
 int main(void)
 {
-    printk("nrf selftest\n");
+    printk("ncs3-4 selftest\n");
     return 0;
 }
 EOF
@@ -878,7 +878,7 @@ build() {
 
   # 7. BUILD-INFO
   {
-    echo "nrf $NCS_TAG $head"
+    echo "ncs3-4 $NCS_TAG $head"
     echo "zephyr $zv"
     echo "zephyr-commit $zc${ZEPHYR_COMMIT:+ (= ZEPHYR_COMMIT)}"
     echo "zephyr-sdk $SDK_VERSION sha256.sum $sumsha"
@@ -934,12 +934,12 @@ judge_default() {
 # verify's run time (NRF-8 new finding 6): 3 Zephyr builds from scratch (zb1 --no-sysbuild, nd
 # without -d, zb2 default/sysbuild) + 1 incremental (inside nd/build), plus track 1's make, all
 # under setup's VERIFY_TIMEOUT (1800 s, claude-box-setup:126). The duration is UNMEASURED until the
-# first host verify ([INFERENCE]: minutes, not tens of minutes); each step logs a 'nrf verify: step
+# first host verify ([INFERENCE]: minutes, not tens of minutes); each step logs a 'ncs3-4 verify: step
 # … HH:MM:SSZ' line so that verify's log gives it.
 verify() {
   # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
   local rc out u checks=""
-  echo "nrf verify: step start $(date -u +%TZ)"
+  echo "ncs3-4 verify: step start $(date -u +%TZ)"
   if curl -fsS --max-time 5 https://github.com >/dev/null 2>&1; then fail "verify: network reachable – the offline checks below would prove nothing"; fi
   arm-none-eabi-gcc --version | head -1
   make --version | head -1
@@ -950,36 +950,36 @@ verify() {
   ncs-env arm-zephyr-eabi-gcc --version | head -1
   if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
   [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
-  [[ $(head -1 "$P/BUILD-INFO") == "nrf $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
+  [[ $(head -1 "$P/BUILD-INFO") == "ncs3-4 $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
   git -C "$P/ncs/zephyr" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/zephyr (safe.directory?)"
   git -C "$P/ncs/nrf" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/nrf (safe.directory?)"
-  echo "nrf verify: step 1 track 1 $(date -u +%TZ)"
+  echo "ncs3-4 verify: step 1 track 1 $(date -u +%TZ)"
   # 1. track 1: the project's flags, UF2 at 0x27000, SP = top of the RAM region
   cp -r --no-preserve=mode "$P/selftest-bare" /work/bare
   make -C /work/bare
   uf2_check /work/bare/build/selftest.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" "$RAM_TOP" || fail "track 1: UF2 check failed"
   rm -rf /work/bare
   # 2. track 2 offline from outside the workspace (west finds it by ZEPHYR_BASE), --no-sysbuild: hard
-  echo "nrf verify: step 2 zb1 $(date -u +%TZ)"
+  echo "ncs3-4 verify: step 2 zb1 $(date -u +%TZ)"
   cp -r --no-preserve=mode "$P/selftest-zephyr" /work/zs
   ( cd /work && west-ncs list >/dev/null ) || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
   ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs ) || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
   uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check failed"
-  echo "nrf verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
-  echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
+  echo "ncs3-4 verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
+  echo "ncs3-4 verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
   rm -rf /work/zb1
   # 2b. the wrapper's no-'-d' path against this west (NRF-6 new finding 1): a build in a fresh
   # folder without -d must check build/zephyr/zephyr.uf2; 'west-ncs build' inside that build
   # folder must check ./zephyr/zephyr.uf2 and nothing else; 'west-ncs build -h' must list
   # --cmake-only and --target. The wrapper's own check runs here whatever NRF_UF2_* say (env -u)
-  echo "nrf verify: step 2b nd $(date -u +%TZ)"
+  echo "ncs3-4 verify: step 2b nd $(date -u +%TZ)"
   mkdir -p /work/nd
   rc=0; out=$(cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1) || rc=$?
   printf '%s\n' "$out"
   [ "$rc" = 0 ] || fail "track 2: west-ncs build without -d in a fresh folder: rc $rc, expected 0 (build folder logic vs this west?)"
   grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2" <<<"$out" || fail "track 2: west-ncs build without -d did not check build/zephyr/zephyr.uf2"
   uf2_check /work/nd/build/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check of the build without -d failed"
-  echo "nrf verify: step 2b nd incremental $(date -u +%TZ)"
+  echo "ncs3-4 verify: step 2b nd incremental $(date -u +%TZ)"
   rc=0; out=$(cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1) || rc=$?
   printf '%s\n' "$out"
   [ "$rc" = 0 ] || fail "track 2: 'west-ncs build' inside the build folder: rc $rc, expected 0"
@@ -988,19 +988,19 @@ verify() {
   out=$(cd /work && west-ncs build -h 2>&1) || fail "west-ncs build -h failed"
   grep -qF -- --cmake-only <<<"$out" && grep -qF -- --target <<<"$out" \
     || fail "west-ncs build -h does not list --cmake-only and --target: the wrapper's exemption (D-98 h) does not match this west"
-  echo "nrf verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target"
+  echo "ncs3-4 verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target"
   rm -rf /work/nd
   # 3. the default build (NCS: sysbuild, Partition Manager with xiao_ble's pm_static.yml): hard as
   # well since NRF-5 (finding 4, D-98 d) – it must build and every zephyr.uf2 must pass
-  echo "nrf verify: step 3 zb2 $(date -u +%TZ)"
+  echo "ncs3-4 verify: step 3 zb2 $(date -u +%TZ)"
   rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
   while IFS= read -r -d '' u; do
     if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END"; then checks+=" ok"; else checks+=" bad"; fi
   done < <(find /work/zb2 -name zephyr.uf2 -type f -print0 2>/dev/null)
   out=$(judge_default "$rc" "$checks") || fail "track 2: default (sysbuild) build: $out"
-  echo "nrf verify: default build: $out"
+  echo "ncs3-4 verify: default build: $out"
   rm -rf /work/zs /work/zb2
-  echo "nrf verify: step end $(date -u +%TZ)"
+  echo "ncs3-4 verify: step end $(date -u +%TZ)"
 }
 
 case "${1-}" in
