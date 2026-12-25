@@ -407,7 +407,8 @@ cat >"$B/git" <<'EOF'
 echo "git $*" >>"$FAKEB/log"
 # ls-remote of sdk-zephyr's tag (NRF-6 new finding 4): an annotated tag at 5555… (tag object 9999…);
 # FAKE_ZTAG=moved: peeled 7777…; light: only the tag's own line (lightweight tag); none: no output;
-# extra: also ncs-v3.4.30 (tag object 8888…, peeled 4444…) around it (NRF-8 new finding 1).
+# extra: also ncs-v3.4.30 (tag object 8888…, peeled 4444…) after it, in ls-remote's name order
+# (NRF-8 new finding 1).
 # The ref list is filtered by the patterns as globs, whole name or a '/'-tail (git's matching as
 # recalled, [MEMORY]); no pattern: all lines
 if [ "$1" = ls-remote ]; then
@@ -417,7 +418,7 @@ if [ "$1" = ls-remote ]; then
     moved) refs=("$o" "$r" 7777777777777777777777777777777777777777 "$r^{}") ;;
     light) refs=("$z" "$r") ;;
     none) refs=() ;;
-    extra) refs=(8888888888888888888888888888888888888888 "$x" "$o" "$r" 4444444444444444444444444444444444444444 "$x^{}" "$z" "$r^{}") ;;
+    extra) refs=("$o" "$r" "$z" "$r^{}" 8888888888888888888888888888888888888888 "$x" 4444444444444444444444444444444444444444 "$x^{}") ;;
     *) refs=("$o" "$r" "$z" "$r^{}") ;;
   esac
   pats=("${@:3}")
