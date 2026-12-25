@@ -245,6 +245,12 @@ for form in "-t menuconfig" "-tguiconfig" "--target pristine" "--target=rom_repo
   check "wrapper: '$form' with no zephyr.uf2 -> rc 0, note 'none expected' (D-98 h)" "$TMP/n9t" eval \
     '[[ $rc == 0 ]] && grep -qF "none expected (-t/--target or --cmake-only)" "$TMP/n9t.err"'
 done
+for form in "build -h" "build --help -b xiao_ble app" "-h build"; do
+  # shellcheck disable=SC2086
+  wn "$TMP/n9h" env FAKE_NOUF2=1 "$TMP/west-ncs" $form
+  check "wrapper: '$form' is exec'd unchanged (help builds nothing): rc 0, no UF2 check, no exit 4" "$TMP/n9h" eval \
+    '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST $(set -- $form; echo $#):$form" "$TMP/n9h.out" && ! grep -qF "west-ncs:" "$TMP/n9h.err" && ! grep -qF FAKE-WEST-CONFIG "$TMP/n9h.err"'
+done
 wn "$TMP/n9u" env FAKE_NOUF2=1 "$TMP/west-ncs" build -b xiao_ble app -- -t menuconfig
 check "wrapper: '-t' only after '--' (a cmake arg) does not exempt -> exit 4" "$TMP/n9u" eval '[[ $rc == 4 ]]'
 mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
@@ -640,11 +646,31 @@ chmod 755 "$V"/*
 # the image's venv west (verify reaches it through the built west-ncs): build writes the UF2 like a
 # --no-sysbuild (DIR/zephyr) or a sysbuild build (DIR/zs/zephyr), .config and zephyr.dts
 chmod u+w "$OV/venv/bin"; chmod u+w "$OV/venv/bin/west" 2>/dev/null
+# Without -d (NRF-6 new finding 1): the cwd if it holds CMakeCache.txt (a re-run keeps the cached
+# sysbuild choice), else ./build; 'config build.dir-fmt' unset (rc 1). Misbehaving on purpose:
+# FAKE_ND=elsewhere (no -d: writes ./out), FAKE_ND=nocwd (in a build folder: writes ./build again),
+# FAKE_CFG_RC (config's status), FAKE_HELP=old ('build -h' without --cmake-only)
 cat >"$OV/venv/bin/west" <<EOF
 #!/bin/bash
-case \$1 in --version) echo "West version: v9.9"; exit 0 ;; list) exit 0 ;; build) ;; *) exit 0 ;; esac
-d=build sb=1 prev=""
+case \$1 in
+  --version) echo "West version: v9.9"; exit 0 ;;
+  list) exit 0 ;;
+  config) [ -n "\${FAKE_CFG_RC-}" ] && exit "\$FAKE_CFG_RC"; exit 1 ;;
+  build) ;;
+  *) exit 0 ;;
+esac
+for a in "\$@"; do case \$a in -h|--help)
+  echo "usage: west build [-h] [-b BOARD] [-d BUILD_DIR] [-t TARGET] [-p {auto,always,never}] ..."
+  echo "  -t TARGET, --target TARGET"
+  [ "\${FAKE_HELP-}" = old ] || echo "  --cmake-only          just run cmake; don't build"
+  exit 0 ;; esac; done
+d="" sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
+if [ -z "\$d" ]; then
+  if [ -f CMakeCache.txt ]; then d=.; [ "\${FAKE_ND-}" = nocwd ] && d=build; grep -qx SB=0 CMakeCache.txt && sb=0
+  else d=build; [ "\${FAKE_ND-}" = elsewhere ] && d=out; fi
+fi
+mkdir -p "\$d"; echo "SB=\$sb" >"\$d/CMakeCache.txt"
 if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; [ -n "\${FAKE_SB_NOUF2-}" ] && exit 0; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
 if [ \$sb = 0 ]; then nb=\${FAKE_NSB_SIZE:-700}; else nb=\${FAKE_SB_SIZE:-700}; fi
 mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))" "\$nb"
@@ -663,6 +689,22 @@ check "verify (fakes): rc 0; track 1 and track 2 UF2 lines, .config/.dts report,
    && grep -qF "work/zb1/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "nrf verify: --no-sysbuild .config: CONFIG_FLASH_LOAD_OFFSET=0x27000" "$TMP/v1" \
    && grep -qF "code partition: reg = < 0x27000 0xc5000 >;" "$TMP/v1" && grep -qF "nrf verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
    && [[ -z $(ls -A "$TMP/work") ]]'
+check "verify: the no-'-d' path (NRF-6 new finding 1): fresh folder -> build/zephyr/zephyr.uf2, inside it -> ./zephyr/zephyr.uf2, build -h lists both options" "$TMP/v1" eval \
+  'grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
+   && grep -qF "work/nd/build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
+   && grep -qxF "nrf verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target" "$TMP/v1"'
+runverify "$TMP/v1b" FAKE_ND=elsewhere
+check "verify: a west that builds into another folder without -d -> wrapper exit 4, verify fails naming the no-'-d' build" "$TMP/v1b" eval \
+  '[[ $vrc != 0 ]] && grep -qF "no zephyr.uf2 below build was checked" "$TMP/v1b" && grep -qF "west-ncs build without -d in a fresh folder: rc 4" "$TMP/v1b"'
+runverify "$TMP/v1c" FAKE_ND=nocwd
+check "verify: a west that ignores the cwd build folder (writes ./build again) -> verify fails (./zephyr/zephyr.uf2 not checked)" "$TMP/v1c" eval \
+  '[[ $vrc != 0 ]] && grep -qF "inside the build folder did not check ./zephyr/zephyr.uf2 alone" "$TMP/v1c"'
+runverify "$TMP/v1d" FAKE_CFG_RC=2
+check "verify: west config build.dir-fmt fails (rc 2) -> the wrapper refuses without -d (exit 4), verify fails" "$TMP/v1d" eval \
+  '[[ $vrc != 0 ]] && grep -qF "cannot tell the build folder" "$TMP/v1d" && grep -qF "without -d in a fresh folder: rc 4" "$TMP/v1d"'
+runverify "$TMP/v1e" FAKE_HELP=old
+check "verify: 'west-ncs build -h' without --cmake-only -> verify fails naming D-98 h" "$TMP/v1e" eval \
+  '[[ $vrc != 0 ]] && grep -qF "does not list --cmake-only and --target" "$TMP/v1e"'
 runverify "$TMP/v2" FAKE_NET=1
 check "verify: network reachable -> fails before any build" "$TMP/v2" eval '[[ $vrc != 0 ]] && grep -qF "network reachable" "$TMP/v2" && ! grep -qF selftest.uf2 "$TMP/v2"'
 runverify "$TMP/v3" FAKE_BARE_BASE=0x26000

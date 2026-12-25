@@ -113,7 +113,9 @@
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
 #                      via the workspace's zephyr/scripts/build/uf2conv.py. Built by verify, never flashed
 #   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built once by build()
-#                      (--no-sysbuild, discarded) and by verify (--no-sysbuild and default), never flashed
+#                      (--no-sysbuild, discarded) and by verify (--no-sysbuild with -d, --no-sysbuild
+#                      without -d in a fresh folder and again from inside its build folder, and the
+#                      default build), never flashed
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
 #                      every zephyr.uf2 below the build folder (see "UF2 check")
 #   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
@@ -279,20 +281,25 @@ EOF
 #   3. a build that ends rc 0 with no zephyr.uf2 checked -> exit 4 (e.g. CONFIG_BUILD_OUTPUT_UF2
 #      off: set NRF_UF2_BASE=off), except with -t/--target TARGET (-tX, --target=X) or --cmake-only
 #      (no image produced, D-98 h): then rc 0 and a note.
-# ASSUMPTION (conf 6, [MEMORY]): -t/--target and --cmake-only are west build's option names
-# (TODO: confirm in 'west build -h' on the host build).
+# -h/--help (before '--') is exec'd unchanged: help builds nothing (NRF-6 new finding 1).
+# ASSUMPTION (conf 6, [MEMORY]): -t/--target and --cmake-only are west build's option names –
+# verify fails unless 'west-ncs build -h' lists both (NRF-6 new finding 1), so the image build's
+# verify settles it against the real west.
 # ASSUMPTION (conf 5, [MEMORY]): west build without -d uses the cwd when it is a build folder,
 # else build.dir-fmt (default 'build'); 'west config KEY' prints nothing and exits 1 when unset.
+# verify runs this path against the real west (a build in a fresh folder without -d, then
+# 'west-ncs build' inside that build folder) and fails if either rc or checked file differs.
 west_ncs_run() {
   printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
   cat <<'EOF'
-_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg=""
+_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg="" _ncs_help=""
 for _ncs_a in "$@"; do
   if [ -n "$_ncs_next" ]; then
     [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
     _ncs_next=""; continue
   fi
   [ "$_ncs_a" = -- ] && break
+  case $_ncs_a in -h|--help) _ncs_help=1 ;; esac
   if [ -z "$_ncs_cmd" ]; then
     case $_ncs_a in
       -z|--zephyr-base) _ncs_next=skip ;;
@@ -309,7 +316,7 @@ for _ncs_a in "$@"; do
     esac
   fi
 done
-[ "$_ncs_cmd" = build ] || exec west "$@"
+[ "$_ncs_cmd" = build ] && [ -z "$_ncs_help" ] || exec west "$@"
 _ncs_off=""; [ "${NRF_UF2_BASE:-}" = off ] && _ncs_off=1
 if [ -z "$_ncs_bdir" ] && [ -z "$_ncs_off" ]; then
   if [ -f CMakeCache.txt ]; then
@@ -721,6 +728,26 @@ verify() {
   echo "nrf verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
   echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
   rm -rf /work/zb1
+  # 2b. the wrapper's no-'-d' path against this west (NRF-6 new finding 1): a build in a fresh
+  # folder without -d must check build/zephyr/zephyr.uf2; 'west-ncs build' inside that build
+  # folder must check ./zephyr/zephyr.uf2 and nothing else; 'west-ncs build -h' must list
+  # --cmake-only and --target. The wrapper's own check runs here whatever NRF_UF2_* say (env -u)
+  mkdir -p /work/nd
+  rc=0; out=$(cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  [ "$rc" = 0 ] || fail "track 2: west-ncs build without -d in a fresh folder: rc $rc, expected 0 (build folder logic vs this west?)"
+  grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2" <<<"$out" || fail "track 2: west-ncs build without -d did not check build/zephyr/zephyr.uf2"
+  uf2_check /work/nd/build/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check of the build without -d failed"
+  rc=0; out=$(cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  [ "$rc" = 0 ] || fail "track 2: 'west-ncs build' inside the build folder: rc $rc, expected 0"
+  grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2" <<<"$out" && [ "$(grep -c '^west-ncs: UF2 ok' <<<"$out")" = 1 ] \
+    || fail "track 2: 'west-ncs build' inside the build folder did not check ./zephyr/zephyr.uf2 alone"
+  out=$(cd /work && west-ncs build -h 2>&1) || fail "west-ncs build -h failed"
+  grep -qF -- --cmake-only <<<"$out" && grep -qF -- --target <<<"$out" \
+    || fail "west-ncs build -h does not list --cmake-only and --target: the wrapper's exemption (D-98 h) does not match this west"
+  echo "nrf verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target"
+  rm -rf /work/nd
   # 3. the default build (NCS: sysbuild, Partition Manager with xiao_ble's pm_static.yml): hard as
   # well since NRF-5 (finding 4, D-98 d) – it must build and every zephyr.uf2 must pass
   rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
