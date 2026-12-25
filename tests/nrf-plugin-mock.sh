@@ -54,7 +54,7 @@ sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/pl
 for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail pip_constraints west_lock req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -396,6 +396,18 @@ EOF
 cat >"$B/git" <<'EOF'
 #!/bin/bash
 echo "git $*" >>"$FAKEB/log"
+# ls-remote of sdk-zephyr's tag (NRF-6 new finding 4): an annotated tag at 5555… (tag object 9999…);
+# FAKE_ZTAG=moved: peeled 7777…; light: only the tag's own line (lightweight tag); none: no output
+if [ "$1" = ls-remote ]; then
+  r=refs/tags/ncs-v3.4.3 z=5555555555555555555555555555555555555555 o=9999999999999999999999999999999999999999
+  case ${FAKE_ZTAG-} in
+    moved) printf '%s\t%s\n' "$o" "$r" 7777777777777777777777777777777777777777 "$r^{}" ;;
+    light) printf '%s\t%s\n' "$z" "$r" ;;
+    none) ;;
+    *) printf '%s\t%s\n' "$o" "$r" "$z" "$r^{}" ;;
+  esac
+  exit 0
+fi
 # ncs/zephyr: FAKE_ZHEAD (default 5555…, runbuild pins ZEPHYR_COMMIT to it)
 case $2 in */zephyr) [ "$3" = rev-parse ] && echo "${FAKE_ZHEAD:-5555555555555555555555555555555555555555}"; exit 0 ;; esac
 # FAKE_HEAD_AFTER: the commit once west update has run (its zephyr/VERSION exists)
@@ -594,9 +606,23 @@ check "build: NCS_COMMIT pinned and equal -> rc 0, BUILD-INFO line 1 names it" "
 runbuild "$TMP/b6d" "" FAKE_ZHEAD=6666666666666666666666666666666666666666
 check "build: ncs/zephyr at another commit than ZEPHYR_COMMIT -> fails naming both (D-98 a)" "$TMP/b6d" eval \
   '[[ $brc != 0 ]] && grep -qF "ncs/zephyr is at 6666666666666666666666666666666666666666, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6d"'
+check "build: the sdk-zephyr tag's peeled commit is compared before west update (NRF-6 new finding 4)" "$TMP/b1.log" eval \
+  'grep -qxF "git ls-remote https://github.com/nrfconnect/sdk-zephyr refs/tags/ncs-v3.4.3 refs/tags/ncs-v3.4.3^{}" "$TMP/b1.log" \
+   && [[ $(grep -n "^git ls-remote" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west update" "$TMP/b1.log" | cut -d: -f1) ]]'
+runbuild "$TMP/b6g" "" FAKE_ZTAG=moved
+cp "$B/log" "$TMP/b6g.log"
+check "build: sdk-zephyr's ncs-v3.4.3 moved (peeled 7777…) -> fails naming both, before west update (log order)" "$TMP/b6g" eval \
+  '[[ $brc != 0 ]] && grep -qF "tag ncs-v3.4.3 is commit 7777777777777777777777777777777777777777, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6g" \
+   && grep -q "^git ls-remote" "$TMP/b6g.log" && ! grep -q "^west update" "$TMP/b6g.log"'
+runbuild "$TMP/b6h" "" FAKE_ZTAG=light
+check "build: a lightweight tag (no peeled line) at ZEPHYR_COMMIT -> rc 0" "$TMP/b6h" eval '[[ $brc == 0 ]]'
+runbuild "$TMP/b6i" "" FAKE_ZTAG=none
+cp "$B/log" "$TMP/b6i.log"
+check "build: no such tag in sdk-zephyr -> fails before west update" "$TMP/b6i" eval \
+  '[[ $brc != 0 ]] && grep -qF "has no tag ncs-v3.4.3" "$TMP/b6i" && ! grep -q "^west update" "$TMP/b6i.log"'
 runbuild "$TMP/b6e" 'ZEPHYR_COMMIT=""' FAKE_ZHEAD=6666666666666666666666666666666666666666
-check "build: ZEPHYR_COMMIT empty -> any zephyr commit passes, BUILD-INFO records it" "$TMP/b6e" eval \
-  '[[ $brc == 0 ]] && grep -qxF "zephyr-commit 6666666666666666666666666666666666666666" "$O/BUILD-INFO"'
+check "build: ZEPHYR_COMMIT empty -> any zephyr commit passes, no ls-remote, BUILD-INFO records it" "$TMP/b6e" eval \
+  '[[ $brc == 0 ]] && grep -qxF "zephyr-commit 6666666666666666666666666666666666666666" "$O/BUILD-INFO" && ! grep -q "^git ls-remote" "$B/log"'
 runbuild "$TMP/b6f" "SDK_SUM_SHA256=ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a"
 check "build: the plugin's real SDK_SUM_SHA256 against a release whose sha256.sum differs -> fails before any asset" "$TMP/b6f" eval \
   '[[ $brc != 0 ]] && grep -qF "not SDK_SUM_SHA256 ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a" "$TMP/b6f" && [[ ! -e $O/zephyr-sdk-1.0.1 ]]'

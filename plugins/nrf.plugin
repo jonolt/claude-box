@@ -46,9 +46,11 @@
 #     BUILD-INFO. SDK_SUM_SHA256 pins it: since NRF-5 (D-98 a) it holds the sha256 of the sdk-ng
 #     v1.0.1 sha256.sum the user fetched on the host 2026-12-24 (facts bundle D-97), so a replaced
 #     release, or a replaced asset whose line changed, fails the build;
-#   - ZEPHYR_COMMIT: after west update, ncs/zephyr must be at the commit that the manifest's zephyr
-#     revision ncs-v3.4.3 (facts ncs-west.yml:66-68) named on 2026-12-24 (facts zephyr-commit.txt:1),
-#     pinned since NRF-5 (D-98 a). A moved ncs-v3.4.3 tag in sdk-zephyr fails the build;
+#   - ZEPHYR_COMMIT: ncs/zephyr must be at the commit that the manifest's zephyr revision ncs-v3.4.3
+#     (facts ncs-west.yml:64-66) named on 2026-12-24 (facts zephyr-commit.txt:1), pinned since NRF-5
+#     (D-98 a). Checked twice: BEFORE west update against the tag's commit in sdk-zephyr ('git
+#     ls-remote', the peeled line; NRF-6 new finding 4), so a moved tag fails before the fetch, and
+#     after it against ncs/zephyr's HEAD;
 #   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
 #     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
 #     sdk-nrf tag then fails the build too.
@@ -207,6 +209,11 @@ SDK_SUM_SHA256="ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a
 # the commit of ncs/zephyr after west update: the manifest's revision ncs-v3.4.3 (facts ncs-west.yml:66-68)
 # resolved on 2026-12-24 (facts zephyr-commit.txt:1; D-98 a). Empty: record only
 ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
+# where that revision lives: the manifest's zephyr project (facts ncs-west.yml:64-66 name zephyr,
+# repo-path sdk-zephyr, revision ncs-v3.4.3; remote ncs by default, :41-42, url-base :21-22).
+# build() compares the tag's commit with ZEPHYR_COMMIT BEFORE west update (NRF-6 new finding 4)
+ZEPHYR_REV=ncs-v3.4.3
+ZEPHYR_URL=https://github.com/nrfconnect/sdk-zephyr
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
 # sha256 of 'west manifest --freeze' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g). Empty
 # in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
@@ -760,6 +767,16 @@ build() {
   [ -z "$NCS_COMMIT" ] || [ "$head" = "$NCS_COMMIT" ] || fail "$NCS_TAG is commit $head, not NCS_COMMIT $NCS_COMMIT"
   v=$(zephyr_version "$P/ncs/nrf/VERSION") || fail "$P/ncs/nrf/VERSION missing or not in the expected format (VERSION_MAJOR/VERSION_MINOR/PATCHLEVEL lines)"
   [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
+  # ZEPHYR_COMMIT before the long fetch (NRF-6 new finding 4): the commit the sdk-zephyr tag points
+  # to now (the peeled '^{}' line of an annotated tag, else the tag's own line). ASSUMPTION (conf 6,
+  # [MEMORY]): ls-remote prints the peeled line next to the tag; none of both fails loudly
+  if [ -n "$ZEPHYR_COMMIT" ]; then
+    t=$(git ls-remote "$ZEPHYR_URL" "refs/tags/$ZEPHYR_REV" "refs/tags/$ZEPHYR_REV^{}") \
+      || fail "git ls-remote $ZEPHYR_URL failed"
+    t=$(printf '%s\n' "$t" | awk -v r="refs/tags/$ZEPHYR_REV" '$2 == r "^{}" { p = $1 } $2 == r { l = $1 } END { print (p != "" ? p : l) }')
+    [[ $t =~ ^[0-9a-f]{40}$ ]] || fail "$ZEPHYR_URL has no tag $ZEPHYR_REV (git ls-remote: '${t}')"
+    [ "$t" = "$ZEPHYR_COMMIT" ] || fail "$ZEPHYR_URL tag $ZEPHYR_REV is commit $t, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (moved?) – before west update"
+  fi
   # without matter (D-98 e); NCS's own manifest.group-filter stays as its west.yml sets it
   ( cd "$P/ncs" && "$P/venv/bin/west" config manifest.project-filter -- -matter ) || fail "west config manifest.project-filter failed"
   v=$(cd "$P/ncs" && "$P/venv/bin/west" config manifest.project-filter) || v=""
