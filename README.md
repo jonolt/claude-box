@@ -101,8 +101,9 @@ read as "not mapped", and an alias or shell function named grep is skipped; setu
 `sudo rm -- /etc/claude-box/plugins/<name>.plugin` – the file goes only if setup succeeded AND
 the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
 missing mapping file also keeps it: `✗ cannot read … – kept`, with the manual remedy: check as root
-that no project line maps it, then `sudo rm -- <file>` by hand, or make the mapping 644 and paste the
-line again). A deleted plugin or
+with the printed listing `sudo grep -nE -- '…' /etc/claude-box/project-plugins` (no output = not
+mapped), then `sudo rm -- <file>` by hand; or, if the file should be readable (setup creates it 644),
+`sudo chmod 644` it and paste the line again). A deleted plugin or
 script that was a symlink or submodule entry was never installable: only a `#` note. A changed
 `claude-box-team` gets a note: teams built before keep the
 old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
@@ -114,8 +115,9 @@ same way per class (NEW host scripts, installed plugins, deleted plugins: at mos
 rest nothing is installed or removed, one `# … and N more …` line gives a `git -C <copy> diff
 --name-only …` command that lists ALL paths of that kind in the change – also the 20 shown, refused
 names, symlinks and submodule entries (scripts: `--diff-filter=AMT`, so no deleted ones). For
-deleted plugins that line also says: before any `rm` by hand, unmap the plugin first and check as in
-the setup line that no project line still maps it. Test: `bash tests/review-mock.sh`.
+deleted plugins that line also says: before any `rm` by hand, unmap the plugin first and check that
+no project line still maps it, with a printed `command grep -Eq -- '…(<name>)…' …; echo $?` template
+(put the name in for `<name>`; only 1 = not mapped – the setup line's check names only the 20 shown). Test: `bash tests/review-mock.sh`.
 
 ## USB-DFU passthrough (optional, off by default)
 
