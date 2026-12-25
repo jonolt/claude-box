@@ -434,16 +434,30 @@ g25_ok() {
     && ! grep -q 'g2[1-5]' "$f" \
     && ! grep 'sudo rm --' "$f" | grep -q 'gl\.plugin' \
     && grep -qxF '  # plugins/gl.plugin (deleted) was no regular file before this change – never installable, nothing to remove' "$f" \
-    && [[ $(grep -A4 -xF '  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by' "$f") == "$g25_more" ]] \
+    && [[ $(grep -A6 -xF '  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by' "$f") == "$g25_more" ]] \
     && [[ $(listed "$f" 'deleted plugin files') == 26 ]]
 }
 g25_more="  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by
-  #   hand: first, as root, unmap it as above, then check as in the setup line below that no project line
-  #   still maps it (only grep rc 1 = not mapped). Not every listed path was installable: the list holds
+  #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its
+  #   name in place of <name> (only rc 1 = not mapped):
+  #   command grep -Eq -- '^[^#]*[[:space:]:](<name>)([[:space:]]|\$)' /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)
+  #   Not every listed path was installable: the list holds
   #   ALL deleted plugins/*.plugin paths of the change – also the 20 above, paths in subfolders, refused
   #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: git -C $R diff --name-only --no-renames $(g rev-parse gbase)...$(g rev-parse gone25) --diff-filter=D -- 'plugins/*.plugin'"
 check "a: 25 deleted regular plugins + 1 deleted symlink: 20 hints and 20 files in the rm, the symlink only noted, then the '… and 5 more' text (unmap first, check, ALL deleted paths) and a list that gives all 26" \
   "$TMP/gone25.out" g25_ok
+# (G5 RT3 Franks@opus.1, @sonnet.1) the '<name>' template of the "more" block, with a HIDDEN name
+# (g21) put in and run (real 'command grep'; $MAP in place of /etc/claude-box/project-plugins):
+# rc 0 while 'proj: g21' maps it, rc 1 for a mapping that names only g2 and g210, rc 2 without a file
+g25_tmpl_rc() {
+  local c; c=$(grep -F "(<name>)" "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*//' \
+               -e 's/<name>/g21/' -e "s|/etc/claude-box/project-plugins|$1|")
+  [[ -n $c ]] || { echo none; return; }
+  bash -c "$c" 2>/dev/null; echo $?
+}
+printf 'proj: g21\n' >"$TMP/map-g21"; printf 'proj: g2 g210\n# p: g21\n' >"$TMP/map-g21no"
+check "a: 25 deleted plugins: the '<name>' check with hidden g21 put in gives rc 0 for 'proj: g21', 1 for 'proj: g2 g210', 2 for no file" - \
+  eval "[[ \$(g25_tmpl_rc '$TMP/map-g21') == 0 && \$(g25_tmpl_rc '$TMP/map-g21no') == 1 && \$(g25_tmpl_rc '$TMP/map-none') == 2 ]]"
 check "a: exactly 20 valid new plugins and NEW scripts: all 20 shown, no 'more' line" "$TMP/valid20.out" \
   eval "[[ \$(grep -c \"cmp <(git -C $R show HEAD:plugins/v\" '$TMP/valid20.out') == 20 && \$(grep -c '^  # NEW host script' '$TMP/valid20.out') == 20 ]] \
         && ! grep -q 'not shown' '$TMP/valid20.out'"

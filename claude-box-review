@@ -315,10 +315,16 @@ install_hints() {
     echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no"
     echo "  #   project line still maps '$name' the installed file is removed (one command, joined by &&):"
   done
+  # The mapping regex, in two pieces around the name list: the same text for the check in the rm
+  # chain below and for the '<name>' template of the hidden names (G5 RT3 Franks@opus.1, @sonnet.1:
+  # the chain's regex names only the $cap shown, so it must not be offered as the check for the rest)
+  local re_pre='^[^#]*[[:space:]:](' re_post=')([[:space:]]|$)'
   if (( more_gone )); then
     echo "  # … and $more_gone more deleted plugin files not shown (not removed below). Before any rm of one of them by"
-    echo "  #   hand: first, as root, unmap it as above, then check as in the setup line below that no project line"
-    echo "  #   still maps it (only grep rc 1 = not mapped). Not every listed path was installable: the list holds"
+    echo "  #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its"
+    echo "  #   name in place of <name> (only rc 1 = not mapped):"
+    echo "  #   command grep -Eq -- '$re_pre<name>$re_post' /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)"
+    echo "  #   Not every listed path was installable: the list holds"
     echo "  #   ALL deleted plugins/*.plugin paths of the change – also the $cap above, paths in subfolders, refused"
     echo "  #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: $list --diff-filter=D -- 'plugins/*.plugin'"
   fi
@@ -349,7 +355,7 @@ install_hints() {
     # unreadable – the text names the manual remedy (check as root, then rm by hand; or chmod 644).
     local files; files=$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")
     alt=$(IFS='|'; echo "${gone_plugins[*]}")
-    rm=" && { command grep -Eq -- '^[^#]*[[:space:]:]($alt)([[:space:]]|\$)' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check as root that no project line maps them, then remove by hand: sudo rm --$files (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; }"
+    rm=" && { command grep -Eq -- '$re_pre$alt$re_post' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check as root that no project line maps them, then remove by hand: sudo rm --$files (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; }"
     rm+=" && sudo rm --$files"
   fi
   if (( setup )); then
