@@ -9,7 +9,9 @@
 # version never change inside a plugin – the plugin name carries them (ncs3-4 = NCS v3.4.x,
 # installed below /opt/ncs3-4). Only a patch update (v3.4.3 -> v3.4.4) may stay in this file, as
 # an @version bump. A new minor is a new plugin file next to this one (e.g. ncs3-5, /opt/ncs3-5),
-# so a project keeps its toolchain until it moves to the new plugin on purpose.
+# so a project keeps its toolchain until it moves to the new plugin on purpose. A patch bump also
+# edits the mock (tests/ncs3-4-plugin-mock.sh): pins_ok's NCS_TAG=v3.4.3 and the fake nrf/VERSION
+# (FAKE_NRFV default 3.4.3) – the naming guard accepts v3.4.<patch>, those two do not (NRF-13 TOP 3).
 #
 # nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
 # Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
@@ -917,11 +919,12 @@ build() {
   # to now (the peeled '^{}' line of an annotated tag, else the tag's own line). One glob pattern
   # 'refs/tags/REV*' (NRF-8 new finding 1): it matches the tag and its '^{}' line whether git
   # matches patterns against the peeled names or not; extra refs it catches (ncs-v3.4.30, …) are
-  # dropped by the exact-match filter. ls-remote lists the peeled line of an annotated tag under
-  # this pattern: MEASURED on the first host build (2026-12-25-ubuntu-ncs3-4-build-1.log: this
-  # check passed and west update ran; the log cannot tell a peeled line from a lightweight tag,
-  # both give the commit). Were the peeled line not listed, the tag object's id != ZEPHYR_COMMIT and
-  # the build fails loudly (fail-safe), as it does when neither line comes back
+  # dropped by the exact-match filter. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log):
+  # the check passes for ncs-v3.4.3 (west update ran). Whether that tag is annotated is not shown
+  # (the check prints nothing; a lightweight tag gives the commit too), so "ls-remote lists the
+  # peeled '^{}' line of an annotated tag under this pattern" stays [MEMORY], conf 6 (NRF-13 TOP 1).
+  # Were the peeled line not listed, the tag object's id != ZEPHYR_COMMIT and the build fails
+  # loudly (fail-safe), as it does when neither line comes back
   if [ -n "$ZEPHYR_COMMIT" ]; then
     t=$(git ls-remote "$ZEPHYR_URL" "refs/tags/$ZEPHYR_REV*") \
       || fail "git ls-remote $ZEPHYR_URL failed"

@@ -23,7 +23,8 @@
 #  no-'-d' path and 'build -h' against the real west on the host build.
 #  Modelled from a measurement (D-136, host log 2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0):
 #  the fake west refuses 'manifest --freeze' without --active-only while manifest.project-filter is
-#  set (that message, rc 1).
+#  set (that message; rc non-zero – west's own rc is not in the log, the plugin's fail() gave the
+#  log's 'exit status 1'; the fake uses 1, NRF-13 TOP 2).
 #  Modelled from host build 2 (D-139, 2026-12-25-ubuntu-ncs3-4-build-2.log :4077, :4998): the fake west
 #  update clones a 'tools/bsim' whose Makefile is a dangling link to components/common/Makefile.
 #  link_audit is checked against setup's lchk lists here, but run on the mock's tree, not on a real
@@ -537,7 +538,8 @@ case \$1 in
           esac
           exit 0 ;;
   # manifest --freeze as west 1.4.0 behaves (D-136, measured on the first host build): while
-  # manifest.project-filter is set, refused without --active-only (that message, rc 1)
+  # manifest.project-filter is set, refused without --active-only (that message; rc non-zero, west's own
+  # rc is not in the log – the fake uses 1, NRF-13 TOP 2)
   manifest) [ -n "\${FAKE_FREEZE_RC-}" ] && exit "\$FAKE_FREEZE_RC"
             if [ -s .west/fake-project-filter ] && [[ " \$* " != *" --active-only "* ]]; then
               echo 'FATAL ERROR: "west manifest --freeze" is not (yet) supported when the manifest.project-filter option is set. Add --active-only to freeze only the projects currently active in the workspace. Alternatively, please clear the project-filter configuration option and re-run this command, or contact the west developers if you have a use case for resolving the manifest while projects are made inactive by the project filter.' >&2
@@ -635,7 +637,7 @@ FW=$TMP/fw; mkdir -p "$FW/ws/.west" "$FW/nopf/.west"
   && FAKEB=$B "$B/venv-west" manifest --freeze >"$FW/plain.out" 2>"$FW/plain.err"; echo "$?" >"$FW/plain.rc"
   FAKEB=$B "$B/venv-west" manifest --freeze --active-only >"$FW/ao.out" 2>&1; echo "$?" >"$FW/ao.rc" )
 ( cd "$FW/nopf" && FAKEB=$B "$B/venv-west" manifest --freeze >"$FW/nopf.out" 2>&1; echo "$?" >"$FW/nopf.rc" )
-check "mock: fake west models west 1.4.0 (D-136): project-filter set -> plain 'manifest --freeze' rc 1 with west's FATAL message, nothing on stdout; --active-only prints the frozen manifest; no filter -> plain --freeze works" "$FW/plain.err" eval \
+check "mock: fake west models west 1.4.0 (D-136): project-filter set -> plain 'manifest --freeze' rc 1 (the fake's choice; real west: non-zero) with west's FATAL message, nothing on stdout; --active-only prints the frozen manifest; no filter -> plain --freeze works" "$FW/plain.err" eval \
   '[[ $(cat "$FW/plain.rc") == 1 && ! -s $FW/plain.out ]] && grep -qF "FATAL ERROR: \"west manifest --freeze\" is not (yet) supported when the manifest.project-filter option is set. Add --active-only" "$FW/plain.err" \
    && [[ $(cat "$FW/ao.rc") == 0 && $(cat "$FW/ao.out") == "manifest: {projects: [fake]}" ]] \
    && [[ $(cat "$FW/nopf.rc") == 0 && $(cat "$FW/nopf.out") == "manifest: {projects: [fake]}" ]]'
