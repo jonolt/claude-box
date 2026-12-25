@@ -363,12 +363,14 @@ install_hints() {
     # root_policy allows that); if so grep gives rc 2 and the file is kept – fail-safe.
     # rc 2 (G5 RT2 Franks@sonnet.1): pasting the line again does not help while the file stays
     # unreadable – the text names the manual remedy (check as root, then rm by hand; or chmod 644).
-    # G5 RT3 Franks@opus.2: the root check is printed as a LISTING (grep -n, no -q, no status test:
-    # an improvised 'sudo grep -q … &&' would bring back sudo's own rc 1), and chmod 644 only "if it
-    # should be readable" – root may have made it 0600 on purpose.
+    # G5 RT3 Franks@opus.2: the root check is printed as a visible output, no -q and no status test
+    # (an improvised 'sudo grep -q … &&' would bring back sudo's own rc 1). G5 RT4 Franks@opus.2,
+    # @sonnet.3: it is a COUNT (grep -c), so "not mapped" is a visible 0, never silence: a failed or
+    # cancelled sudo prompt prints nothing on stdout (its error on stderr), and the text says that
+    # nothing or an error is "unknown", not "not mapped".
     local files; files=$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")
     alt=$(IFS='|'; echo "${gone_plugins[*]}")
-    rm=" && { command grep -Eq -- '$re_pre$alt$re_post' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check as root that no project line maps them (a listing: no output = not mapped): sudo grep -nE -- '\''$re_pre$alt$re_post'\'' /etc/claude-box/project-plugins – then remove by hand: sudo rm --$files; or, if it should be readable (setup creates it 644): sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again' >&2 ;; esac; }"
+    rm=" && { command grep -Eq -- '$re_pre$alt$re_post' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check as root that no project line maps them: sudo grep -cE -- '\''$re_pre$alt$re_post'\'' /etc/claude-box/project-plugins (0 = not mapped; a number > 0 = mapped; nothing or an error = unknown (sudo or the file failed)) – then remove by hand: sudo rm --$files; or, if it should be readable (setup creates it 644): sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again' >&2 ;; esac; }"
     rm+=" && sudo rm --$files"
   fi
   if (( setup )); then
