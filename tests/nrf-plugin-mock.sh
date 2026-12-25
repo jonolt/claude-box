@@ -6,7 +6,9 @@
 #  the west-ncs wrapper's build-folder parsing and UF2 check on a fake west; sum_pick,
 #  zephyr_version, judge_default; build() against fake curl/git/python3 -m venv/pip/west (checksum
 #  and version failures, BUILD-INFO, wrappers, selftest files, no scratch path left); verify()
-#  against fake tools (network check, track-1 and track-2 UF2 checks, the default-build report).
+#  against fake tools (network check, track-1 and track-2 UF2 checks, both track-2 builds hard).
+#  Real upstream data used as fixtures (facts bundle D-97): the v1.0.1 sha256.sum linux lines, the
+#  asset names, the VERSION formats, the zephyr requirement file names.
 #  No root, no network; writes only to a mktemp directory.
 #  Run from anywhere:  bash tests/nrf-plugin-mock.sh      (exit 0 = all PASS)
 #  Optional: NRF_UF2CONV=/path/to/uf2conv.py also cross-checks the checker against that converter
@@ -15,7 +17,8 @@
 #  The functions under test come from the plugin file itself (sourced up to its 'case' dispatch,
 #  never copied here); only build() and verify() get their scratch paths rewritten.
 #  NOT covered: the real downloads, west, pip, the real compilers and Zephyr build (host build),
-#  whether the recalled URLs, asset names and env variables are right.
+#  whether the recalled URLs, west options (project-filter, -t, --cmake-only), the SDK tarball
+#  layout and env variables are right.
 # =============================================================================
 set -uo pipefail
 

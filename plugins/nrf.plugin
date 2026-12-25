@@ -112,7 +112,8 @@
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
 #                      via the workspace's zephyr/scripts/build/uf2conv.py. Built by verify, never flashed
-#   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built by verify
+#   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built once by build()
+#                      (--no-sysbuild, discarded) and by verify (--no-sysbuild and default), never flashed
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
 #                      every zephyr.uf2 below the build folder (see "UF2 check")
 #   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
