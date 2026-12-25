@@ -52,8 +52,16 @@ check "setup: abort, gitn, sanitize, install_hints cut out of claude-box-review"
 R=$TMP/srv/reviewed/proj
 mkdir -p "$R" "$TMP/home"
 export HOME=$TMP/home GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# No auto-maintenance (WP-24c, D-122): commit, fetch and merge start a detached 'git maintenance
+# run --auto'; in the box its process is orphaned to a PID 1 that does not reap, and stays a zombie
+# (+33 per run measured). The env form is needed: GIT_CONFIG_GLOBAL=/dev/null and
+# GIT_CONFIG_NOSYSTEM=1 above hide ~/.gitconfig and /etc/gitconfig from every git here, so a
+# maintenance.auto=false there never takes effect. Env config also reaches gitn in claude-box-review.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=maintenance.auto GIT_CONFIG_VALUE_0=false
 g() { git -C "$R" -c user.name=t -c user.email=t@t -c init.defaultBranch=main "$@"; }
 g init -q
+check "setup: auto-maintenance off for every git here (GIT_CONFIG_COUNT env; config --get prints false)" - \
+  eval "[[ \$(git -C '$R' config --get maintenance.auto) == false ]]"
 mkdir -p "$R/plugins"
 for f in claude-box-setup claude-box-start claude-box-review claude-box-team README.md \
          plugins/hello.plugin plugins/esp-idf.plugin; do echo "v1 $f" >"$R/$f"; done
