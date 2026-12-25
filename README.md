@@ -155,8 +155,12 @@ reported an ACL-only folder as unreadable although `claude` could list it.
 **Files you move into the inbox may be unreadable in the box.** Setup's default ACL on the inbox
 only covers files *created* there. A file moved in (`mv`, or a browser saving to another folder
 first and moving it) keeps its own mode and gets no ACL entry for `claude` – e.g. a `640` zip shows
-in `/inbox` but cannot be read. Copy files in (`cp`, which creates a new file and gets the default
-ACL), or grant read afterwards: `setfacl -m u:claude:r <file>`.
+in `/inbox` but cannot be read. A plain `cp` (not `cp -a`/`-p`) creates a new file that gets the
+default ACL, but the ACL mask is limited by the source's group bits: it works only if the group can
+read the source (e.g. `640`). Measured on Ubuntu (GNU cp 9.7, 2026-12-25, D-110): a copied `600` file
+showed `user:claude:r-x #effective:---` (unreadable), a copied `640` file `#effective:r--` (readable).
+Otherwise, or for anything moved in, grant read afterwards: `setfacl -m u:claude:r <file>`
+(directories: `setfacl -R -m u:claude:rX <dir>`); `setfacl -m` recalculates the mask.
 
 **Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
 `/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
