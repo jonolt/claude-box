@@ -398,14 +398,17 @@ restores the tab title, cleans up, and prints one last line with the container's
   `claude-box-start --recover [PROJECT]`, which keeps the home volume and its transcripts instead
   of wiping it. Then check the host: `journalctl -k -b 0 | grep -iE 'segfault|traps|oom'` (kernel
   side) and `journalctl _UID=$(id -u claude) PODMAN_EXIT_CODE=139` (which sessions died, when).
+  After a reboot use `-b -1` (the boot before); reading `claude`'s entries may need `sudo`.
 - `exit 137` (SIGKILL – the 4g memory limit, or the container was killed).
 - `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`; measured with `--init`, D-110).
 - `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
 - `exit 0`: normal end.
 
 The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps
-orphaned child processes. Without it PID 1 was `claude` itself, which does not reap them; zombies
-piled up to the 512-process limit and forks failed (2026-12-25, a suspected cause of the 139 crashes).
+orphaned child processes. Without it PID 1 was `claude` itself, which does not reap them: 492 of
+the 512-process limit were counted in one session (2026-12-25); forks fail at the limit – a suspected
+cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends with 139, also with
+`--read-only` (measured on Ubuntu, podman 5.7.0, D-110).
 
 ## Known gaps
 

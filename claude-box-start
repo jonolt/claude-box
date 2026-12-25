@@ -1682,12 +1682,12 @@ fi
 # so a caller still sees a crash. No line between 'flock -u 8' and the podman run (warn-mock d).
 # --init (D-103): podman's catatonit is PID 1 and reaps orphaned zombies. Without it PID 1 is
 # claude itself, which does not: 492 zombies of the 512-process limit (PIDS) were counted in a
-# session (2026-12-25), and forks then failed – a suspected cause of the exit-139 crashes. The
+# session (2026-12-25); forks fail at the limit – a suspected cause of the exit-139 crashes. The
 # proxy already runs with --init (so catatonit is installed wherever start works). Keys incl.
 # Ctrl-C reach claude through the tty (it reads them in raw mode), not as signals from podman;
 # start never stops or signals this container itself.
-# ASSUMPTION (not measured): catatonit exits with 128+N when claude dies from signal N, so a crash
-# still ends as 139 (session_end_line) – check on the host after the next crash (journal, D-89).
+# Measured (D-110, Ubuntu, podman 5.7.0, sh as stand-in for claude): with --init a SIGSEGV still
+# ends as 139, also with --read-only, so session_end_line keeps its 139 hint.
 # Release the start lock (held since the first-session decision): other starts may go on now.
 # Known remaining window (pre-existing): a start that takes the lock now sees this session's
 # shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
