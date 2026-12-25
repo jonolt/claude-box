@@ -116,8 +116,9 @@ rest nothing is installed or removed, one `# … and N more …` line gives a `g
 --name-only …` command that lists ALL paths of that kind in the change – also the 20 shown, refused
 names, symlinks and submodule entries (scripts: `--diff-filter=AMT`, so no deleted ones). For
 deleted plugins that line also says: before any `rm` by hand, unmap the plugin first and check that
-no project line still maps it, with a printed `command grep -Eq -- '…(<name>)…' …; echo $?` template
-(put the name in for `<name>`; only 1 = not mapped – the setup line's check names only the 20 shown). Test: `bash tests/review-mock.sh`.
+no project line still maps it, with a printed `n=<name>; command grep -Eq -- "…($n)…" …; echo $?` template
+(put the name in for `<name>`; only 1 = not mapped – the setup line's check names only the 20 shown;
+pasted unfilled, `n=<name>;` is a bash syntax error, so nothing runs and no false "1" is printed). Test: `bash tests/review-mock.sh`.
 
 ## USB-DFU passthrough (optional, off by default)
 

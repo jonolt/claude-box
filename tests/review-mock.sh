@@ -456,7 +456,7 @@ g25_ok() {
 g25_more="  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by
   #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its
   #   name in place of <name> (only rc 1 = not mapped):
-  #   command grep -Eq -- '^[^#]*[[:space:]:](<name>)([[:space:]]|\$)' /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)
+  #   n=<name>; command grep -Eq -- \"^[^#]*[[:space:]:](\$n)([[:space:]]|\\\$)\" /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)
   #   Not every listed path was installable: the list holds
   #   ALL deleted plugins/*.plugin paths of the change – also the 20 above, paths in subfolders, refused
   #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: git -C $R diff --name-only --no-renames $(g rev-parse gbase)...$(g rev-parse gone25) --diff-filter=D -- 'plugins/*.plugin'"
@@ -466,14 +466,25 @@ check "a: 25 deleted regular plugins + 1 deleted symlink: 20 hints and 20 files 
 # (g21) put in and run (real 'command grep'; $MAP in place of /etc/claude-box/project-plugins):
 # rc 0 while 'proj: g21' maps it, rc 1 for a mapping that names only g2 and g210, rc 2 without a file
 g25_tmpl_rc() {
-  local c; c=$(grep -F "(<name>)" "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*//' \
-               -e 's/<name>/g21/' -e "s|/etc/claude-box/project-plugins|$1|")
+  local c; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*//' \
+               -e 's/n=<name>;/n=g21;/' -e "s|/etc/claude-box/project-plugins|$1|")
   [[ -n $c ]] || { echo none; return; }
   bash -c "$c" 2>/dev/null; echo $?
 }
 printf 'proj: g21\n' >"$TMP/map-g21"; printf 'proj: g2 g210\n# p: g21\n' >"$TMP/map-g21no"
 check "a: 25 deleted plugins: the '<name>' check with hidden g21 put in gives rc 0 for 'proj: g21', 1 for 'proj: g2 g210', 2 for no file" - \
   eval "[[ \$(g25_tmpl_rc '$TMP/map-g21') == 0 && \$(g25_tmpl_rc '$TMP/map-g21no') == 1 && \$(g25_tmpl_rc '$TMP/map-none') == 2 ]]"
+# (G5 RT4 Franks@sonnet.1, @opus.1) the template pasted UNFILLED (n=<name> left in), against a
+# mapping that does NOT map anything ('proj: g2 g210', so a run grep would say 1): it must fail
+# loudly – no "1" (nor anything else) on stdout, bash exit != 0 (a syntax error: nothing runs)
+g25_tmpl_unfilled() {
+  local c rc; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*/; echo $?/' \
+                  -e "s|/etc/claude-box/project-plugins|$TMP/map-g21no|")
+  [[ $c == 'n=<name>; '* ]] || return 1
+  local out; out=$(cd "$TMP" && bash -c "$c" 2>/dev/null); rc=$?
+  [[ -z $out && $rc != 0 && ! -e $TMP/name ]]
+}
+check "a: 25 deleted plugins: the '<name>' template pasted unfilled prints no '1' (no output at all), bash exits != 0" - g25_tmpl_unfilled
 check "a: exactly 20 valid new plugins and NEW scripts: all 20 shown, no 'more' line" "$TMP/valid20.out" \
   eval "[[ \$(grep -c \"cmp <(git -C $R show HEAD:plugins/v\" '$TMP/valid20.out') == 20 && \$(grep -c '^  # NEW host script' '$TMP/valid20.out') == 20 ]] \
         && ! grep -q 'not shown' '$TMP/valid20.out'"
