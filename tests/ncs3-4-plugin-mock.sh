@@ -90,6 +90,31 @@ check "header text (NRF-6 new findings 5, 6, 7, 8; D-136): allowlist pins only a
 check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
   'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
    && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
+# naming_ok FILE NAME – the D-132 naming policy (NRF-11 TOP 1): plugin ncs<MAJOR>-<MINOR> holds NCS
+# v<MAJOR>.<MINOR>.<patch> only, @name/P= say the same name, and ZEPHYR_EXPECT is the Zephyr minor of
+# that NCS minor. MAJOR/MINOR come from NAME (the file name), so a copy to ncs3-5.plugin gets the same
+# guard; the NCS -> Zephyr minor table below must then get its row (no row: FAIL, never a guess).
+# ncs3-4 -> 4.4: facts bundle D-97 (zephyr/VERSION:1-3 says 4/4/2 for NCS v3.4.3)
+declare -A NCS_ZEPHYR=([3.4]=4.4)
+naming_ok() {
+  local f=$1 n=$2 ma mi
+  [[ $n =~ ^ncs([0-9]+)-([0-9]+)$ ]] || return 1
+  ma=${BASH_REMATCH[1]} mi=${BASH_REMATCH[2]}
+  [[ -n ${NCS_ZEPHYR[$ma.$mi]-} ]] || return 1
+  [[ $(grep -c "^NCS_TAG=" "$f") == 1 && $(grep -c "^ZEPHYR_EXPECT=" "$f") == 1 ]] \
+    && grep -qxE "NCS_TAG=v$ma\.$mi\.[0-9]+" "$f" \
+    && grep -qE "^ZEPHYR_EXPECT=${NCS_ZEPHYR[$ma.$mi]//./\\.}( |\$)" "$f" \
+    && grep -qx "# @name: $n" "$f" && grep -qx "P=/opt/$n" "$f"
+}
+PNAME=$(basename "$PLUGIN" .plugin) PMM=$(basename "$PLUGIN" .plugin | sed -n 's/^ncs\([0-9]*\)-\([0-9]*\)$/\1.\2/p')
+check "naming policy (D-132, NRF-11 TOP 1): $PNAME.plugin holds NCS_TAG v${PMM:-?}.<patch> and ZEPHYR_EXPECT ${NCS_ZEPHYR[${PMM:-x}]-?}; @name and P= match the file name" - naming_ok "$PLUGIN" "$PNAME"
+nmut() { sed -e "$1" "$PLUGIN" >"$TMP/named"; naming_ok "$TMP/named" "$PNAME"; }
+check "naming policy: mutants fail – NCS_TAG v3.5.0, v4.4.3, v3.4, v3.4.3-rc1, v3.40.1; ZEPHYR_EXPECT 4.5, 4.40; a second NCS_TAG line; the same file named ncs3-5 or nrf" - eval \
+  '! nmut "s/^NCS_TAG=.*/NCS_TAG=v3.5.0/" && ! nmut "s/^NCS_TAG=.*/NCS_TAG=v4.4.3/" && ! nmut "s/^NCS_TAG=.*/NCS_TAG=v3.4/" \
+   && ! nmut "s/^NCS_TAG=.*/NCS_TAG=v3.4.3-rc1/" && ! nmut "s/^NCS_TAG=.*/NCS_TAG=v3.40.1/" \
+   && ! nmut "s/^ZEPHYR_EXPECT=4\.4 /ZEPHYR_EXPECT=4.5 /" && ! nmut "s/^ZEPHYR_EXPECT=4\.4 /ZEPHYR_EXPECT=4.40 /" \
+   && ! nmut "/^NCS_TAG=/a NCS_TAG=v3.5.0" && ! naming_ok "$PLUGIN" ncs3-5 && ! naming_ok "$PLUGIN" nrf \
+   && nmut "s/^NCS_TAG=.*/NCS_TAG=v3.4.4/"'
 # pins_ok FILE: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; NCS_COMMIT and ZEPHYR_COMMIT empty or 40-hex,
 # SDK_SUM_SHA256 empty or 64-hex (filled from BUILD-INFO or the facts bundle, finding 10); a 64-hex
 # string on no other line (no hash written from memory)
