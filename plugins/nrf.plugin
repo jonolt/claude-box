@@ -62,8 +62,15 @@
 #                      shallow: the other projects at their manifest revision, no other branches/
 #                      tags. The manifest's default groups, no name allowlist (no west.yml in the project or
 #                      the box to justify one from). 'west manifest --freeze' is in BUILD-INFO
-#   venv/              Python venv: west + zephyr/scripts/requirements.txt + nrf/scripts/requirements.txt
-#                      (versions as PyPI resolved them at build time, no hashes; 'pip freeze' in BUILD-INFO)
+#   venv/              Python venv: west + the build-only requirements (NRF-5, finding 12, D-98 f):
+#                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
+#                      with zephyr", facts zephyr/scripts/requirements-base.txt:1) and nrf/scripts/
+#                      requirements-base.txt + requirements-build.txt (what nrf/scripts/requirements.txt
+#                      includes, facts ncs-requirements.txt:1-2). Not zephyr's umbrella requirements.txt,
+#                      which adds build-test, run-test, extras and compliance (facts zephyr/scripts/
+#                      requirements.txt:1-5). The two nrf files are not in the facts bundle: build()
+#                      follows their -r/-c includes and fails if one pulls in a left-out zephyr file.
+#                      Versions as PyPI resolved them at build time, no hashes; 'pip freeze' in BUILD-INFO
 #   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
@@ -131,7 +138,11 @@ SDK_SUM_SHA256="ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a
 # resolved on 2026-12-24 (facts zephyr-commit.txt:1; D-98 a). Empty: record only
 ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
-REQ_FILES=(zephyr/scripts/requirements.txt nrf/scripts/requirements.txt)
+# build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
+# ASSUMPTION (conf 6, [MEMORY]): nrf's two files sit in nrf/scripts/ next to its requirements.txt
+REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt)
+# requirement files that must not be installed, not even through an include (D-98 f)
+REQ_LEFT_OUT='requirements(-(build-test|run-test|extras|compliance|actions))?\.txt'
 BOARD=xiao_ble
 APP_BASE=0x27000 UF2_FAMILY=0xADA52840 APP_END=0xED000 RAM_TOP=0x20040000
 GUARD_TEXT='west-ncs: WRONG UF2'
@@ -342,6 +353,21 @@ zephyr_version() {
 
 fail() { echo "nrf: $*" >&2; exit 1; }
 
+# req_tree FILE [DEPTH] – FILE and every file it includes with -r/--requirement/-c/--constraint
+# (relative to the including file), one per line, depth-first; status 1 (message on stderr) for an
+# included file that is missing or an include chain deeper than 8
+req_tree() {
+  local f=$1 d=${2:-0} l inc
+  [ "$d" -le 8 ] || { echo "nrf: requirement includes deeper than 8 at $f" >&2; return 1; }
+  [ -f "$f" ] || { echo "nrf: requirement file $f missing" >&2; return 1; }
+  printf '%s\n' "$f"
+  while IFS= read -r l || [ -n "$l" ]; do
+    [[ $l =~ ^[[:space:]]*(-r|--requirement|-c|--constraint)[[:space:]=]*([^[:space:]#]+) ]] || continue
+    inc=${BASH_REMATCH[2]}; [[ $inc == /* ]] || inc=$(dirname "$f")/$inc
+    req_tree "$(realpath -m "$inc")" $((d + 1)) || return 1
+  done < "$f"
+}
+
 # selftest_files UF2CONV – the two selftest projects below $P
 selftest_files() {
   local b=$P/selftest-bare z=$P/selftest-zephyr
@@ -493,9 +519,17 @@ build() {
   v=$(tr -d '[:space:]' < "$P/ncs/zephyr/SDK_VERSION")
   [ "$v" = "$SDK_VERSION" ] || fail "this Zephyr names SDK $v (zephyr/SDK_VERSION), not $SDK_VERSION"
 
-  # 4. the Python requirements of zephyr and nrf
+  # 4. the build-only Python requirements of zephyr and nrf (D-98 f), includes followed
   local -a req=()
-  for w in "${REQ_FILES[@]}"; do [ -f "$P/ncs/$w" ] || fail "$P/ncs/$w missing"; req+=(-r "$P/ncs/$w"); done
+  local reqs="" t
+  for w in "${REQ_FILES[@]}"; do
+    [ -f "$P/ncs/$w" ] || fail "$P/ncs/$w missing"
+    t=$(req_tree "$P/ncs/$w") || fail "$P/ncs/$w: an included requirement file is missing"
+    reqs+="$t"$'\n'
+    req+=(-r "$P/ncs/$w")
+  done
+  t=$(printf '%s' "$reqs" | grep -E "/zephyr/scripts/$REQ_LEFT_OUT\$" || true)
+  [ -z "$t" ] || fail "the build-only requirements pull in a left-out zephyr file (D-98 f): ${t//$'\n'/, }"
   "$P/venv/bin/pip" install "${req[@]}"
 
   # 5. selftests (track 1 converts with the workspace's own uf2conv.py)
@@ -522,6 +556,7 @@ build() {
       echo "deb $w $(dpkg-query -W -f '${Version}' "$w" 2>/dev/null || echo '?')"
     done
     echo "uf2conv $uf2c"
+    echo "pip requirements: $(printf '%s' "$reqs" | sort -u | sed "s#^$P/ncs/##" | tr '\n' ' ')"
     echo "built $built"
     echo "--- west manifest --freeze"
     ( cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze )

@@ -48,7 +48,7 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 # 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
 # would cut functions short); each function under test must exist (declare -F)
 sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
-for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail selftest_files judge_default build verify; do
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
 for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE GUARD_TEXT TC_BIN; do
@@ -345,7 +345,10 @@ cat >"$B/venv-west" <<EOF
 #!/bin/bash
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
 case \$1 in
-  init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; echo "nrf-req" >"\$d/nrf/scripts/requirements.txt"
+  init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; printf -- '-r requirements-base.txt\n-r requirements-build.txt\n' >"\$d/nrf/scripts/requirements.txt"
+        # nrf's build-only files (not in the facts bundle); FAKE_NRF_INC: an extra line in requirements-build.txt
+        echo "nrf-base" >"\$d/nrf/scripts/requirements-base.txt"
+        printf 'nrf-build\n%s\n' "\${FAKE_NRF_INC-}" >"\$d/nrf/scripts/requirements-build.txt"
         # nrf/VERSION as in the facts bundle (ncs-VERSION: 'KEY = value' lines); FAKE_NRFV_RAW: the file's whole text
         v=\${FAKE_NRFV:-3.4.3}
         if [ -n "\${FAKE_NRFV_RAW+x}" ]; then [ -n "\$FAKE_NRFV_RAW" ] && printf '%s\n' "\$FAKE_NRFV_RAW" >"\$d/nrf/VERSION"
@@ -353,7 +356,10 @@ case \$1 in
         exit 0 ;;
   update) mkdir -p zephyr/scripts/build; v=\${FAKE_ZV:-4.4.2}
           printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >zephyr/VERSION
-          [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-req" >zephyr/scripts/requirements.txt
+          # zephyr's files as in the facts bundle (zephyr/scripts/requirements*.txt), contents faked
+          printf -- '-r requirements-base.txt\n-r requirements-build-test.txt\n-r requirements-run-test.txt\n-r requirements-extras.txt\n-r requirements-compliance.txt\n' >zephyr/scripts/requirements.txt
+          for r in build-test run-test extras compliance actions; do echo "zephyr-\$r" >zephyr/scripts/requirements-\$r.txt; done
+          [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-base" >zephyr/scripts/requirements-base.txt
           [ -n "\${FAKE_NOSDKV-}" ] || echo "\${FAKE_SDKV:-1.0.1}" >zephyr/SDK_VERSION
           echo "# uf2conv" >zephyr/scripts/build/uf2conv.py
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
@@ -387,8 +393,11 @@ check "build: SDK unpacked to zephyr-sdk-1.0.1 with the toolchain inside; archiv
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
-check "build: pip install west, then both requirements files in one call" "$TMP/b1.log" eval \
-  'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements.txt -r $O/ncs/nrf/scripts/requirements.txt" "$TMP/b1.log"'
+check "build: pip install west, then the three build-only requirements files in one call (finding 12, D-98 f)" "$TMP/b1.log" eval \
+  'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-build.txt" "$TMP/b1.log" \
+   && [[ $(grep -c "^pip install" "$TMP/b1.log") == 2 ]] && ! grep -qE "requirements(-(build-test|run-test|extras|compliance|actions))?\.txt" "$TMP/b1.log"'
+check "build: BUILD-INFO names the requirement files installed" "$O/BUILD-INFO" eval \
+  'grep -qxF "pip requirements: nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt zephyr/scripts/requirements-base.txt " "$O/BUILD-INFO"'
 check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
   '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
@@ -495,7 +504,16 @@ runbuild "$TMP/b10"
 check "build: the SDK's sdk_version file says another version -> fails" "$TMP/b10" eval '[[ $brc != 0 ]] && grep -qF "sdk_version says 1.0.0" "$TMP/b10"'
 mkrel
 runbuild "$TMP/b11" "" FAKE_NOREQ=1
-check "build: a requirements file missing -> fails naming it" "$TMP/b11" eval '[[ $brc != 0 ]] && grep -qF "zephyr/scripts/requirements.txt missing" "$TMP/b11"'
+check "build: a requirements file missing -> fails naming it" "$TMP/b11" eval '[[ $brc != 0 ]] && grep -qF "zephyr/scripts/requirements-base.txt missing" "$TMP/b11"'
+runbuild "$TMP/b11b" "" "FAKE_NRF_INC=-r ../../zephyr/scripts/requirements-base.txt"
+check "build: nrf's file includes zephyr's requirements-base.txt -> allowed, rc 0" "$TMP/b11b" eval '[[ $brc == 0 ]]'
+runbuild "$TMP/b11c" "" "FAKE_NRF_INC=-r ../../zephyr/scripts/requirements.txt"
+check "build: nrf's file includes zephyr's umbrella requirements.txt -> fails before pip, names the left-out files (D-98 f)" "$TMP/b11c" eval \
+  '[[ $brc != 0 ]] && grep -qF "pull in a left-out zephyr file" "$TMP/b11c" && grep -qF "zephyr/scripts/requirements-extras.txt" "$TMP/b11c" && [[ $(grep -c "^pip install" "$B/log") == 1 ]]'
+runbuild "$TMP/b11d" "" "FAKE_NRF_INC=--requirement=../../zephyr/scripts/requirements-compliance.txt"
+check "build: an include in --requirement=FILE form of a left-out file -> fails" "$TMP/b11d" eval '[[ $brc != 0 ]] && grep -qF "requirements-compliance.txt" "$TMP/b11d"'
+runbuild "$TMP/b11e" "" "FAKE_NRF_INC=-r nothere.txt"
+check "build: an included requirement file that is missing -> fails" "$TMP/b11e" eval '[[ $brc != 0 ]] && grep -qF "requirement file" "$TMP/b11e" && grep -qF "nothere.txt missing" "$TMP/b11e"'
 runbuild "$TMP/b12" "" FAKE_LEAK=1
 check "build: a file naming the scratch folder -> fails naming the file" "$TMP/b12" eval '[[ $brc != 0 ]] && grep -qF "name the discarded $TMP/dl" "$TMP/b12" && grep -qF leak.txt "$TMP/b12"'
 
