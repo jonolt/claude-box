@@ -506,9 +506,20 @@ check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
-check "build: v1 constraints file holds only west==1.4.0, BUILD-INFO says so and names its sha256 (D-98 g, NRF-6 new finding 3)" "$O/BUILD-INFO" eval \
-  '[[ $(cat "$O/pip-constraints.txt") == "west==1.4.0" ]] \
-   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west==1.4.0 only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)" "$O/BUILD-INFO"'
+# NRF-8 TOP 2: the lock's 9 name==version lines (west and its 8 dependencies), from facts requirements-west.txt
+LOCKPINS='colorama==0.4.6
+docopt==0.6.2
+packaging==26.0
+pykwalify==1.8.0
+python-dateutil==2.9.0.post0
+pyyaml==6.0.3
+ruamel-yaml==0.19.1
+six==1.17.0
+west==1.4.0'
+check "build: v1 constraints file holds exactly the lock's 9 name==version lines (west + 8 dependencies, NRF-8 TOP 2), BUILD-INFO says so and names its sha256" "$O/BUILD-INFO" eval \
+  '[[ $(wc -l < "$O/pip-constraints.txt") == 9 && $(cat "$O/pip-constraints.txt") == "$LOCKPINS" ]] \
+   && [[ $(cat "$O/pip-constraints.txt") == "$(grep -E "^[^[:space:]#]" "$O/requirements-west.txt" | cut -d" " -f1)" ]] \
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west'"'"'s lock (west==1.4.0 and its dependencies) only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)" "$O/BUILD-INFO"'
 check "build: west from the embedded lock: requirements-west.txt = west_lock(), pip --require-hashes before west init (NRF-6 new finding 3)" "$TMP/b1.log" eval \
   'west_lock | cmp -s - "$O/requirements-west.txt" && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b1.log" \
    && [[ $(grep -n "^pip install --require-hashes" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west init" "$TMP/b1.log" | cut -d: -f1) ]] \
@@ -654,14 +665,18 @@ runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
 check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
 cp "$B/log" "$TMP/b7i.log"
-check "build: a filled pip_constraints() -> appended to west==1.4.0 in /opt/nrf/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
-  '[[ $brc == 0 ]] && [[ $(head -1 "$O/pip-constraints.txt") == west==1.4.0 ]] && grep -qxF "pyelftools==0.32" "$O/pip-constraints.txt" \
+check "build: a filled pip_constraints() -> appended after the lock's 9 lines in /opt/nrf/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
+  '[[ $brc == 0 ]] && [[ $(head -9 "$O/pip-constraints.txt") == "$LOCKPINS" ]] \
+   && [[ $(tail -n +10 "$O/pip-constraints.txt") == "$(printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32")" ]] \
    && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b7i.log" \
    && grep -qF "pip install -c $O/pip-constraints.txt -r $O/ncs/zephyr/scripts/requirements-base.txt" "$TMP/b7i.log" \
-   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west==1.4.0 + pip_constraints()" "$O/BUILD-INFO"'
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west'"'"'s lock (west==1.4.0 and its dependencies) + pip_constraints()" "$O/BUILD-INFO"'
+runbuild "$TMP/b7i2" 'west_lock() { printf "%s\n" "west==1.4.0 \\" "foo>=1.0 \\"; }; WEST_LOCK_SHA256=$(west_lock | sha256sum | cut -d" " -f1)'
+check "build: a lock line that is not 'name==version \\' (cannot go into -c) -> fails before the venv (NRF-8 TOP 2)" "$TMP/b7i2" eval \
+  '[[ $brc != 0 ]] && grep -qF "the west lock has requirement lines that are not" "$TMP/b7i2" && ! grep -q "^pip " "$B/log"'
 runbuild "$TMP/b7j" 'pip_constraints() { printf "%s\n" "# only a comment" ""; }'
-check "build: a pip_constraints() with only comments/blank lines counts as empty -> BUILD-INFO says 'west==1.4.0 only'" "$TMP/b7j" eval \
-  '[[ $brc == 0 ]] && [[ $(head -1 "$O/pip-constraints.txt") == west==1.4.0 ]] && grep -qF ": west==1.4.0 only (pip_constraints() is empty" "$O/BUILD-INFO"'
+check "build: a pip_constraints() with only comments/blank lines counts as empty -> BUILD-INFO says 'lock … only'" "$TMP/b7j" eval \
+  '[[ $brc == 0 ]] && [[ $(head -9 "$O/pip-constraints.txt") == "$LOCKPINS" ]] && grep -qF "and its dependencies) only (pip_constraints() is empty" "$O/BUILD-INFO"'
 runbuild "$TMP/b7k" 'pip_constraints() { printf "%s\n" "West == 1.3.0"; }'
 check "build: pip_constraints() names another west -> fails before the venv (NRF-6 new finding 3)" "$TMP/b7k" eval \
   '[[ $brc != 0 ]] && grep -qF "pip_constraints() names another west than 1.4.0: West == 1.3.0" "$TMP/b7k" && ! grep -q "^pip " "$B/log"'
