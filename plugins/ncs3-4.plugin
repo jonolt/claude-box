@@ -168,6 +168,24 @@
 #                      '--freeze --active-only': it freezes the active projects only (matter
 #                      excluded; the group-filtered ones too, [INFERENCE] from west's "currently
 #                      active"), which is exactly what west update checked out.
+#                      BabbleSim (D-139, host build 2, 2026-12-25-ubuntu-ncs3-4-build-2.log): NCS's
+#                      manifest has the project bsim (repo bsim_west, path tools/bsim) with NO
+#                      groups and an import (path-prefix tools; facts ncs-west.yml:262-267), so the
+#                      group-filter's -babblesim (:44-53) does not drop bsim itself – west update
+#                      cloned it (log :4077) – while the projects bsim imports were not fetched (no
+#                      '=== updating' line below tools/bsim/ among the 51). bsim_west's Makefile is a
+#                      symlink into those (components/common/Makefile) and dangles; setup's image
+#                      check rejected the image for exactly that one link (log :4998). Fix: build()
+#                      deletes only the links in BSIM_KNOWN_DANGLING after west update (exact target,
+#                      only while dangling; count and list in BUILD-INFO), and before BUILD-INFO
+#                      fails on ANY symlink below /opt/ncs3-4 that setup's image check would reject
+#                      (dangling, resolving into /tmp, /home, … or more than 40 hops). bsim stays
+#                      cloned: 'manifest.project-filter -bsim' was NOT chosen – whether west still
+#                      needs an inactive project's checkout to resolve its import (west list, west
+#                      manifest --freeze, Zephyr's module lookup through west) is not in the facts
+#                      ([MEMORY], conf 4). git status in tools/bsim shows the Makefile as deleted.
+#                      Not touched: nrf_hw_models and edtt (zephyr allowlist, facts ncs-west.yml:89,
+#                      105; no dangling link), nrfxlib, hal_nordic, zephyr.
 #   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
 #                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
@@ -278,6 +296,11 @@ SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
 # sha256 of 'west manifest --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g; D-136). Empty
 # in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
 NCS_FREEZE_SHA256=""
+# BabbleSim (D-139): the symlinks below ncs/ that west update leaves dangling and build() deletes,
+# 'PATH-in-ncs=TARGET' (exact readlink text). Only these, only while they dangle. Measured on host build 2
+# (2026-12-25-ubuntu-ncs3-4-build-2.log:4998, setup's only image-check complaint): bsim_west's Makefile
+# points into components/, whose projects NCS's group-filter -babblesim leaves out (see "Layout")
+BSIM_KNOWN_DANGLING=(tools/bsim/Makefile=components/common/Makefile)
 # build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
 # ASSUMPTION (conf 6, [MEMORY]): nrf's two files sit in nrf/scripts/ next to its requirements.txt
 REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt)
@@ -858,6 +881,16 @@ build() {
   projs=$(cd "$P/ncs" && "$P/venv/bin/west" list -f '{name} {path}') || fail "west list in $P/ncs failed"
   ! printf '%s\n' "$projs" | grep -q '^matter ' || fail "west list still names matter as active: project-filter not applied (D-98 e)"
   [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
+  # BabbleSim (D-139): delete only the known dangling links (BSIM_KNOWN_DANGLING), only if each is
+  # still a symlink with exactly that target and still dangles; anything else dangling fails at 6c
+  local -a bsim_rm=()
+  for w in "${BSIM_KNOWN_DANGLING[@]}"; do
+    t=$P/ncs/${w%%=*}
+    if [ -L "$t" ] && [ ! -e "$t" ] && [ "$(readlink -- "$t")" = "${w#*=}" ]; then
+      rm -f -- "$t" || fail "cannot remove the dangling $t"
+      bsim_rm+=("${w%%=*} -> ${w#*=}")
+    fi
+  done
   # the frozen manifest (every ACTIVE project at the SHA it is checked out at), its sha256 against the
   # pin (D-98 g). --active-only (D-136, measured on the first host build): west 1.4.0 refuses a plain
   # --freeze while manifest.project-filter is set; the active projects are the ones west update fetched
@@ -929,6 +962,8 @@ build() {
     if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze sha256 $fsha (= NCS_FREEZE_SHA256)"
     else echo "west-freeze sha256 $fsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
     echo "pip constraints: $pcinfo"
+    echo "bsim dangling symlinks removed (D-139): ${#bsim_rm[@]}"
+    for w in "${bsim_rm[@]}"; do echo "  removed ncs/$w"; done
     echo "--- west manifest --freeze --active-only"
     printf '%s\n' "$freeze"
     echo "--- pip freeze"
