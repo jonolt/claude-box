@@ -1063,11 +1063,13 @@ awk '/^cat > "\$ctx\/box-entry" <<.EOF.$/ { on = 1; next } on && /^EOF$/ { exit 
 check "box-entry: rm/find by absolute path, PATH not changed, exec \"\$@\" kept" "$TMP/box-entry" eval \
   "[[ -s '$TMP/box-entry' ]] && ! grep -vE '^[[:space:]]*#' '$TMP/box-entry' | grep -qE '(^|[;&|] *|then |-exec )(rm|find) ' \
    && ! grep -q 'PATH=' '$TMP/box-entry' && grep -qx 'exec \"\$@\"' '$TMP/box-entry'"
-# start: the last line of the podman run is the image by ID and claude by absolute path
-awk '/^as_claude podman run --rm -it --pull=never/ { on = 1 } on { print } on && !/\\$/ { exit }' "$START" >"$TMP/run"
+# start: the last line of the podman run is the image by ID and claude by absolute path (then only
+# the exit-code capture, W8: '&& session_rc=0 || session_rc=$?')
+awk '/^as_claude podman run --rm -it / { on = 1 } on { print } on && !/\\$/ { exit }' "$START" >"$TMP/run"
+want_run_end='  "$image_id" /usr/local/bin/claude && session_rc=0 || session_rc=$?'
 check "start: podman run ends in \"\$image_id\" /usr/local/bin/claude" "$TMP/run" eval \
-  "[[ -s '$TMP/run' && \$(tail -1 '$TMP/run') == '  \"\$image_id\" /usr/local/bin/claude' ]]"
-check "start: no session run of bare 'claude'" - eval "! grep -qE '\"\\\$image_id\" claude\$' '$START'"
+  '[[ -s $TMP/run && $(tail -1 "$TMP/run") == "$want_run_end" ]]'
+check "start: no session run of bare 'claude'" - eval "! grep -qE '\"\\\$image_id\" claude( |\$)' '$START'"
 
 # ---- 10. T7b: start picks the project's verified plugin image (project_image_entry, plugin_image_use)
 # root_policy is stubbed (the test cannot create root-owned files): RP_BAD names the one path that fails it
