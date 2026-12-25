@@ -97,7 +97,7 @@ check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
 check "pins (v1, D-98 g): NCS_FREEZE_SHA256 empty, pip_constraints() empty; the header says what is NOT pinned" - eval \
   'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" && [[ -z $(source "$TMP/plugin.sh"; pip_constraints) ]] \
-   && grep -qF "What is pinned NOW" "$PLUGIN" && grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "NOT done in v1" "$PLUGIN" \
+   && grep -qF "What is pinned NOW" "$PLUGIN" && grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "NOT done in v1" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
    && ! grep -qF "a moved tag or a replaced release then fails the build" "$PLUGIN"'
 check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT still empty" - eval \
   'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \

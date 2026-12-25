@@ -53,8 +53,9 @@
 #   - ZEPHYR_COMMIT: ncs/zephyr must be at the commit that the manifest's zephyr revision ncs-v3.4.3
 #     (facts ncs-west.yml:64-66) named on 2026-12-24 (facts zephyr-commit.txt:1), pinned since NRF-5
 #     (D-98 a). Checked twice: BEFORE west update against the tag's commit in sdk-zephyr ('git
-#     ls-remote' of 'refs/tags/ncs-v3.4.3*', the exact tag's peeled line; NRF-6 new finding 4, NRF-8 new finding 1), so a moved tag fails before the fetch, and
-#     after it against ncs/zephyr's HEAD;
+#     ls-remote' of 'refs/tags/ncs-v3.4.3*', the exact tag's peeled line; NRF-6 new finding 4,
+#     NRF-8 new finding 1), so a moved tag fails before the fetch, and after it against
+#     ncs/zephyr's HEAD;
 #   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
 #     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
 #     sdk-nrf tag then fails the build too.
@@ -85,7 +86,12 @@
 #               (pip_constraints() empty: PyPI as it resolves at build time, no hashes; the
 #               lock's 9 name==version lines – west 1.4.0 and its 8 dependencies – are held by -c,
 #               so the build requirements cannot move them: a conflict fails pip loudly instead of
-#               replacing a hashed wheel with an unhashed one; NRF-8 TOP 2).
+#               replacing a hashed wheel with an unhashed one; NRF-8 TOP 2); the build backend
+#               pip fetches to build docopt's sdist (setuptools/wheel, in pip's isolated build
+#               env): from PyPI, unhashed, not covered by --require-hashes (NRF-8 TOP 3;
+#               [MEMORY], conf 5). VERIFY BEFORE USE from the host build's pip log: "Installing
+#               build dependencies" and the setuptools/wheel versions it names (the stricter
+#               fix, a hashed setuptools then --no-build-isolation, is not done in v1).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
 #     --freeze' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
 #     build); pip_constraints() = a constraints block (empty in v1; /opt/nrf/pip-constraints.txt is
