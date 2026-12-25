@@ -61,14 +61,23 @@
 #   pinned:     west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
 #               requirements-west.txt, embedded as west_lock(), pip --require-hashes; NRF-6 new
 #               finding 3); the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
-#               (ZEPHYR_COMMIT), and with it zephyr's own west.yml, from which NCS imports its
-#               allowlisted modules (facts ncs-west.yml:69-114); the NCS and Zephyr versions (VERSION
-#               files, checked).
+#               (ZEPHYR_COMMIT), and with it the text of zephyr's own west.yml, from which NCS
+#               imports its allowlisted modules (facts ncs-west.yml:69-114); the NCS and Zephyr
+#               versions (VERSION files, checked).
+#               The allowlisted modules are only as pinned as the revisions that zephyr/west.yml
+#               names for them: a 40-hex SHA is pinned, a tag or branch is not. zephyr/west.yml is
+#               not in the facts bundle. VERIFY BEFORE USE after the first host build:
+#               grep -n 'revision:' ncs/zephyr/west.yml for non-SHA values in the allowlist
+#               (NRF-6 new finding 6; [INFERENCE], conf 5).
 #   NOT pinned: the sdk-nrf commit (NCS_COMMIT empty: the tag as it is now); the NCS manifest
 #               projects whose revision is a tag, not a SHA – mcuboot, mbedtls, oberon-psa-crypto,
 #               trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3), memfault-firmware-sdk (1.47.0)
 #               (facts ncs-west.yml:131,144,148,152,156,260) – a moved tag there goes unnoticed
-#               until NCS_FREEZE_SHA256 is set; the Python packages other than west's lock
+#               until NCS_FREEZE_SHA256 is set; the projects that bsim's import brings (bsim
+#               itself is at a SHA, but it imports its own manifest with path-prefix tools; those
+#               revisions are unknown here, facts ncs-west.yml:262-267; 'west list | grep
+#               "^tools/"' after the host build); any allowlisted zephyr module whose
+#               revision in zephyr/west.yml is not a SHA (see above); the Python packages other than west's lock
 #               (pip_constraints() empty: PyPI as it resolves at build time, no hashes; only
 #               west==1.4.0 is held by -c, so the build requirements cannot move west).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
@@ -113,7 +122,12 @@
 #                      manifest.project-filter -- -matter' before west update. ASSUMPTION (conf 5,
 #                      [MEMORY]): this west supports manifest.project-filter (west >= 1.1) – if not,
 #                      matter is fetched and build() FAILS after the update (modules/lib/matter exists,
-#                      or 'west list' names matter). 'west manifest --freeze' is in BUILD-INFO
+#                      or 'west list' names matter). 'west manifest --freeze' is in BUILD-INFO.
+#                      ASSUMPTION (conf 3, [MEMORY]) VERIFY BEFORE USE: west freezes the manifest
+#                      while projects are inactive or not cloned (project-filter -matter; the
+#                      group-filtered dragoon, find-my, nrf-802154, …). If it refuses, build() FAILS
+#                      at the freeze step after the whole fetch – the first host build decides
+#                      (NRF-6 new finding 5).
 #   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
 #                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
@@ -179,6 +193,11 @@
 #     --cmake-only, which produces no image – it ends rc 0 with a note when no zephyr.uf2 exists
 #     (a zephyr.uf2 that does exist is still checked). NRF_UF2_BASE=off skips the check (e.g. an
 #     MCUboot image, or a build with CONFIG_BUILD_OUTPUT_UF2 off).
+#   The guard prevents accidents, not intent. Gaps (NRF-6 new finding 8; see also ncs-env below):
+#     after one checked build, a bare 'ninja -C build' (Debian's ninja on PATH, the toolchain in
+#     the CMake cache) rebuilds – and re-runs cmake on a prj.conf change – with no UF2 check; so
+#     do 'ncs-env sh -c …', 'python3 -m west' and a Makefile generator. Rebuild with west-ncs
+#     build before copying a .uf2 to the board.
 #
 # Devices: none needed to build. Logs: start the session with --serial on a USB-UART bridge
 #   (like the ESP board's CP2102N), e.g. the XIAO's UART pins on a CP210x/FTDI cable with a USB
@@ -407,7 +426,8 @@ EOF
 # command word skipped, -z/--zephyr-base with its value), ninja, and cmake --build – exit 4 with a
 # pointer to west-ncs; and west's device commands flash, debug, debugserver, attach, rtt – exit 4,
 # build only (NRF-6 new finding 2). Not caught: the same commands hidden in
-# a shell (ncs-env sh -c 'west build'), 'python3 -m west', make with a Makefile generator.
+# a shell (ncs-env sh -c 'west build'), 'python3 -m west', make with a Makefile generator, and a
+# bare 'ninja -C build' outside ncs-env (Debian's ninja; NRF-6 new finding 8).
 ncs_env_run() {
   cat <<'EOF'
 [ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }

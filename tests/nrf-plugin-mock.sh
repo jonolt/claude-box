@@ -17,8 +17,12 @@
 #  The functions under test come from the plugin file itself (sourced up to its 'case' dispatch,
 #  never copied here); only build() and verify() get their scratch paths rewritten.
 #  NOT covered: the real downloads, west, pip, the real compilers and Zephyr build (host build),
-#  whether the recalled URLs, west options (project-filter, -t, --cmake-only), the SDK tarball
-#  layout and env variables are right.
+#  whether the recalled URLs, west behaviour (project-filter, the build folder without -d, -t,
+#  --cmake-only, --freeze with inactive projects, ls-remote's peeled line), the hashed west
+#  install on this Python, the SDK tarball layout and env variables are right. verify() checks the
+#  no-'-d' path and 'build -h' against the real west on the host build.
+#  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
+#  zephyr/scripts/requirements-west.txt.
 # =============================================================================
 set -uo pipefail
 
@@ -71,6 +75,10 @@ check "header text: build only / no flash wrapper, SWD rule, --recover, offline 
   'grep -qF "BUILD ONLY" "$PLUGIN" && grep -qF "no flash wrapper" "$PLUGIN" && grep -qF "NEVER flash over SWD" "$PLUGIN" \
    && grep -qF -- "--recover" "$PLUGIN" && grep -qF "'"'"'west-ncs update'"'"' (and west init, pip install) needs the network" "$PLUGIN" \
    && grep -qF "chosen by Gibbs (D-92), NOT by the project" "$PLUGIN"'
+check "header text (NRF-6 new findings 5, 6, 7, 8): allowlist pins only as strong as zephyr/west.yml, bsim import not pinned, no PIP_CONSTRAINTS name, ninja -C build gap, --freeze ASSUMPTION" - eval \
+  'grep -qF "The allowlisted modules are only as pinned as the revisions that zephyr/west.yml" "$PLUGIN" && grep -qF "the projects that bsim'"'"'s import brings" "$PLUGIN" \
+   && ! grep -qF PIP_CONSTRAINTS "$PLUGIN" && [[ $(grep -c "bare '"'"'ninja -C build'"'"'" "$PLUGIN") == 2 ]] \
+   && grep -qF "west freezes the manifest" "$PLUGIN" && grep -qF "the first host build decides" "$PLUGIN"'
 check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
   'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
    && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
