@@ -152,6 +152,12 @@ Test the notes start prints when `/inbox` is not mounted: `bash tests/inbox-mock
 (`ls -A <inbox>/.`, which needs read and search), not with `test -r`/`-x`: coreutils' `test`
 reported an ACL-only folder as unreadable although `claude` could list it.
 
+**Files you move into the inbox may be unreadable in the box.** Setup's default ACL on the inbox
+only covers files *created* there. A file moved in (`mv`, or a browser saving to another folder
+first and moving it) keeps its own mode and gets no ACL entry for `claude` – e.g. a `640` zip shows
+in `/inbox` but cannot be read. Copy files in (`cp`, which creates a new file and gets the default
+ACL), or grant read afterwards: `setfacl -m u:claude:r <file>`.
+
 **Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
 `/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
 passthrough notices, `--serial: … is not connected – skipped`), it says how many and waits for
@@ -375,6 +381,25 @@ Open: all projects, plugin or not, share the one `claude-box-home` volume. It is
 first session of a batch and never with `--recover`, so overlapping plugin and base sessions share
 one live home. Whether plugin projects get their own home – and re-gating M2 (plugin trust) with
 that decision – is not decided yet.
+
+## Session end and crashes
+
+When the session ends, start resets the terminal (mouse tracking, bracketed paste, alternate
+screen, hidden cursor – a crashed TUI leaves them on, so mouse moves print as `35;52;64M…`),
+restores the tab title, cleans up, and prints one last line with the container's exit code:
+`Session ended: exit N`. Start itself exits with that code. Known codes:
+
+- `exit 139` (SIGSEGV – Claude Code crashed). Before closing the tab, scroll up and save the
+  terminal output (the scrollback): the crash text is only there. Restart with
+  `claude-box-start --recover [PROJECT]`, which keeps the home volume and its transcripts instead
+  of wiping it. Then check the host: `journalctl -k -b 0 | grep -iE 'segfault|traps|oom'` (kernel
+  side) and `journalctl _UID=$(id -u claude) PODMAN_EXIT_CODE=139` (which sessions died, when).
+- `exit 137` (SIGKILL – the 4g memory limit, or the container was killed).
+- `exit 0`: normal end.
+
+The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps
+orphaned child processes. Without it PID 1 was `claude` itself, which does not reap them; zombies
+piled up to the 512-process limit and forks failed (2026-12-25, a suspected cause of the 139 crashes).
 
 ## Known gaps
 
