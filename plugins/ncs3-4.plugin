@@ -61,10 +61,17 @@
 #     (D-98 a). Checked twice: BEFORE west update against the tag's commit in sdk-zephyr ('git
 #     ls-remote' of 'refs/tags/ncs-v3.4.3*', the exact tag's peeled line; NRF-6 new finding 4,
 #     NRF-8 new finding 1), so a moved tag fails before the fetch, and after it against
-#     ncs/zephyr's HEAD;
+#     ncs/zephyr's HEAD. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the check before
+#     west update passed on real git – the build went on to west update (its '=== updating
+#     zephyr' lines) with ZEPHYR_COMMIT set, so ls-remote gave ZEPHYR_COMMIT for the exact tag:
+#     its peeled '^{}' line (or the tag is lightweight – the log cannot tell which, the check
+#     prints nothing itself); either way the assumption at the check holds on real git;
 #   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
 #     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
-#     sdk-nrf tag then fails the build too.
+#     sdk-nrf tag then fails the build too. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log, which
+#     stopped before BUILD-INFO): west init's "Note: switching to
+#     '6df3695c42f7e3d0ae1d1a2632b3754c49e934f8'" for v3.4.3 – recorded here only, NOT pinned yet:
+#     the pin is taken from BUILD-INFO line 1 after a full build;
 #   The asset names match the facts bundle's sha256.sum (:43, :154); the release URL pattern is
 #   recalled, not checked (no github in the box): a wrong one fails the download loudly.
 #
@@ -95,9 +102,12 @@
 #               replacing a hashed wheel with an unhashed one; NRF-8 TOP 2); the build backend
 #               pip fetches to build docopt's sdist (setuptools/wheel, in pip's isolated build
 #               env): from PyPI, unhashed, not covered by --require-hashes (NRF-8 TOP 3;
-#               [MEMORY], conf 5). VERIFY BEFORE USE from the host build's pip log: "Installing
-#               build dependencies" and the setuptools/wheel versions it names (the stricter
-#               fix, a hashed setuptools then --no-build-isolation, is not done in v1).
+#               [MEMORY], conf 5). MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log): docopt's
+#               sdist was built that way ("Downloading docopt-0.6.2.tar.gz", "Installing build
+#               dependencies: … done", "Successfully built docopt"). Still VERIFY BEFORE USE:
+#               the setuptools/wheel VERSIONS – pip does not print them without -v, so the
+#               log does not name them (the stricter fix, a hashed setuptools then
+#               --no-build-isolation, is not done in v1).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
 #     --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
 #     build); pip_constraints() = a constraints block (empty in v1; /opt/ncs3-4/pip-constraints.txt is
@@ -107,12 +117,16 @@
 #     '--- pip freeze' lines -> pip_constraints(), then bump @version. Hashes (pip
 #     --require-hashes) for the requirements beyond west's lock only later, if pip accepts them
 #     for this set: NOT done in v1.
-#   ASSUMPTION (conf 5, [MEMORY]) VERIFY BEFORE USE: zephyr's west lock was compiled
-#     '--universal --python-version 3.12' (facts requirements-west.txt:2) and the image's Debian
-#     python3 may be newer; its hashes are taken to cover the wheels pip picks there, and docopt
-#     0.6.2 (one hash, :7-8) to build from its sdist in pip's isolated build env. If not, the
-#     hashed install fails LOUDLY in build() before west init, naming the Python version (BUILD-INFO
-#     'python' records it on success); then pin west==1.4.0 without hashes or a matching python.
+#   zephyr's west lock was compiled '--universal --python-version 3.12' (facts
+#     requirements-west.txt:2) and the image's Debian python3 is newer. MEASURED (first host
+#     build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the hashed install of the lock's 9 lines worked on the image's
+#     Python – pip took the pyyaml-6.0.3-cp313-cp313-manylinux… wheel (so Python 3.13,
+#     [INFERENCE] from the wheel tag), built docopt 0.6.2 from its sdist, and ended "Successfully
+#     installed colorama-0.4.6 docopt-0.6.2 packaging-26.0 pykwalify-1.8.0
+#     python-dateutil-2.9.0.post0 pyyaml-6.0.3 ruamel-yaml-0.19.1 six-1.17.0 west-1.4.0". Should a
+#     later image's Python fall outside the lock's hashes, the hashed install fails LOUDLY in
+#     build() before west init, naming the Python version (BUILD-INFO 'python' records it on
+#     success); then pin west==1.4.0 without hashes or a matching python.
 #
 # Layout (everything below /opt/ncs3-4, read-only in the image):
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
@@ -137,10 +151,13 @@
 #                      ncs-west.yml:44-53, left untouched), minus matter (NRF-5, finding 7, D-98 e):
 #                      sdk-connectedhomeip with its submodules has no group, so the group-filter
 #                      fetches it (facts ncs-west.yml:161-174); build() sets 'west config
-#                      manifest.project-filter -- -matter' before west update. ASSUMPTION (conf 5,
-#                      [MEMORY]): this west supports manifest.project-filter (west >= 1.1) – if not,
-#                      matter is fetched and build() FAILS after the update (modules/lib/matter exists,
-#                      or 'west list' names matter). 'west manifest --freeze --active-only' is in
+#                      manifest.project-filter -- -matter' before west update. MEASURED (first
+#                      host build, 2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): west took the filter
+#                      – west update fetched 51 projects, none of them matter (no '=== updating
+#                      matter' line), and build()'s two matter checks after the update passed (it
+#                      reached the freeze step). If a west ignores it, matter is fetched and build()
+#                      FAILS after the update (modules/lib/matter exists, or 'west list' names
+#                      matter). 'west manifest --freeze --active-only' is in
 #                      BUILD-INFO. MEASURED on the first host build (D-136; host log
 #                      2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): plain 'west manifest
 #                      --freeze' is REFUSED while manifest.project-filter is set ("FATAL ERROR:
@@ -820,8 +837,10 @@ build() {
   # to now (the peeled '^{}' line of an annotated tag, else the tag's own line). One glob pattern
   # 'refs/tags/REV*' (NRF-8 new finding 1): it matches the tag and its '^{}' line whether git
   # matches patterns against the peeled names or not; extra refs it catches (ncs-v3.4.30, …) are
-  # dropped by the exact-match filter. ASSUMPTION (conf 6, [MEMORY]): ls-remote lists the peeled
-  # line of an annotated tag under this pattern; if not, the tag object's id != ZEPHYR_COMMIT and
+  # dropped by the exact-match filter. ls-remote lists the peeled line of an annotated tag under
+  # this pattern: MEASURED on the first host build (2026-12-25-ubuntu-ncs3-4-build-1.log: this
+  # check passed and west update ran; the log cannot tell a peeled line from a lightweight tag,
+  # both give the commit). Were the peeled line not listed, the tag object's id != ZEPHYR_COMMIT and
   # the build fails loudly (fail-safe), as it does when neither line comes back
   if [ -n "$ZEPHYR_COMMIT" ]; then
     t=$(git ls-remote "$ZEPHYR_URL" "refs/tags/$ZEPHYR_REV*") \
