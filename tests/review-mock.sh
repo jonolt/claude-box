@@ -183,7 +183,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check as root that no project line maps them, then remove by hand: sudo rm -- /etc/claude-box/plugins/hello.plugin (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "setup + plugin: plugin installed BEFORE the one full setup run (no extra --plugins-only), a rollback line" setup-plug <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -208,7 +208,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'esp-idf' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup && { command grep -Eq -- '^[^#]*[[:space:]:](esp-idf)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
+  <G>sudo claude-box-setup && { command grep -Eq -- '^[^#]*[[:space:]:](esp-idf)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf; check as root that no project line maps them, then remove by hand: sudo rm -- /etc/claude-box/plugins/esp-idf.plugin (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin        # setup changed: rebuilds the image and the plugin images
 EOF
 expect "two deleted plugins: one setup && rm command naming both files" gone2 <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -222,7 +222,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](esp-idf|hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](esp-idf|hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: esp-idf hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: esp-idf hello; check as root that no project line maps them, then remove by hand: sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/esp-idf.plugin /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 expect "rename (delete + add, no rename detection): the new name gets a map hint, the old one the guarded rm" rename <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -238,7 +238,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the
   #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no
   #   project line still maps 'hello' the installed file is removed (one command, joined by &&):
-  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check the mapping as root, then paste this line again' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
+  <G>sudo claude-box-setup --plugins-only && { command grep -Eq -- '^[^#]*[[:space:]:](hello)([[:space:]]|$)' /etc/claude-box/project-plugins; case $? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check as root that no project line maps them, then remove by hand: sudo rm -- /etc/claude-box/plugins/hello.plugin (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' >&2 ;; esac; } && sudo rm -- /etc/claude-box/plugins/hello.plugin        # plugin files changed: rebuilds the plugin images
 EOF
 
 expect "setup only: unchanged from before (install, cmp, setup)" setup-only <<'EOF'
@@ -422,7 +422,7 @@ check "a: 25 valid NEW host scripts: 20 shown with install + cmp, then '… and 
 g25_ok() {
   local f=$TMP/gone25.out
   [[ $(grep -c '^  # plugins/g[0-9]*\.plugin is deleted by this change' "$f") == 20 ]] \
-    && [[ $(grep 'sudo rm --' "$f" | grep -o '/etc/claude-box/plugins/g[0-9]*\.plugin' | wc -l) == 20 ]] \
+    && [[ $(grep '&& sudo rm --' "$f" | sed 's/.*&& sudo rm --//' | grep -o '/etc/claude-box/plugins/g[0-9]*\.plugin' | wc -l) == 20 ]] \
     && ! grep -q 'g2[1-5]' "$f" \
     && ! grep 'sudo rm --' "$f" | grep -q 'gl\.plugin' \
     && grep -qxF '  # plugins/gl.plugin (deleted) was no regular file before this change – never installable, nothing to remove' "$f" \
@@ -617,9 +617,9 @@ map_case() {
     no) check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'still mapped – unmap first' printed" "$log" \
       eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' && ! grep -q '^sudo rm' '$log' \
             && grep -qF '✗ still mapped in /etc/claude-box/project-plugins: hello – unmap first' '$run'" ;;
-    keep) check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'cannot read … – kept: hello' printed" "$log" \
+    keep) check "a2: deleted plugin, mapping $n: setup runs, rm NOT reached, 'cannot read … – kept: hello' with the manual remedy (check as root, sudo rm by hand, or chmod 644)" "$log" \
       eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' && ! grep -q '^sudo rm' '$log' \
-            && grep -qF '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello;' '$run'" ;;
+            && grep -qxF '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: hello; check as root that no project line maps them, then remove by hand: sudo rm -- /etc/claude-box/plugins/hello.plugin (or make the mapping readable, sudo chmod 644 /etc/claude-box/project-plugins, and paste this line again)' '$run'" ;;
     yes) check "a2: deleted plugin, mapping $n: setup runs, then the rm of the installed file" "$log" \
       eval "grep -qxF 'sudo claude-box-setup --plugins-only' '$log' \
             && grep -qxF 'sudo rm -- /etc/claude-box/plugins/hello.plugin' '$log' && ! grep -qF '✗' '$run'" ;;

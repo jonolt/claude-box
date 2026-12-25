@@ -100,7 +100,9 @@ non-comment line still maps the name (`command grep`, no sudo – a failed sudo 
 read as "not mapped", and an alias or shell function named grep is skipped; setup creates the file root-owned, mode 644), then
 `sudo rm -- /etc/claude-box/plugins/<name>.plugin` – the file goes only if setup succeeded AND
 the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
-missing mapping file also keeps it: `✗ cannot read … – kept`). A deleted plugin or
+missing mapping file also keeps it: `✗ cannot read … – kept`, with the manual remedy: check as root
+that no project line maps it, then `sudo rm -- <file>` by hand, or make the mapping 644 and paste the
+line again). A deleted plugin or
 script that was a symlink or submodule entry was never installable: only a `#` note. A changed
 `claude-box-team` gets a note: teams built before keep the
 old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
