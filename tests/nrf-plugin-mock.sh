@@ -822,6 +822,8 @@ check "verify: the no-'-d' path (NRF-6 new finding 1): fresh folder -> build/zep
   'grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
    && grep -qF "work/nd/build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
    && grep -qxF "nrf verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target" "$TMP/v1"'
+check "verify: one timestamp line per step (start, 1, 2, 2b, 2b incremental, 3, end; NRF-8 new finding 6)" "$TMP/v1" eval \
+  '[[ $(grep -cE "^nrf verify: step (start|1 track 1|2 zb1|2b nd|2b nd incremental|3 zb2|end) [0-9]{2}:[0-9]{2}:[0-9]{2}Z$" "$TMP/v1") == 7 ]]'
 runverify "$TMP/v1b" FAKE_ND=elsewhere
 check "verify: a west that builds into another folder without -d -> wrapper exit 4, verify fails naming the no-'-d' build" "$TMP/v1b" eval \
   '[[ $vrc != 0 ]] && grep -qF "no zephyr.uf2 below build was checked" "$TMP/v1b" && grep -qF "west-ncs build without -d in a fresh folder: rc 4" "$TMP/v1b"'

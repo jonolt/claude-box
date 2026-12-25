@@ -931,9 +931,15 @@ judge_default() {
   esac
 }
 
+# verify's run time (NRF-8 new finding 6): 3 Zephyr builds from scratch (zb1 --no-sysbuild, nd
+# without -d, zb2 default/sysbuild) + 1 incremental (inside nd/build), plus track 1's make, all
+# under setup's VERIFY_TIMEOUT (1800 s, claude-box-setup:126). The duration is UNMEASURED until the
+# first host verify ([INFERENCE]: minutes, not tens of minutes); each step logs a 'nrf verify: step
+# … HH:MM:SSZ' line so that verify's log gives it.
 verify() {
   # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
   local rc out u checks=""
+  echo "nrf verify: step start $(date -u +%TZ)"
   if curl -fsS --max-time 5 https://github.com >/dev/null 2>&1; then fail "verify: network reachable – the offline checks below would prove nothing"; fi
   arm-none-eabi-gcc --version | head -1
   make --version | head -1
@@ -947,12 +953,14 @@ verify() {
   [[ $(head -1 "$P/BUILD-INFO") == "nrf $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
   git -C "$P/ncs/zephyr" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/zephyr (safe.directory?)"
   git -C "$P/ncs/nrf" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/nrf (safe.directory?)"
+  echo "nrf verify: step 1 track 1 $(date -u +%TZ)"
   # 1. track 1: the project's flags, UF2 at 0x27000, SP = top of the RAM region
   cp -r --no-preserve=mode "$P/selftest-bare" /work/bare
   make -C /work/bare
   uf2_check /work/bare/build/selftest.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" "$RAM_TOP" || fail "track 1: UF2 check failed"
   rm -rf /work/bare
   # 2. track 2 offline from outside the workspace (west finds it by ZEPHYR_BASE), --no-sysbuild: hard
+  echo "nrf verify: step 2 zb1 $(date -u +%TZ)"
   cp -r --no-preserve=mode "$P/selftest-zephyr" /work/zs
   ( cd /work && west-ncs list >/dev/null ) || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
   ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs ) || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
@@ -964,12 +972,14 @@ verify() {
   # folder without -d must check build/zephyr/zephyr.uf2; 'west-ncs build' inside that build
   # folder must check ./zephyr/zephyr.uf2 and nothing else; 'west-ncs build -h' must list
   # --cmake-only and --target. The wrapper's own check runs here whatever NRF_UF2_* say (env -u)
+  echo "nrf verify: step 2b nd $(date -u +%TZ)"
   mkdir -p /work/nd
   rc=0; out=$(cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1) || rc=$?
   printf '%s\n' "$out"
   [ "$rc" = 0 ] || fail "track 2: west-ncs build without -d in a fresh folder: rc $rc, expected 0 (build folder logic vs this west?)"
   grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2" <<<"$out" || fail "track 2: west-ncs build without -d did not check build/zephyr/zephyr.uf2"
   uf2_check /work/nd/build/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check of the build without -d failed"
+  echo "nrf verify: step 2b nd incremental $(date -u +%TZ)"
   rc=0; out=$(cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1) || rc=$?
   printf '%s\n' "$out"
   [ "$rc" = 0 ] || fail "track 2: 'west-ncs build' inside the build folder: rc $rc, expected 0"
@@ -982,6 +992,7 @@ verify() {
   rm -rf /work/nd
   # 3. the default build (NCS: sysbuild, Partition Manager with xiao_ble's pm_static.yml): hard as
   # well since NRF-5 (finding 4, D-98 d) – it must build and every zephyr.uf2 must pass
+  echo "nrf verify: step 3 zb2 $(date -u +%TZ)"
   rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
   while IFS= read -r -d '' u; do
     if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END"; then checks+=" ok"; else checks+=" bad"; fi
@@ -989,6 +1000,7 @@ verify() {
   out=$(judge_default "$rc" "$checks") || fail "track 2: default (sysbuild) build: $out"
   echo "nrf verify: default build: $out"
   rm -rf /work/zs /work/zb2
+  echo "nrf verify: step end $(date -u +%TZ)"
 }
 
 case "${1-}" in
