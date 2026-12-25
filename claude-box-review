@@ -353,7 +353,7 @@ install_hints() {
     # during the long setup run before it – and that 1 would read as "not mapped". Plain grep has
     # only its own status. 'command grep' (G5 RT2 Franks@opus.3): the check runs in YOUR interactive
     # shell, where an alias or a function named grep (a wrapper that returns 1) would stand in for
-    # grep – 'command' skips both. Documented residual, accepted (G5 RT3 Franks@opus.3a): 'command'
+    # grep – 'command' skips both. Documented residual (not accepted by the user; on the fix list) (G5 RT3 Franks@opus.3a, D-124): 'command'
     # is a builtin, but bash expands an alias and finds a function before a builtin, so one NAMED
     # 'command' in your shell would still stand in for it (the mock's own stub shows this); '\command' would stop only an alias.
     # Readable as you: setup creates the file root:root 644
