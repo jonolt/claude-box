@@ -55,7 +55,18 @@
 # Layout (everything below /opt/nrf, read-only in the image):
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
 #                      registered in ~/.cmake/packages (setup.sh -c would write into the build HOME,
-#                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead
+#                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead.
+#                      Toolchain folder (NRF-5, finding 5, D-98 c): derived from the asset name. SDK
+#                      1.0.1 names it toolchain_gnu_linux-<arch>_arm-zephyr-eabi.tar.xz (facts
+#                      sha256.sum:43), next to bundles named _minimal/_gnu/_llvm (:152-154): the
+#                      word after 'toolchain_' (gnu) is taken as a subfolder, so the toolchain must end
+#                      up as zephyr-sdk-<ver>/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc. ASSUMPTION
+#                      (conf 5, [INFERENCE] from the names; the tarball's content is not in the facts
+#                      bundle): build() reads the tarball's top folder – 'gnu/' is unpacked at the SDK
+#                      root, 'arm-zephyr-eabi/' into gnu/, anything else fails. Whether Zephyr's cmake
+#                      finds it there is then settled in build(): it builds selftest-zephyr once
+#                      (--no-sysbuild, into /tmp/dl, discarded) and fails if that build or its UF2 check
+#                      fails, instead of the first failure showing up in verify.
 #   ncs/               west workspace at v3.4.3. 'west init -m sdk-nrf --mr v3.4.3' clones the
 #                      manifest repo ncs/nrf in full (history and tags; ASSUMPTION, recalled: init
 #                      has no depth option). Only 'west update --narrow --fetch-opt=--depth=1' is
@@ -475,7 +486,7 @@ EOF
 
 build() {
   export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops
   # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
   mkdir -p "$P/bin" /tmp/dl
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -496,10 +507,20 @@ build() {
   done
   tar -xf "/tmp/dl/${min#* }" -C "$P"
   [ -d "$SDK_DIR" ] || fail "${min#* } did not unpack to $SDK_DIR (found: $(ls "$P" | tr '\n' ' '))"
-  tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR"
+  # the toolchain's folder from its asset name (D-98 c): toolchain_<kind>_linux-… -> $SDK_DIR/<kind>
+  kind=${tc#* }; kind=${kind#toolchain_}; kind=${kind%%_linux-*}
+  [[ $kind =~ ^[a-z0-9]+$ ]] && [[ ${tc#* } == toolchain_"$kind"_linux-* ]] || kind=""
+  tops=$(tar -tf "/tmp/dl/${tc#* }" | sed -e 's#^\./##' | cut -d/ -f1 | grep -v '^$' | sort -u | tr '\n' ' ')
+  if [ -n "$kind" ] && [ "$tops" = "$kind " ]; then
+    tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR"
+  elif [ "$tops" = "arm-zephyr-eabi " ]; then
+    mkdir -p "$SDK_DIR${kind:+/$kind}"; tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR${kind:+/$kind}"
+  else
+    fail "${tc#* }: top folder(s) '${tops% }', expected '${kind:+$kind/ or }arm-zephyr-eabi/' – SDK layout not as derived from the asset name (D-98 c)"
+  fi
   rm -f /tmp/dl/*.tar.xz
-  gcc=$(find "$SDK_DIR" -path '*/bin/arm-zephyr-eabi-gcc' \( -type f -o -type l \))
-  [ -n "$gcc" ] && [ "$(printf '%s\n' "$gcc" | wc -l)" = 1 ] || fail "no unique bin/arm-zephyr-eabi-gcc below $SDK_DIR: ${gcc:-none}"
+  gcc=$SDK_DIR${kind:+/$kind}/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc
+  [ -x "$gcc" ] || fail "no $gcc after unpacking ${tc#* } (found: $(find "$SDK_DIR" -name arm-zephyr-eabi-gcc | tr '\n' ' '))"
   TC_BIN=$(dirname "$gcc")
   if [ -f "$SDK_DIR/sdk_version" ]; then
     v=$(tr -d '[:space:]' < "$SDK_DIR/sdk_version")
@@ -555,6 +576,13 @@ build() {
   { echo '#!/bin/bash'; echo 'set -e'; ncs_env; west_ncs_run; } > "$P/bin/west-ncs"
   { echo '#!/bin/bash'; echo 'set -e'; ncs_env; ncs_env_run; } > "$P/bin/ncs-env"
   chmod 755 "$P/bin/west-ncs" "$P/bin/ncs-env"
+
+  # 6b. one throwaway track-2 build (D-98 c): fails here, not first in verify, if Zephyr's cmake
+  # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after
+  ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) \
+    || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
+  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" || fail "the build-time selftest's UF2 check failed"
+  rm -rf /tmp/dl/zb
 
   # 7. BUILD-INFO
   {

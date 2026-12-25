@@ -284,6 +284,29 @@ check "sum_pick: two candidates -> status 1, both named" "$TMP/sp" eval \
   '! sum_pick "$TMP/sum" linux-x86_64 arm-zephyr-eabi 2>"$TMP/sp" && grep -qF "has 2" "$TMP/sp" && grep -qF toolchain_gnu_linux "$TMP/sp"'
 printf '%s\n' "nothex  zephyr-sdk_linux-x86_64_minimal.tar.xz" >"$TMP/sum2"; printf '%s\n' "$A  ../x_linux-x86_64_minimal.tar.xz" >"$TMP/sum3"
 check "sum_pick: a non-hex hash or a name with / -> status 1" - eval '! sum_pick "$TMP/sum2" linux-x86_64 minimal 2>/dev/null && ! sum_pick "$TMP/sum3" linux-x86_64 minimal 2>/dev/null'
+# the linux lines of sdk-ng v1.0.1's sha256.sum as fetched by the user (facts bundle D-97, sha256.sum:2,8,40-50,146,152-154)
+cat >"$TMP/sum-facts" <<'EOF'
+4d90f2d9a42802bc76bfaacd2bb52e6c30a046a425148e1ed1a7311cb66bde60  hosttools_linux-x86_64.tar.xz
+b9805b691f2f0a8926c92694cae378d05ba07b76abca745e216fcc52753cc4d6  toolchain_gnu_linux-aarch64_arm-zephyr-eabi.tar.xz
+01c0cfe1daaab2d2a0f71165f11a066d983ef97e51c4a3753186afa6ae55c24b  toolchain_gnu_linux-x86_64_aarch64-zephyr-elf.tar.xz
+3b2c499772a6a56d8e72fda4db35d3f3443a75f287968fcf6e80657f3b4f48ca  toolchain_gnu_linux-x86_64_arc-zephyr-elf.tar.xz
+e5247c0b9bc741782be373a6e60d2f7d81bced8ce0d68cc65c1e7e161e5cf05e  toolchain_gnu_linux-x86_64_arc64-zephyr-elf.tar.xz
+21b85981cb5a1818d9bc53d82af80f208946ec038b982ff1907287572ed3a634  toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz
+b7d09ab56ad141f43c0b9b835e1449ce4d0afeb645ec2d93a77bfaa30b30f48b  toolchain_gnu_linux-x86_64_microblazeel-zephyr-elf.tar.xz
+6b0ee0f71bd1f2fd15d91950fced546b9542ba81dbcceff1456530ab95dac0bc  toolchain_gnu_linux-x86_64_mips-zephyr-elf.tar.xz
+b64ab85519bd53a08f87811040267883dba94ea59ca7b9b8f622ac43729cd2ea  toolchain_gnu_linux-x86_64_or1k-zephyr-elf.tar.xz
+01750834c471fbdb335c1b8b8aee17010a1968938957db85640c366235771a38  toolchain_gnu_linux-x86_64_riscv64-zephyr-elf.tar.xz
+d3200cde7ab547094024900a6d289a62f0be05958d89131704d03e3e9499112d  toolchain_gnu_linux-x86_64_rx-zephyr-elf.tar.xz
+d11759fbe6accf4106601c79864270494ab6b1e6539fd29e8223e8e124fa609e  toolchain_gnu_linux-x86_64_sparc-zephyr-elf.tar.xz
+960fd8d8690ce130b141736e494a7bae7da1f96956f8da405de66429670b62e9  toolchain_gnu_linux-x86_64_x86_64-zephyr-elf.tar.xz
+6de38597ccab887a9e602db068d1bea374f9bb5a8243d7386722553667ec175c  toolchain_llvm_linux-x86_64.tar.xz
+37a8c5b5569c2b482d39099c65fe3ddac4e43524996c731907e1e9f5818cbba7  zephyr-sdk-1.0.1_linux-x86_64_gnu.tar.xz
+13b96230c90025105ec9bdc914b1ccb6c4b319f68a44518ec4e86ef293f3dce8  zephyr-sdk-1.0.1_linux-x86_64_llvm.tar.xz
+ca9bc0ff66fafca1dac9d592a36d953cf16d096a9d09b1c0357f021cf9f6a7eb  zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz
+EOF
+check "sum_pick on the real v1.0.1 names (facts sha256.sum): x86_64 minimal bundle and toolchain_gnu_…_arm-zephyr-eabi, each unique" - eval \
+  '[[ $(sum_pick "$TMP/sum-facts" linux-x86_64 minimal) == "ca9bc0ff66fafca1dac9d592a36d953cf16d096a9d09b1c0357f021cf9f6a7eb zephyr-sdk-1.0.1_linux-x86_64_minimal.tar.xz" \
+     && $(sum_pick "$TMP/sum-facts" linux-x86_64 arm-zephyr-eabi) == "21b85981cb5a1818d9bc53d82af80f208946ec038b982ff1907287572ed3a634 toolchain_gnu_linux-x86_64_arm-zephyr-eabi.tar.xz" ]]'
 printf '%s\n' 'VERSION_MAJOR = 4' 'VERSION_MINOR = 4' 'PATCHLEVEL = 99' 'VERSION_TWEAK = 0' 'EXTRAVERSION =' >"$TMP/V"
 printf '%s\n' 'VERSION_MAJOR = 4' 'PATCHLEVEL = 1' >"$TMP/V2"
 printf '%s\n' 'VERSION_MAJOR = 3' 'VERSION_MINOR = 4' 'PATCHLEVEL = 3' 'VERSION_TWEAK = 0' 'EXTRAVERSION =' 'VERSION_METADATA = lts' >"$TMP/NV"
@@ -299,13 +322,19 @@ check "judge_default: 0 with no zephyr.uf2 fail (the wrapper must exit 4); 4 wit
 # ---- 4. build() against fakes
 B=$TMP/fb; mkdir -p "$B" "$TMP/rel"; ARCH=$(uname -m)
 # a fake SDK release: minimal bundle (gzip content, .tar.xz name – GNU tar detects it) + toolchain
-mkrel() {  # mkrel [SDKVERFILE] – (re)write the release in $TMP/rel
-  local s=$TMP/relsrc; rm -rf "$s" "$TMP/rel"/*; mkdir -p "$s/m/zephyr-sdk-1.0.1/cmake" "$s/t/arm-zephyr-eabi/bin"
+# the toolchain asset as SDK 1.0.1 names it (facts sha256.sum:43, D-98 c); its content is faked
+TCN=toolchain_gnu_linux-${ARCH}_arm-zephyr-eabi.tar.xz
+# mkrel [SDKVERFILE] [LAYOUT] [TCNAME] – (re)write the release in $TMP/rel. LAYOUT: the toolchain
+# tarball's top folder: plain (arm-zephyr-eabi/, default), gnu (gnu/arm-zephyr-eabi/), odd (x/arm-zephyr-eabi/)
+mkrel() {
+  local s=$TMP/relsrc t=${3:-$TCN} top; rm -rf "$s" "$TMP/rel"/*; mkdir -p "$s/m/zephyr-sdk-1.0.1/cmake"
+  case ${2:-plain} in plain) top=$s/t ;; gnu) top=$s/t/gnu ;; odd) top=$s/t/x ;; esac
+  mkdir -p "$top/arm-zephyr-eabi/bin"
   echo "${1:-1.0.1}" >"$s/m/zephyr-sdk-1.0.1/sdk_version"; : >"$s/m/zephyr-sdk-1.0.1/cmake/Zephyr-sdkConfig.cmake"
-  printf '#!/bin/sh\necho "arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1) 14.3.0"\n' >"$s/t/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
-  chmod 755 "$s/t/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
+  printf '#!/bin/sh\necho "arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1) 14.3.0"\n' >"$top/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
+  chmod 755 "$top/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc"
   tar -czf "$TMP/rel/zephyr-sdk-1.0.1_linux-${ARCH}_minimal.tar.xz" -C "$s/m" .
-  tar -czf "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" -C "$s/t" .
+  tar -czf "$TMP/rel/$t" -C "$s/t" .
   echo junk >"$TMP/rel/toolchain_windows-x86_64_arm-zephyr-eabi.7z"
   (cd "$TMP/rel" && sha256sum -- *.tar.xz *.7z >sha256.sum)
 }
@@ -368,6 +397,10 @@ case \$1 in
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
           exit 0 ;;
   manifest) echo "manifest: {projects: [fake]}" ;;
+  # build (the build-time selftest through the built west-ncs): a UF2 below -d at FAKE_STB_BASE; FAKE_STB_RC
+  build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
+         d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
+         mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_STB_BASE:-0x27000}"; exit 0 ;;
   # active projects; FAKE_MATTER=list: matter still listed
   list) [ "\${2-}" = -f ] && { echo "nrf nrf"; echo "zephyr zephyr"; echo "hal_nordic modules/hal/nordic"; [ "\${FAKE_MATTER-}" = list ] && echo "matter modules/lib/matter"; } ; exit 0 ;;
   # config: 'manifest.project-filter' reads back what the plugin set (FAKE_PF overrides)
@@ -393,10 +426,13 @@ cp "$B/log" "$TMP/b1.log"
 check "build (fakes): rc 0" "$TMP/b1" eval '[[ $brc == 0 ]]'
 check "build: sha256.sum then exactly the two linux assets fetched over https from the SDK release (not the .7z)" "$TMP/b1.log" eval \
   '[[ $(grep -c "^curl " "$TMP/b1.log") == 3 ]] && grep -qF "$SDK_URL/sha256.sum" "$TMP/b1.log" \
-   && grep -qF "$SDK_URL/zephyr-sdk-1.0.1_linux-${ARCH}_minimal.tar.xz" "$TMP/b1.log" && grep -qF "$SDK_URL/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" "$TMP/b1.log" \
+   && grep -qF "$SDK_URL/zephyr-sdk-1.0.1_linux-${ARCH}_minimal.tar.xz" "$TMP/b1.log" && grep -qF "$SDK_URL/$TCN" "$TMP/b1.log" \
    && ! grep -qF ".7z" "$TMP/b1.log" && [[ $(grep -c -- "--proto =https" "$TMP/b1.log") == 3 ]]'
-check "build: SDK unpacked to zephyr-sdk-1.0.1 with the toolchain inside; archives removed" - eval \
-  '[[ -x $O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc && -f $O/zephyr-sdk-1.0.1/sdk_version ]] && ! ls "$TMP/dl"/*.tar.xz >/dev/null 2>&1'
+check "build: SDK unpacked to zephyr-sdk-1.0.1, toolchain_gnu_… (top arm-zephyr-eabi/) into its gnu/ subfolder; archives removed (finding 5)" - eval \
+  '[[ -x $O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc && -f $O/zephyr-sdk-1.0.1/sdk_version && ! -e $O/zephyr-sdk-1.0.1/arm-zephyr-eabi ]] && ! ls "$TMP/dl"/*.tar.xz >/dev/null 2>&1'
+check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-zephyr into the scratch folder, UF2 checked, removed (D-98 c)" "$TMP/b1" eval \
+  'grep -qF "west build -b xiao_ble --no-sysbuild -d $TMP/dl/zb $O/selftest-zephyr (cwd $TMP/dl)" "$TMP/b1.log" \
+   && grep -qF "west-ncs: UF2 ok – $TMP/dl/zb/zephyr/zephyr.uf2: start 0x27000" "$TMP/b1" && [[ ! -e $TMP/dl/zb ]]'
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
@@ -409,7 +445,7 @@ check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets
   '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
-   && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
+   && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
    && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
    && grep -qxF "uf2conv $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/BUILD-INFO"'
 check "build: matter excluded before west update (project-filter -matter), NCS's group-filter untouched (finding 7, D-98 e)" "$TMP/b1.log" eval \
@@ -425,7 +461,7 @@ check "build: wrappers west-ncs and ncs-env only, mode 755, bash -n; no flash wr
 check "build: wrapper env: ZEPHYR_BASE, variant zephyr, ZEPHYR_SDK_INSTALL_DIR, venv + toolchain first on PATH" "$O/bin/west-ncs" eval \
   'grep -qxF "export ZEPHYR_BASE=$O/ncs/zephyr" "$O/bin/west-ncs" && grep -qxF "export ZEPHYR_TOOLCHAIN_VARIANT=zephyr" "$O/bin/west-ncs" \
    && grep -qxF "export ZEPHYR_SDK_INSTALL_DIR=$O/zephyr-sdk-1.0.1" "$O/bin/west-ncs" \
-   && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin:\$PATH" "$O/bin/west-ncs" && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin:\$PATH" "$O/bin/ncs-env"'
+   && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin:\$PATH" "$O/bin/west-ncs" && grep -qxF "export PATH=$O/venv/bin:$O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin:\$PATH" "$O/bin/ncs-env"'
 rc=0; env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" >/dev/null 2>"$TMP/ne" || rc=$?
 check "build: ncs-env without a command -> usage, rc 2; with one -> runs it in the env" "$TMP/ne" eval \
   '[[ $rc == 2 ]] && grep -qF usage "$TMP/ne" && [[ $(env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" sh -c "echo \$ZEPHYR_SDK_INSTALL_DIR") == "$O/zephyr-sdk-1.0.1" ]]'
@@ -461,15 +497,15 @@ check "build: no file below /opt/nrf names the scratch folder" - eval '! grep -r
 rc=0; (cd "$TMP" && FAKEB=$B "$O/bin/west-ncs" list) >/dev/null 2>&1 || rc=$?
 check "build: the built west-ncs runs the venv's west" - eval '[[ $rc == 0 ]] && grep -qF "west list" "$B/log"'
 
-cp "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz" "$TMP/tc.keep"; echo x >>"$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+cp "$TMP/rel/$TCN" "$TMP/tc.keep"; echo x >>"$TMP/rel/$TCN"
 runbuild "$TMP/b2"
 check "build: an asset that does not match sha256.sum -> fails naming it" "$TMP/b2" eval '[[ $brc != 0 ]] && grep -qF "does not match its sha256.sum line" "$TMP/b2"'
-cp "$TMP/tc.keep" "$TMP/rel/toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+cp "$TMP/tc.keep" "$TMP/rel/$TCN"
 runbuild "$TMP/b3" "" FAKE_404=sha256.sum
 check "build: no sha256.sum (release missing) -> fails, nothing unpacked" "$TMP/b3" eval '[[ $brc != 0 ]] && grep -qF "sha256.sum not downloadable" "$TMP/b3" && [[ ! -e $O/zephyr-sdk-1.0.1 ]]'
-runbuild "$TMP/b3b" "" FAKE_404="toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+runbuild "$TMP/b3b" "" FAKE_404="$TCN"
 check "build: an asset named in sha256.sum but not downloadable -> fails" "$TMP/b3b" eval '[[ $brc != 0 ]] && grep -qF "not downloadable" "$TMP/b3b"'
-echo "$(printf 'd%.0s' {1..64})  toolchain_gnu_linux-${ARCH}_arm-zephyr-eabi.tar.xz" >>"$TMP/rel/sha256.sum"
+echo "$(printf 'd%.0s' {1..64})  toolchain_other_linux-${ARCH}_arm-zephyr-eabi.tar.xz" >>"$TMP/rel/sha256.sum"
 runbuild "$TMP/b4"
 check "build: two arm toolchain assets in sha256.sum -> fails (need exactly one)" "$TMP/b4" eval '[[ $brc != 0 ]] && grep -qF "need exactly one" "$TMP/b4"'
 mkrel
@@ -525,7 +561,25 @@ check "build: no zephyr/SDK_VERSION -> fails" "$TMP/b9b" eval '[[ $brc != 0 ]] &
 mkrel 1.0.0
 runbuild "$TMP/b10"
 check "build: the SDK's sdk_version file says another version -> fails" "$TMP/b10" eval '[[ $brc != 0 ]] && grep -qF "sdk_version says 1.0.0" "$TMP/b10"'
+mkrel "" gnu
+runbuild "$TMP/b10b"
+check "build: toolchain tarball with top folder gnu/ -> unpacked at the SDK root, same gnu/arm-zephyr-eabi path (D-98 c)" "$TMP/b10b" eval \
+  '[[ $brc == 0 && -x $O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc && ! -e $O/zephyr-sdk-1.0.1/gnu/gnu ]]'
+mkrel "" odd
+runbuild "$TMP/b10c"
+check "build: toolchain tarball with another top folder -> fails naming it, before west init (D-98 c)" "$TMP/b10c" eval \
+  '[[ $brc != 0 ]] && grep -qF "top folder(s) '"'"'x'"'"', expected '"'"'gnu/ or arm-zephyr-eabi/'"'"'" "$TMP/b10c" && ! grep -qF "west init" "$B/log"'
+mkrel "" plain "toolchain_linux-${ARCH}_arm-zephyr-eabi.tar.xz"
+runbuild "$TMP/b10d"
+check "build: an asset name without a kind word (toolchain_linux-…) -> toolchain at the SDK root" "$TMP/b10d" eval \
+  '[[ $brc == 0 && -x $O/zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc ]]'
 mkrel
+runbuild "$TMP/b10e" "" FAKE_STB_RC=1
+check "build: the build-time selftest build fails (cmake cannot find the toolchain) -> build fails naming SDK and toolchain (D-98 c)" "$TMP/b10e" eval \
+  '[[ $brc != 0 ]] && grep -qF "build-time selftest" "$TMP/b10e" && grep -qF "toolchain at $O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin" "$TMP/b10e" && [[ ! -e $O/BUILD-INFO ]]'
+runbuild "$TMP/b10f" "" FAKE_STB_BASE=0x0
+check "build: the build-time selftest's UF2 at 0x0 -> build fails (wrapper exit 3)" "$TMP/b10f" eval \
+  '[[ $brc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/b10f" && grep -qF "build-time selftest" "$TMP/b10f"'
 runbuild "$TMP/b11" "" FAKE_NOREQ=1
 check "build: a requirements file missing -> fails naming it" "$TMP/b11" eval '[[ $brc != 0 ]] && grep -qF "zephyr/scripts/requirements-base.txt missing" "$TMP/b11"'
 runbuild "$TMP/b11b" "" "FAKE_NRF_INC=-r ../../zephyr/scripts/requirements-base.txt"
