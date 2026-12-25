@@ -17,9 +17,10 @@
 #  block from 'flock -u 8' to the final 'exit') – never copied here – and run under set -euo
 #  pipefail with a stubbed as_claude (it logs its argv; 'podman run' returns the code under test)
 #  and real flock on temp lock files. The terminal case runs under script(1) (a real pty).
-#  NOT covered: a real podman/catatonit (whether --init keeps 139 for a SIGSEGV of claude, and
-#  Ctrl-C / podman stop behaviour with --init – host test), and how a real terminal emulator
-#  reacts to the sequence (host check: after a session, mouse moves print nothing).
+#  NOT covered (host only): a real podman/catatonit – --init keeping 139 and podman stop giving 143
+#  are measured on Ubuntu with stand-ins (sh, sleep; D-110), Ctrl-C and resize with a bash stand-in
+#  (D-111), but not with Claude Code itself; how a real terminal emulator reacts to the sequence
+#  (D-112: Konsole, normal screen only; host check: after a session, mouse moves print nothing).
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
