@@ -6,7 +6,8 @@
 #  the west-ncs wrapper's build-folder parsing and UF2 check on a fake west; sum_pick,
 #  zephyr_version, judge_default; build() against fake curl/git/python3 -m venv/pip/west (checksum
 #  and version failures, BUILD-INFO, wrappers, selftest files, no scratch path left); verify()
-#  against fake tools (network check, track-1 and track-2 UF2 checks, both track-2 builds hard).
+#  against fake tools (network check, track-1 and track-2 UF2 checks, both track-2 builds hard, the
+#  BLE sample build: path present, UF2, CONFIG_BT=y and CONFIG_BT_LL_SOFTDEVICE=y in its .config).
 #  Real upstream data used as fixtures (facts bundle D-97): the v1.0.1 sha256.sum linux lines, the
 #  asset names, the VERSION formats, the zephyr requirement file names.
 #  No root, no network; writes only to a mktemp directory.
@@ -66,7 +67,7 @@ sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/pl
 for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail link_audit pip_constraints west_lock req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 BSIM_KNOWN_DANGLING NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 BSIM_KNOWN_DANGLING BLE_SAMPLE NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -515,6 +516,10 @@ case \$1 in
           # FAKE_NOFAM: no uf2families.json next to it (NRF-6 Q2)
           [ -n "\${FAKE_NOFAM-}" ] || echo "[]" >zephyr/scripts/build/uf2families.json
           mkdir -p modules/hal/nordic; echo x >modules/hal/nordic/f
+          # the BLE sample verify builds (NRF-14 item 5; path as BLE_SAMPLE, contents faked)
+          mkdir -p zephyr/samples/bluetooth/peripheral_hr/src
+          echo "project(peripheral_hr)" >zephyr/samples/bluetooth/peripheral_hr/CMakeLists.txt
+          echo "CONFIG_BT=y" >zephyr/samples/bluetooth/peripheral_hr/prj.conf
           # FAKE_MATTER=dir: a west that fetched matter anyway (project-filter ignored)
           [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
@@ -933,8 +938,19 @@ fi
 mkdir -p "\$d"; echo "SB=\$sb" >"\$d/CMakeCache.txt"
 if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; [ -n "\${FAKE_SB_NOUF2-}" ] && exit 0; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
 if [ \$sb = 0 ]; then nb=\${FAKE_NSB_SIZE:-700}; else nb=\${FAKE_SB_SIZE:-700}; fi
+# the BLE sample (NRF-14 item 5): FAKE_BT_RC (build status), FAKE_BT_BASE (its UF2 base),
+# FAKE_BT_CFG=nosdc (Zephyr's own link layer instead of the SoftDevice Controller) or nobt (no CONFIG_BT)
+bt=0; case " \$* " in *"/samples/bluetooth/"*) bt=1; [ -n "\${FAKE_BT_RC-}" ] && exit "\$FAKE_BT_RC"; b=\${FAKE_BT_BASE:-\$b} ;; esac
 mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))" "\$nb"
-echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc5000 >;\n};\n' >"\$z/zephyr.dts"
+echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"
+if [ \$bt = 1 ]; then
+  case \${FAKE_BT_CFG-} in
+    nosdc) printf 'CONFIG_BT=y\nCONFIG_BT_LL_SW_SPLIT=y\n# CONFIG_BT_LL_SOFTDEVICE is not set\n' >>"\$z/.config" ;;
+    nobt) echo "# CONFIG_BT is not set" >>"\$z/.config" ;;
+    *) printf 'CONFIG_BT=y\nCONFIG_BT_PERIPHERAL=y\nCONFIG_BT_LL_SOFTDEVICE=y\n' >>"\$z/.config" ;;
+  esac
+fi
+printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc5000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
 runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper)
@@ -953,8 +969,34 @@ check "verify: the no-'-d' path (NRF-6 new finding 1): fresh folder -> build/zep
   'grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
    && grep -qF "work/nd/build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
    && grep -qxF "ncs3-4 verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target" "$TMP/v1"'
-check "verify: one timestamp line per step (start, 1, 2, 2b, 2b incremental, 3, end; NRF-8 new finding 6)" "$TMP/v1" eval \
-  '[[ $(grep -cE "^ncs3-4 verify: step (start|1 track 1|2 zb1|2b nd|2b nd incremental|3 zb2|end) [0-9]{2}:[0-9]{2}:[0-9]{2}Z$" "$TMP/v1") == 7 ]]'
+check "verify: one timestamp line per step (start, 1, 2, 2b, 2b incremental, 3, 4 bt, end; NRF-8 new finding 6, NRF-14 item 5)" "$TMP/v1" eval \
+  '[[ $(grep -cE "^ncs3-4 verify: step (start|1 track 1|2 zb1|2b nd|2b nd incremental|3 zb2|4 bt|end) [0-9]{2}:[0-9]{2}:[0-9]{2}Z$" "$TMP/v1") == 8 ]] \
+   && [[ $(grep -n "^ncs3-4 verify: step 3 zb2" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: step 4 bt" "$TMP/v1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^ncs3-4 verify: step 4 bt" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: step end" "$TMP/v1" | cut -d: -f1) ]]'
+check "verify: the BLE sample (NRF-14 item 5) – $BLE_SAMPLE from the workspace for xiao_ble, --no-sysbuild into work/zbt; UF2 checked by the wrapper and by verify; CONFIG_BT=y and CONFIG_BT_LL_SOFTDEVICE=y reported" "$TMP/v1" eval \
+  'grep -qxF "BLE_SAMPLE=zephyr/samples/bluetooth/peripheral_hr" "$PLUGIN" \
+   && grep -qF "west-ncs: UF2 ok – $TMP/work/zbt/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "work/zbt/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
+   && [[ $(grep -c "zbt/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1") == 2 ]] \
+   && grep -qxF "ncs3-4 verify: BLE zephyr/samples/bluetooth/peripheral_hr: builds, UF2 ok, CONFIG_BT=y, CONFIG_BT_LL_SOFTDEVICE=y" "$TMP/v1" \
+   && grep -qF "BLE_SAMPLE/CMakeLists.txt" "$PLUGIN" && grep -qF -- "--no-sysbuild -d /work/zbt \"\$P/ncs/\$BLE_SAMPLE\"" "$PLUGIN"'
+runverify "$TMP/v1f" FAKE_BT_CFG=nosdc
+check "verify: BLE .config without CONFIG_BT_LL_SOFTDEVICE=y (Zephyr's own link layer) -> verify FAILS naming the LL it found" "$TMP/v1f" eval \
+  '[[ $vrc != 0 ]] && grep -qF "BLE: zephyr/samples/bluetooth/peripheral_hr'"'"'s .config has no CONFIG_BT_LL_SOFTDEVICE=y – not NCS'"'"'s SoftDevice Controller (CONFIG_BT_LL_SW_SPLIT=y" "$TMP/v1f" \
+   && ! grep -qF "ncs3-4 verify: step end" "$TMP/v1f"'
+runverify "$TMP/v1g" FAKE_BT_CFG=nobt
+check "verify: BLE .config without CONFIG_BT=y -> verify FAILS" "$TMP/v1g" eval '[[ $vrc != 0 ]] && grep -qF "BLE: zephyr/samples/bluetooth/peripheral_hr'"'"'s .config has no CONFIG_BT=y" "$TMP/v1g"'
+runverify "$TMP/v1h" FAKE_BT_RC=1
+check "verify: the BLE build fails -> verify FAILS naming it" "$TMP/v1h" eval '[[ $vrc != 0 ]] && grep -qF "BLE: west-ncs build -b xiao_ble --no-sysbuild zephyr/samples/bluetooth/peripheral_hr failed" "$TMP/v1h"'
+runverify "$TMP/v1i" FAKE_BT_BASE=0x0
+check "verify: the BLE image at 0x0 -> the wrapper refuses it, verify fails" "$TMP/v1i" eval \
+  '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v1i" && grep -qF "BLE: west-ncs build -b xiao_ble --no-sysbuild" "$TMP/v1i"'
+# the sample missing from the image: moved away and back (the image is read-only)
+BT=$OV/ncs/zephyr/samples/bluetooth
+chmod u+w "$BT" "$BT/peripheral_hr" && mv "$BT/peripheral_hr" "$TMP/phr.keep"
+runverify "$TMP/v1j"
+mv "$TMP/phr.keep" "$BT/peripheral_hr"; chmod a-w "$BT" "$BT/peripheral_hr"
+check "verify: BLE_SAMPLE missing in the workspace -> verify fails LOUDLY naming the path (from memory) before building it; sample restored read-only" "$TMP/v1j" eval \
+  '[[ -f $BT/peripheral_hr/prj.conf && ! -w $BT/peripheral_hr ]] && [[ $vrc != 0 ]] && grep -qF "BLE: no sample at $OV/ncs/zephyr/samples/bluetooth/peripheral_hr (CMakeLists.txt + prj.conf) – BLE_SAMPLE is from memory" "$TMP/v1j" && ! grep -qF "zbt/zephyr" "$TMP/v1j"'
 runverify "$TMP/v1b" FAKE_ND=elsewhere
 check "verify: a west that builds into another folder without -d -> wrapper exit 4, verify fails naming the no-'-d' build" "$TMP/v1b" eval \
   '[[ $vrc != 0 ]] && grep -qF "no zephyr.uf2 below build was checked" "$TMP/v1b" && grep -qF "west-ncs build without -d in a fresh folder: rc 4" "$TMP/v1b"'
@@ -1020,6 +1062,10 @@ check "mock: the patched wrapper differs from the built one only in its exit 3" 
 VPRE=$PW runverify "$TMP/v11" FAKE_NSB_BASE=0x0
 check "verify: a wrapper patched to exit 0 on a wrong UF2, --no-sysbuild image at 0x0 -> verify's own track-2 check fails" "$TMP/v11" eval \
   '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v11" && grep -qF "track 2: UF2 check failed" "$TMP/v11" && ! grep -qF -- "--no-sysbuild failed" "$TMP/v11"'
+
+VPRE=$PW runverify "$TMP/v11b" FAKE_BT_BASE=0x0
+check "verify: a wrapper patched to exit 0 on a wrong UF2, BLE image at 0x0 -> verify's own BLE UF2 check fails (NRF-14 item 5)" "$TMP/v11b" eval \
+  '[[ $vrc != 0 ]] && grep -qF "BLE: UF2 check of zephyr/samples/bluetooth/peripheral_hr failed" "$TMP/v11b"'
 
 echo "ncs3-4-plugin-mock.sh: bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))

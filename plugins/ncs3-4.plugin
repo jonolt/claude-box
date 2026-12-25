@@ -209,7 +209,9 @@
 #   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built once by build()
 #                      (--no-sysbuild, discarded) and by verify (--no-sysbuild with -d, --no-sysbuild
 #                      without -d in a fresh folder and again from inside its build folder, and the
-#                      default build), never flashed
+#                      default build), never flashed. verify also builds the workspace's Bluetooth LE
+#                      sample BLE_SAMPLE for xiao_ble (--no-sysbuild, hard: UF2 check, CONFIG_BT=y and
+#                      CONFIG_BT_LL_SOFTDEVICE=y in its .config; NRF-14 item 5), never flashed
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
 #                      every zephyr.uf2 below the build folder (see "UF2 check"); refuses flash, debug,
 #                      debugserver, attach, rtt and build -t flash|debug|debugserver|attach|rtt (exit 4)
@@ -318,6 +320,11 @@ APP_BASE=0x27000 UF2_FAMILY=0xADA52840 APP_END=0xED000 RAM_TOP=0x20040000
 # track 2's end: NCS's xiao_ble app partition 0x27000 + 0xC5000 (facts zephyr/xiao_ble/pm_static.yml:8-10; D-98 d)
 NCS_APP_END=0xEC000
 GUARD_TEXT='west-ncs: WRONG UF2'
+# verify's Bluetooth LE build (user 2026-12-25: "one major usecase is ble for the nrf"; NRF-14 item 5):
+# Zephyr's heart-rate peripheral sample, below ncs/. ASSUMPTION (conf 6, [MEMORY]; not in the facts
+# bundle): it exists at this path in NCS v3.4.3's zephyr and needs no board buttons or LEDs – verify
+# fails LOUDLY naming the path if it is missing. VERIFY BEFORE USE
+BLE_SAMPLE=zephyr/samples/bluetooth/peripheral_hr
 TC_BIN=""                # set by build(): the folder of arm-zephyr-eabi-gcc (on the wrappers' PATH)
 
 # uf2_py – the UF2 checker (Python, no single quotes: it is embedded in the west-ncs wrapper).
@@ -1066,11 +1073,13 @@ judge_default() {
   esac
 }
 
-# verify's run time (NRF-8 new finding 6): 3 Zephyr builds from scratch (zb1 --no-sysbuild, nd
-# without -d, zb2 default/sysbuild) + 1 incremental (inside nd/build), plus track 1's make, all
-# under setup's VERIFY_TIMEOUT (1800 s, claude-box-setup:126). The duration is UNMEASURED until the
-# first host verify ([INFERENCE]: minutes, not tens of minutes); each step logs a 'ncs3-4 verify: step
-# … HH:MM:SSZ' line so that verify's log gives it.
+# verify's run time (NRF-8 new finding 6): 4 Zephyr builds from scratch (zb1 --no-sysbuild, nd
+# without -d, zb2 default/sysbuild, zbt the BLE sample --no-sysbuild – the largest of the four: the
+# Bluetooth host and the SoftDevice Controller, NRF-14 item 5) + 1 incremental (inside nd/build), plus
+# track 1's make, all under setup's VERIFY_TIMEOUT (1800 s, claude-box-setup:126). The duration is
+# UNMEASURED until the first host verify ([INFERENCE]: minutes, not tens of minutes – host build 2's
+# build-time selftest, 200 ninja steps, ran inside build(), log :4920); each step logs a 'ncs3-4
+# verify: step … HH:MM:SSZ' line so that verify's log gives it, the BLE build as 'step 4 bt'.
 verify() {
   # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
   local rc out u checks=""
@@ -1135,6 +1144,24 @@ verify() {
   out=$(judge_default "$rc" "$checks") || fail "track 2: default (sysbuild) build: $out"
   echo "ncs3-4 verify: default build: $out"
   rm -rf /work/zs /work/zb2
+  # 4. Bluetooth LE (NRF-14 item 5): BLE_SAMPLE for xiao_ble, --no-sysbuild, from the read-only
+  # workspace into /work/zbt; hard: it builds, its UF2 passes the track-2 check, and its .config has
+  # Bluetooth on with NCS's SoftDevice Controller. ASSUMPTION (conf 6, [MEMORY]; VERIFY BEFORE USE):
+  # NCS selects the SoftDevice Controller for nRF52840 by default (Kconfig symbol BT_LL_SOFTDEVICE in
+  # sdk-nrf, not in the facts bundle) – a .config without CONFIG_BT_LL_SOFTDEVICE=y fails here (e.g.
+  # Zephyr's own link layer, or the symbol renamed). The UF2 itself comes from xiao_ble's defconfig
+  # (CONFIG_BUILD_OUTPUT_UF2=y, facts zephyr/xiao_ble/xiao_ble_defconfig:19)
+  echo "ncs3-4 verify: step 4 bt $(date -u +%TZ)"
+  [ -f "$P/ncs/$BLE_SAMPLE/CMakeLists.txt" ] && [ -f "$P/ncs/$BLE_SAMPLE/prj.conf" ] \
+    || fail "BLE: no sample at $P/ncs/$BLE_SAMPLE (CMakeLists.txt + prj.conf) – BLE_SAMPLE is from memory (NRF-14 item 5): pick a BLE peripheral sample of this NCS that needs no buttons"
+  ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zbt "$P/ncs/$BLE_SAMPLE" ) || fail "BLE: west-ncs build -b $BOARD --no-sysbuild $BLE_SAMPLE failed"
+  uf2_check /work/zbt/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "BLE: UF2 check of $BLE_SAMPLE failed"
+  [ -f /work/zbt/zephyr/.config ] || fail "BLE: no /work/zbt/zephyr/.config"
+  grep -qx 'CONFIG_BT=y' /work/zbt/zephyr/.config || fail "BLE: $BLE_SAMPLE's .config has no CONFIG_BT=y"
+  grep -qx 'CONFIG_BT_LL_SOFTDEVICE=y' /work/zbt/zephyr/.config \
+    || fail "BLE: $BLE_SAMPLE's .config has no CONFIG_BT_LL_SOFTDEVICE=y – not NCS's SoftDevice Controller ($(grep -E '^CONFIG_BT_LL_[A-Z_]*=y' /work/zbt/zephyr/.config | tr '\n' ' ' || true))"
+  echo "ncs3-4 verify: BLE $BLE_SAMPLE: builds, UF2 ok, CONFIG_BT=y, CONFIG_BT_LL_SOFTDEVICE=y"
+  rm -rf /work/zbt
   echo "ncs3-4 verify: step end $(date -u +%TZ)"
 }
 
