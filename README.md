@@ -96,8 +96,8 @@ pre-merge version and rebuilds: `git -C <copy> show <base>:plugins/<name>.plugin
 `git show` changes nothing and runs no setup (no `| sudo tee`, which would empty the installed file).
 For a deleted plugin file: remove the plugin from its project's line in
 `/etc/claude-box/project-plugins` first, then one command: setup, then a check that no
-non-comment line still maps the name (a plain `grep`, no sudo – a failed sudo prompt can never
-read as "not mapped"; setup creates the file root-owned, mode 644), then
+non-comment line still maps the name (`command grep`, no sudo – a failed sudo prompt can never
+read as "not mapped", and an alias or shell function named grep is skipped; setup creates the file root-owned, mode 644), then
 `sudo rm -- /etc/claude-box/plugins/<name>.plugin` – the file goes only if setup succeeded AND
 the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
 missing mapping file also keeps it: `✗ cannot read … – kept`). A deleted plugin or

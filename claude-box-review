@@ -338,13 +338,15 @@ install_hints() {
     # also keeps the file. The grep runs WITHOUT sudo (G5 D-opus.7, Franks@opus.1, Franks@sonnet.1):
     # sudo itself exits 1 when its password prompt fails or is cancelled – the ticket can expire
     # during the long setup run before it – and that 1 would read as "not mapped". Plain grep has
-    # only its own status. Readable as you: setup creates the file root:root 644
+    # only its own status. 'command grep' (G5 RT2 Franks@opus.3): the check runs in YOUR interactive
+    # shell, where an alias or a function named grep (a wrapper that returns 1) would stand in for
+    # grep – 'command' skips both. Readable as you: setup creates the file root:root 644
     # (claude-box-setup main 76dbdac:1773, box/setup-devices-log e10ddcc:2126:
     #   chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
     # ) in $CONF, made 755 (76dbdac:1683). ASSUMPTION: root has not made it 0600 since (setup's
     # root_policy allows that); if so grep gives rc 2 and the file is kept – fail-safe.
     alt=$(IFS='|'; echo "${gone_plugins[*]}")
-    rm=" && { grep -Eq -- '^[^#]*[[:space:]:]($alt)([[:space:]]|\$)' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check the mapping as root, then paste this line again' >&2 ;; esac; }"
+    rm=" && { command grep -Eq -- '^[^#]*[[:space:]:]($alt)([[:space:]]|\$)' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check the mapping as root, then paste this line again' >&2 ;; esac; }"
     rm+=" && sudo rm --$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")"
   fi
   if (( setup )); then
