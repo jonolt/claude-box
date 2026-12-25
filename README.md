@@ -102,8 +102,8 @@ read as "not mapped", and an alias or shell function named grep is skipped; setu
 the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
 missing mapping file also keeps it: `✗ cannot read … – kept`, with the manual remedy: check as root
 with the printed count `sudo grep -cE -- '…' /etc/claude-box/project-plugins` (0 = not mapped; a
-number > 0 = mapped; nothing or an error = unknown: sudo or the file failed), then `sudo rm -- <file>` by hand; or, if the file should be readable (setup creates it 644),
-`sudo chmod 644` it and paste the line again). A deleted plugin or
+number > 0 = mapped; nothing or an error = unknown: sudo or the file failed), then `sudo rm -- <file>` by hand; or, as start needs the mapping readable by you (setup creates it
+644), `sudo chmod 644 /etc/claude-box/project-plugins`, then paste the line again). A deleted plugin or
 script that was a symlink or submodule entry was never installable: only a `#` note. A changed
 `claude-box-team` gets a note: teams built before keep the
 old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
