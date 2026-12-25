@@ -8,6 +8,8 @@
 #  pipe; the session's podman run carries --init; an abort before the session prints no end line.
 #  The EXIT trap is best-effort: a failing restore_terminal (stub, or writes into /dev/full) still
 #  leaves cleanup and the exit code intact.
+#  The end line is checked on stdout alone (stderr apart), after the reset by byte offset, and the
+#  reset guard on stdout is told from stdin/stderr (a case with only stdout a file).
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/exit-mock.sh      (exit 0 = all PASS)
 #
@@ -29,7 +31,8 @@ trap 'rm -rf -- "$TMP"' EXIT
 npass=0 nfail=0
 
 pass() { echo "PASS $1"; npass=$((npass + 1)); }
-fail() { echo "FAIL $1"; nfail=$((nfail + 1)); [[ -z ${2:-} ]] || sed 's/^/     | /' "$2" | cat -v; }
+# (sed '$a\': a file ending without a newline – the title pop – still ends its last shown line)
+fail() { echo "FAIL $1"; nfail=$((nfail + 1)); [[ -z ${2:-} ]] || sed -e '$a\' -e 's/^/     | /' "$2" | cat -v; }
 # check NAME OUTFILE CMD... – PASS if CMD succeeds (OUTFILE is shown on FAIL, '-' for none)
 check() { local n=$1 f=$2; shift 2; if "$@"; then pass "$n"; else fail "$n" "${f#-}"; fi; }
 has()    { grep -qF -- "$2" "$1"; }        # has FILE TEXT
@@ -83,15 +86,16 @@ check "static: one session podman run, after 'flock -u 8', followed by exit \"\$
   echo '[[ ${RT_FAIL:-0} == 1 ]] && restore_terminal() { echo "restore_terminal: stub fails"; return 1; }'
   # the trap line by pattern, not exact: a non-best-effort trap still runs here, so the functional
   # best-effort cases below catch it on their own (the static check above wants the exact line)
-  grep -E -- "^trap 'restore_terminal[^']*session_end_line[^']*' EXIT$" "$START"
+  grep -E -- "^trap '[^']*session_end_line[^']*' EXIT$" "$START"
   echo '[[ ${ABORT:-0} == 1 ]] && { echo "✗ ABORT: test"; exit 1; }'
   awk '/^flock -u 8$/ { on = 1 } on { print }' "$START"
 } >"$TMP/h.sh"
 mkdir "$TMP/lk"
-# run RC [ABORT] – run the harness with stdout into a file (a pipe-like non-tty); sets $rc
+# run RC [ABORT] – run the harness with stdout into a file (a pipe-like non-tty) and stderr into a
+# separate file (the end line must be on stdout, Franks W8-2 finding 8); sets $rc
 run() {
   : >"$TMP/as.$1"
-  ASLOG=$TMP/as.$1 LK=$TMP/lk RC=$1 ABORT=${2:-0} bash "$TMP/h.sh" >"$TMP/out.$1" 2>&1 </dev/null
+  ASLOG=$TMP/as.$1 LK=$TMP/lk RC=$1 ABORT=${2:-0} bash "$TMP/h.sh" >"$TMP/out.$1" 2>"$TMP/err.$1" </dev/null
   rc=$?
 }
 for c in 0 1 125 137 139 143; do
@@ -105,11 +109,13 @@ for c in 0 1 125 137 139 143; do
     143) want=$MSG143 ;;
     139) want=$MSG139 ;;
   esac
-  check "exit $c: last line is exactly '$want'" "$TMP/out.$c" eval '[[ $(lastline "$TMP/out.$c") == "$want" ]]'
-  check "exit $c: exactly one 'Session ended' line" "$TMP/out.$c" eval "(( \$(grep -c 'Session ended' '$TMP/out.$c') == 1 ))"
+  check "exit $c: last line of stdout is exactly '$want'" "$TMP/out.$c" eval '[[ $(lastline "$TMP/out.$c") == "$want" ]]'
+  check "exit $c: exactly one 'Session ended' line, on stdout (none on stderr)" "$TMP/out.$c" eval \
+    "(( \$(grep -c 'Session ended' '$TMP/out.$c') == 1 )) && ! grep -q 'Session ended' '$TMP/err.$c'"
   check "exit $c: cleanup ran (session dir removed, last session stops the proxy)" "$TMP/as.$c" eval \
     "has '$TMP/as.$c' 'rm -rf -- /run/user/1001/claude-box-session.ABCDEFGH' && has '$TMP/as.$c' 'podman stop -t 2 claude-box-proxy'"
-  check "exit $c: stdout not a terminal -> no mode-reset sequence" "$TMP/out.$c" eval "! grep -qF -- \"\$RESET\" '$TMP/out.$c'"
+  check "exit $c: stdout not a terminal -> no mode-reset sequence" "$TMP/out.$c" eval \
+    "! grep -qF -- \"\$RESET\" '$TMP/out.$c' && ! grep -qF -- \"\$RESET\" '$TMP/err.$c'"
 done
 check "exit 0: nothing after 'exit 0' on the line" "$TMP/out.0" eval '[[ $(lastline "$TMP/out.0") == "Session ended: exit 0" ]]'
 # the session's podman run argv (as_claude logs "$*")
@@ -137,7 +143,7 @@ check "best-effort: every tty write fails (stdout /dev/full) -> cleanup still ra
 # abort before the session: no end line, exit 1, cleanup still runs
 run 5 1
 check "abort before the session: exit 1, no 'Session ended' line, cleanup ran" "$TMP/out.5" eval \
-  "(( rc == 1 )) && hasnt '$TMP/out.5' 'Session ended' && has '$TMP/as.5' 'claude-box-session.ABCDEFGH' && ! grep -q '^podman run' '$TMP/as.5'"
+  "(( rc == 1 )) && hasnt '$TMP/out.5' 'Session ended' && hasnt '$TMP/err.5' 'Session ended' && has '$TMP/as.5' 'claude-box-session.ABCDEFGH' && ! grep -q '^podman run' '$TMP/as.5'"
 
 # ---- on a terminal (script(1) gives the harness a pty): the reset sequence is sent
 if command -v script >/dev/null; then
@@ -145,8 +151,22 @@ if command -v script >/dev/null; then
   ASLOG=$TMP/as.t LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh'" /dev/null >"$TMP/out.t" 2>&1 </dev/null
   check "tty: mode-reset sequence emitted (?1000l ?1002l ?1003l ?1006l ?1015l ?2004l ?1047l ?25h)" "$TMP/out.t" \
     grep -qF -- "$RESET" "$TMP/out.t"
-  check "tty: the end line follows the reset (139 hint)" "$TMP/out.t" eval \
-    "tr -d '\r' <'$TMP/out.t' | grep -qF -- \"\$MSG139\""
+  # order by byte offset (Franks W8-2 finding 7): the 139 line starts after the end of the sequence
+  o_reset=$(grep -aboF -- "$RESET" "$TMP/out.t" | head -1 | cut -d: -f1)
+  o_msg=$(grep -aboF -- "$MSG139" "$TMP/out.t" | head -1 | cut -d: -f1)
+  echo "     | tty byte offsets: reset=${o_reset:-none} end-line=${o_msg:-none}"
+  check "tty: the end line (139 hint) follows the reset (byte offset)" "$TMP/out.t" eval \
+    "[[ -n '$o_reset' && -n '$o_msg' ]] && (( ${o_msg:-0} >= ${o_reset:-0} + \${#RESET} ))"
+  # stdin and stderr a terminal, stdout a file (Franks W8-2 finding 6): the guard is on stdout
+  # (-t 1), so no sequence goes into the file; a guard on -t 0 or -t 2 would send it
+  : >"$TMP/as.ft"
+  ASLOG=$TMP/as.ft LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh' >'$TMP/out.ft'" /dev/null >"$TMP/pty.ft" 2>&1 </dev/null
+  check "tty on stdin+stderr, stdout a file: no mode-reset sequence in the file" "$TMP/out.ft" eval \
+    "[[ -s '$TMP/out.ft' ]] && ! grep -qF -- \"\$RESET\" '$TMP/out.ft'"
+  check "tty on stdin+stderr, stdout a file: no mode-reset sequence on the terminal either" "$TMP/pty.ft" eval \
+    "! grep -qF -- \"\$RESET\" '$TMP/pty.ft'"
+  check "tty on stdin+stderr, stdout a file: the file ends with the 139 line" "$TMP/out.ft" eval \
+    '[[ $(lastline "$TMP/out.ft") == "$MSG139" ]]'
   # negative control of the probe itself: the same harness into a file has no sequence (above) –
   # so the PASS here comes from the tty, not from a sequence printed unconditionally
 else
