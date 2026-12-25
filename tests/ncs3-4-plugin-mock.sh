@@ -18,9 +18,12 @@
 #  never copied here); only build() and verify() get their scratch paths rewritten.
 #  NOT covered: the real downloads, west, pip, the real compilers and Zephyr build (host build),
 #  whether the recalled URLs, west behaviour (project-filter, the build folder without -d, -t,
-#  --cmake-only, --freeze with inactive projects, ls-remote's peeled line), the hashed west
+#  --cmake-only, ls-remote's peeled line), the hashed west
 #  install on this Python, the SDK tarball layout and env variables are right. verify() checks the
 #  no-'-d' path and 'build -h' against the real west on the host build.
+#  Modelled from a measurement (D-136, host log 2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0):
+#  the fake west refuses 'manifest --freeze' without --active-only while manifest.project-filter is
+#  set (that message, rc 1).
 #  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
 #  zephyr/scripts/requirements-west.txt.
 # =============================================================================
@@ -79,10 +82,11 @@ check "header text: build only / no flash wrapper, SWD rule, --recover, offline 
   'grep -qF "BUILD ONLY" "$PLUGIN" && grep -qF "no flash wrapper" "$PLUGIN" && grep -qF "NEVER flash over SWD" "$PLUGIN" \
    && grep -qF -- "--recover" "$PLUGIN" && grep -qF "'"'"'west-ncs update'"'"' (and west init, pip install) needs the network" "$PLUGIN" \
    && grep -qF "chosen by Gibbs (D-92), NOT by the project" "$PLUGIN"'
-check "header text (NRF-6 new findings 5, 6, 7, 8): allowlist pins only as strong as zephyr/west.yml, bsim import not pinned, no PIP_CONSTRAINTS name, ninja -C build gap, --freeze ASSUMPTION" - eval \
+check "header text (NRF-6 new findings 5, 6, 7, 8; D-136): allowlist pins only as strong as zephyr/west.yml, bsim import not pinned, no PIP_CONSTRAINTS name, ninja -C build gap, --freeze refusal MEASURED (no ASSUMPTION left)" - eval \
   'grep -qF "The allowlisted modules are only as pinned as the revisions that zephyr/west.yml" "$PLUGIN" && grep -qF "the projects that bsim'"'"'s import brings" "$PLUGIN" \
    && ! grep -qF PIP_CONSTRAINTS "$PLUGIN" && [[ $(grep -c "bare '"'"'ninja -C build'"'"'" "$PLUGIN") == 2 ]] \
-   && grep -qF "west freezes the manifest" "$PLUGIN" && grep -qF "the first host build decides" "$PLUGIN"'
+   && grep -qF "BUILD-INFO. MEASURED on the first host build (D-136; host log" "$PLUGIN" && grep -qF "2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): plain '"'"'west manifest" "$PLUGIN" \
+   && ! grep -qF "west freezes the manifest" "$PLUGIN" && ! grep -qF "the first host build decides" "$PLUGIN"'
 check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
   'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
    && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
@@ -485,15 +489,26 @@ case \$1 in
           [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
           exit 0 ;;
-  manifest) [ -n "\${FAKE_FREEZE_RC-}" ] && exit "\$FAKE_FREEZE_RC"; echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
+  # manifest --freeze as west 1.4.0 behaves (D-136, measured on the first host build): while
+  # manifest.project-filter is set, refused without --active-only (that message, rc 1)
+  manifest) [ -n "\${FAKE_FREEZE_RC-}" ] && exit "\$FAKE_FREEZE_RC"
+            if [ -s .west/fake-project-filter ] && [[ " \$* " != *" --active-only "* ]]; then
+              echo 'FATAL ERROR: "west manifest --freeze" is not (yet) supported when the manifest.project-filter option is set. Add --active-only to freeze only the projects currently active in the workspace. Alternatively, please clear the project-filter configuration option and re-run this command, or contact the west developers if you have a use case for resolving the manifest while projects are made inactive by the project filter.' >&2
+              exit 1
+            fi
+            echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
   # build (the build-time selftest through the built west-ncs): a UF2 below -d at FAKE_STB_BASE; FAKE_STB_RC
   build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
          d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
          mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_STB_BASE:-0x27000}"; exit 0 ;;
   # active projects; FAKE_MATTER=list: matter still listed
   list) [ "\${2-}" = -f ] && { echo "nrf nrf"; echo "zephyr zephyr"; echo "hal_nordic modules/hal/nordic"; [ "\${FAKE_MATTER-}" = list ] && echo "matter modules/lib/matter"; } ; exit 0 ;;
-  # config: 'manifest.project-filter' reads back what the plugin set (FAKE_PF overrides)
-  config) [ "\$#" = 2 ] && [ "\$2" = manifest.project-filter ] && echo "\${FAKE_PF--matter}"; exit 0 ;;
+  # config: 'config manifest.project-filter -- VALUE' stores VALUE in the workspace (.west/, as west's
+  # local config); 'config manifest.project-filter' reads it back (FAKE_PF, even empty, overrides)
+  config) if [ "\$#" = 4 ] && [ "\$2" = manifest.project-filter ] && [ "\$3" = -- ]; then mkdir -p .west; printf '%s\n' "\$4" >.west/fake-project-filter
+          elif [ "\$#" = 2 ] && [ "\$2" = manifest.project-filter ]; then
+            if [ -n "\${FAKE_PF+x}" ]; then echo "\$FAKE_PF"; else cat .west/fake-project-filter 2>/dev/null || true; fi
+          fi; exit 0 ;;
 esac
 EOF
 chmod 755 "$B"/*
@@ -512,6 +527,7 @@ runbuild() {
 mkrel
 runbuild "$TMP/b1"
 cp "$B/log" "$TMP/b1.log"
+brc_b1=$brc
 check "build (fakes): rc 0" "$TMP/b1" eval '[[ $brc == 0 ]]'
 check "build: sha256.sum then exactly the two linux assets fetched over https from the SDK release (not the .7z)" "$TMP/b1.log" eval \
   '[[ $(grep -c "^curl " "$TMP/b1.log") == 3 ]] && grep -qF "$SDK_URL/sha256.sum" "$TMP/b1.log" \
@@ -559,12 +575,27 @@ check "build: BUILD-INFO: line 1 ncs3-4 + sdk-nrf tag+commit, zephyr 4.4.2, sdk 
    && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
-   && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.4.0" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
+   && grep -qxF -- "--- west manifest --freeze --active-only" "$O/BUILD-INFO" && grep -qxF "west==1.4.0" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
    && grep -qxF "uf2conv $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/BUILD-INFO"'
 check "build: matter excluded before west update (project-filter -matter), NCS's group-filter untouched (finding 7, D-98 e)" "$TMP/b1.log" eval \
   'grep -qxF "west config manifest.project-filter -- -matter (cwd $O/ncs)" "$TMP/b1.log" \
    && [[ $(grep -n "west config manifest.project-filter -- -matter" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "west update" "$TMP/b1.log" | cut -d: -f1) ]] \
    && ! grep -qF "group-filter" "$TMP/b1.log" && ! grep -qE "^[^#]*manifest\.group-filter" "$PLUGIN"'
+# D-136 (CONFIRMED DEFECT, measured on the first host build): west 1.4.0 refuses a plain --freeze while
+# manifest.project-filter is set. First the fake itself, then build() against it
+FW=$TMP/fw; mkdir -p "$FW/ws/.west" "$FW/nopf/.west"
+( cd "$FW/ws" && FAKEB=$B "$B/venv-west" config manifest.project-filter -- -matter \
+  && FAKEB=$B "$B/venv-west" manifest --freeze >"$FW/plain.out" 2>"$FW/plain.err"; echo "$?" >"$FW/plain.rc"
+  FAKEB=$B "$B/venv-west" manifest --freeze --active-only >"$FW/ao.out" 2>&1; echo "$?" >"$FW/ao.rc" )
+( cd "$FW/nopf" && FAKEB=$B "$B/venv-west" manifest --freeze >"$FW/nopf.out" 2>&1; echo "$?" >"$FW/nopf.rc" )
+check "mock: fake west models west 1.4.0 (D-136): project-filter set -> plain 'manifest --freeze' rc 1 with west's FATAL message, nothing on stdout; --active-only prints the frozen manifest; no filter -> plain --freeze works" "$FW/plain.err" eval \
+  '[[ $(cat "$FW/plain.rc") == 1 && ! -s $FW/plain.out ]] && grep -qF "FATAL ERROR: \"west manifest --freeze\" is not (yet) supported when the manifest.project-filter option is set. Add --active-only" "$FW/plain.err" \
+   && [[ $(cat "$FW/ao.rc") == 0 && $(cat "$FW/ao.out") == "manifest: {projects: [fake]}" ]] \
+   && [[ $(cat "$FW/nopf.rc") == 0 && $(cat "$FW/nopf.out") == "manifest: {projects: [fake]}" ]]'
+check "build: west manifest --freeze --active-only in the workspace after project-filter -matter and west update; no plain --freeze (D-136)" "$TMP/b1.log" eval \
+  'grep -qxF "west manifest --freeze --active-only (cwd $O/ncs)" "$TMP/b1.log" && ! grep -qxF "west manifest --freeze (cwd $O/ncs)" "$TMP/b1.log" \
+   && [[ $(grep -n "^west update" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west manifest --freeze --active-only" "$TMP/b1.log" | cut -d: -f1) ]] \
+   && [[ $brc_b1 == 0 ]] && ! grep -qF "FATAL ERROR" "$TMP/b1"'
 check "build: BUILD-INFO sizes: totals and one line per west project" "$O/BUILD-INFO" eval \
   'grep -qxF -- "--- sizes per west project (D-98 e)" "$O/BUILD-INFO" && grep -qE "^[0-9.]+[KMG]?	hal_nordic modules/hal/nordic$" "$O/BUILD-INFO" \
    && grep -qE "^[0-9.]+[KMG]?	zephyr zephyr$" "$O/BUILD-INFO" && grep -qE "^[0-9.]+[KMG]?	nrf nrf$" "$O/BUILD-INFO"'
@@ -684,7 +715,7 @@ runbuild "$TMP/b7g" "NCS_FREEZE_SHA256=$FZ"
 check "build: NCS_FREEZE_SHA256 set and equal -> rc 0, BUILD-INFO says pinned" "$TMP/b7g" eval \
   '[[ $brc == 0 ]] && grep -qxF "west-freeze sha256 $FZ (= NCS_FREEZE_SHA256)" "$O/BUILD-INFO"'
 runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
-check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze in" "$TMP/b7h"'
+check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze --active-only in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
 cp "$B/log" "$TMP/b7i.log"
 check "build: a filled pip_constraints() -> appended after the lock's 9 lines in /opt/ncs3-4/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \

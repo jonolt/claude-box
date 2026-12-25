@@ -99,7 +99,7 @@
 #               build dependencies" and the setuptools/wheel versions it names (the stricter
 #               fix, a hashed setuptools then --no-build-isolation, is not done in v1).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
-#     --freeze' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
+#     --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
 #     build); pip_constraints() = a constraints block (empty in v1; /opt/ncs3-4/pip-constraints.txt is
 #     always written: the lock's 9 name==version lines, then the block's lines, and the requirements install gets
 #     -c with it; BUILD-INFO names its sha256 and whether the block is empty).
@@ -140,12 +140,17 @@
 #                      manifest.project-filter -- -matter' before west update. ASSUMPTION (conf 5,
 #                      [MEMORY]): this west supports manifest.project-filter (west >= 1.1) – if not,
 #                      matter is fetched and build() FAILS after the update (modules/lib/matter exists,
-#                      or 'west list' names matter). 'west manifest --freeze' is in BUILD-INFO.
-#                      ASSUMPTION (conf 3, [MEMORY]) VERIFY BEFORE USE: west freezes the manifest
-#                      while projects are inactive or not cloned (project-filter -matter; the
-#                      group-filtered dragoon, find-my, nrf-802154, …). If it refuses, build() FAILS
-#                      at the freeze step after the whole fetch – the first host build decides
-#                      (NRF-6 new finding 5).
+#                      or 'west list' names matter). 'west manifest --freeze --active-only' is in
+#                      BUILD-INFO. MEASURED on the first host build (D-136; host log
+#                      2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): plain 'west manifest
+#                      --freeze' is REFUSED while manifest.project-filter is set ("FATAL ERROR:
+#                      "west manifest --freeze" is not (yet) supported when the
+#                      manifest.project-filter option is set. Add --active-only to freeze only the
+#                      projects currently active in the workspace."), so the old ASSUMPTION (NRF-6
+#                      new finding 5: west freezes with inactive projects) was wrong. build() runs
+#                      '--freeze --active-only': it freezes the active projects only (matter
+#                      excluded; the group-filtered ones too, [INFERENCE] from west's "currently
+#                      active"), which is exactly what west update checked out.
 #   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
 #                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
@@ -253,7 +258,7 @@ ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
 ZEPHYR_REV=ncs-v3.4.3
 ZEPHYR_URL=https://github.com/nrfconnect/sdk-zephyr
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
-# sha256 of 'west manifest --freeze' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g). Empty
+# sha256 of 'west manifest --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g; D-136). Empty
 # in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
 NCS_FREEZE_SHA256=""
 # build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
@@ -834,8 +839,10 @@ build() {
   projs=$(cd "$P/ncs" && "$P/venv/bin/west" list -f '{name} {path}') || fail "west list in $P/ncs failed"
   ! printf '%s\n' "$projs" | grep -q '^matter ' || fail "west list still names matter as active: project-filter not applied (D-98 e)"
   [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
-  # the frozen manifest (every project at the SHA it is checked out at), its sha256 against the pin (D-98 g)
-  freeze=$(cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze) || fail "west manifest --freeze in $P/ncs failed"
+  # the frozen manifest (every ACTIVE project at the SHA it is checked out at), its sha256 against the
+  # pin (D-98 g). --active-only (D-136, measured on the first host build): west 1.4.0 refuses a plain
+  # --freeze while manifest.project-filter is set; the active projects are the ones west update fetched
+  freeze=$(cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze --active-only) || fail "west manifest --freeze --active-only in $P/ncs failed"
   fsha=$(printf '%s\n' "$freeze" | sha256sum | cut -d' ' -f1)
   [ -z "$NCS_FREEZE_SHA256" ] || [ "$fsha" = "$NCS_FREEZE_SHA256" ] \
     || fail "the frozen manifest's sha256 is $fsha, not NCS_FREEZE_SHA256 $NCS_FREEZE_SHA256 (a manifest project's tag moved?)"
@@ -903,7 +910,7 @@ build() {
     if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze sha256 $fsha (= NCS_FREEZE_SHA256)"
     else echo "west-freeze sha256 $fsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
     echo "pip constraints: $pcinfo"
-    echo "--- west manifest --freeze"
+    echo "--- west manifest --freeze --active-only"
     printf '%s\n' "$freeze"
     echo "--- pip freeze"
     "$P/venv/bin/pip" freeze
