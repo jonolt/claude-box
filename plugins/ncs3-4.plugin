@@ -5,6 +5,12 @@
 # @path: /opt/ncs3-4/bin
 # @git-safe: /opt/ncs3-4/ncs/*
 # ---- body ----
+# Naming policy (user decision D-132, 2026-12-25): for product support, the NCS major and minor
+# version never change inside a plugin – the plugin name carries them (ncs3-4 = NCS v3.4.x,
+# installed below /opt/ncs3-4). Only a patch update (v3.4.3 -> v3.4.4) may stay in this file, as
+# an @version bump. A new minor is a new plugin file next to this one (e.g. ncs3-5, /opt/ncs3-5),
+# so a project keeps its toolchain until it moves to the new plugin on purpose.
+#
 # nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
 # Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
 # (copy the .uf2 to the bootloader's mass-storage volume) – user decision D-92: this plugin has
