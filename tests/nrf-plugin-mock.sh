@@ -48,10 +48,10 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 # 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
 # would cut functions short); each function under test must exist (declare -F)
 sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
-for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail req_tree selftest_files judge_default build verify; do
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail pip_constraints req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -79,10 +79,15 @@ pins_ok() {
     && [[ $(grep -c "^NCS_COMMIT=" "$1") == 1 && $(grep -c "^SDK_SUM_SHA256=" "$1") == 1 && $(grep -c "^ZEPHYR_COMMIT=" "$1") == 1 ]] \
     && grep -qE '^NCS_COMMIT="([0-9a-f]{40})?"( |$)' "$1" && grep -qE '^SDK_SUM_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
     && grep -qE '^ZEPHYR_COMMIT="([0-9a-f]{40})?"( |$)' "$1" \
-    && ! grep -vE '^SDK_SUM_SHA256=' "$1" | grep -qE '[0-9a-f]{64}'
+    && [[ $(grep -c "^NCS_FREEZE_SHA256=" "$1") == 1 ]] && grep -qE '^NCS_FREEZE_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
+    && ! sed '/^pip_constraints() {$/,/^}$/d' "$1" | grep -vE '^(SDK_SUM_SHA256|NCS_FREEZE_SHA256)=' | grep -qE '[0-9a-f]{64}'
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
+check "pins (v1, D-98 g): NCS_FREEZE_SHA256 empty, pip_constraints() empty; the header says what is NOT pinned" - eval \
+  'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" && [[ -z $(source "$TMP/plugin.sh"; pip_constraints) ]] \
+   && grep -qF "What is pinned NOW" "$PLUGIN" && grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "NOT done in v1" "$PLUGIN" \
+   && ! grep -qF "a moved tag or a replaced release then fails the build" "$PLUGIN"'
 check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT still empty" - eval \
   'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \
    && grep -qxF "ZEPHYR_COMMIT=\"d3802faa1ae4b60a4434cd87329bd100164d8a91\"" "$PLUGIN" && grep -qxF "NCS_COMMIT=\"\"            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)" "$PLUGIN"'
@@ -401,7 +406,7 @@ case \$1 in
           [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
           exit 0 ;;
-  manifest) echo "manifest: {projects: [fake]}" ;;
+  manifest) [ -n "\${FAKE_FREEZE_RC-}" ] && exit "\$FAKE_FREEZE_RC"; echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
   # build (the build-time selftest through the built west-ncs): a UF2 below -d at FAKE_STB_BASE; FAKE_STB_RC
   build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
          d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
@@ -441,6 +446,11 @@ check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
+check "build: v1 without constraints: no -c, no constraints file, BUILD-INFO says so (D-98 g)" "$O/BUILD-INFO" eval \
+  '! grep -qF -- " -c " "$TMP/b1.log" && [[ ! -e $O/pip-constraints.txt ]] && grep -qxF "pip constraints: none (pip_constraints() is empty in v1: PyPI as resolved at build time)" "$O/BUILD-INFO"'
+FZ=$(printf '%s\n' "manifest: {projects: [fake]}" | sha256sum | cut -d' ' -f1)
+check "build: BUILD-INFO records the frozen manifest and its sha256 (not pinned in v1)" "$O/BUILD-INFO" eval \
+  'grep -qxF "west-freeze sha256 $FZ (not pinned: NCS_FREEZE_SHA256 empty)" "$O/BUILD-INFO" && grep -qxF "manifest: {projects: [fake]}" "$O/BUILD-INFO"'
 check "build: pip install west, then the three build-only requirements files in one call (finding 12, D-98 f)" "$TMP/b1.log" eval \
   'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-build.txt" "$TMP/b1.log" \
    && [[ $(grep -c "^pip install" "$TMP/b1.log") == 2 ]] && ! grep -qE "requirements(-(build-test|run-test|extras|compliance|actions))?\.txt" "$TMP/b1.log"'
@@ -546,6 +556,22 @@ runbuild "$TMP/b7o" "" FAKE_PF=
 cp "$B/log" "$TMP/b7o.log"
 check "build: project-filter does not read back as -matter -> fails before west update" "$TMP/b7o" eval \
   '[[ $brc != 0 ]] && grep -qF "reads back as" "$TMP/b7o" && ! grep -qF "west update" "$TMP/b7o.log"'
+runbuild "$TMP/b7f" "NCS_FREEZE_SHA256=$FZ" FAKE_FREEZE_X=-moved
+check "build: NCS_FREEZE_SHA256 set and the frozen manifest differs -> fails naming both (finding 3, D-98 g)" "$TMP/b7f" eval \
+  '[[ $brc != 0 ]] && grep -qF "not NCS_FREEZE_SHA256 $FZ" "$TMP/b7f" && grep -qF "frozen manifest" "$TMP/b7f"'
+runbuild "$TMP/b7g" "NCS_FREEZE_SHA256=$FZ"
+check "build: NCS_FREEZE_SHA256 set and equal -> rc 0, BUILD-INFO says pinned" "$TMP/b7g" eval \
+  '[[ $brc == 0 ]] && grep -qxF "west-freeze sha256 $FZ (= NCS_FREEZE_SHA256)" "$O/BUILD-INFO"'
+runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
+check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze in" "$TMP/b7h"'
+runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
+cp "$B/log" "$TMP/b7i.log"
+check "build: a filled pip_constraints() -> written to /opt/nrf/pip-constraints.txt, both pip installs get -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
+  '[[ $brc == 0 ]] && grep -qxF "west==1.4.0" "$O/pip-constraints.txt" && grep -qxF "pip install -c $O/pip-constraints.txt west" "$TMP/b7i.log" \
+   && grep -qF "pip install -c $O/pip-constraints.txt -r $O/ncs/zephyr/scripts/requirements-base.txt" "$TMP/b7i.log" \
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1)" "$O/BUILD-INFO"'
+runbuild "$TMP/b7j" 'pip_constraints() { printf "%s\n" "# only a comment" ""; }'
+check "build: a pip_constraints() with only comments/blank lines counts as empty -> no -c" "$TMP/b7j" eval '[[ $brc == 0 ]] && ! grep -qF -- " -c " "$B/log" && [[ ! -e $O/pip-constraints.txt ]]'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
 runbuild "$TMP/b7b" "" FAKE_ZV=4.4.7

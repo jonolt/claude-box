@@ -49,8 +49,27 @@
 #   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
 #     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
 #     sdk-nrf tag then fails the build too.
-#   URLs and asset-name patterns are recalled, not checked (no github in the box): a wrong one
-#   fails the download loudly.
+#   The asset names match the facts bundle's sha256.sum (:43, :154); the release URL pattern is
+#   recalled, not checked (no github in the box): a wrong one fails the download loudly.
+#
+# What is pinned NOW (v1, NRF-5 findings 2 and 3, D-98 g) – and what is not:
+#   pinned:     the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
+#               (ZEPHYR_COMMIT), and with it zephyr's own west.yml, from which NCS imports its
+#               allowlisted modules (facts ncs-west.yml:69-114); the NCS and Zephyr versions (VERSION
+#               files, checked).
+#   NOT pinned: the sdk-nrf commit (NCS_COMMIT empty: the tag as it is now); the NCS manifest
+#               projects whose revision is a tag, not a SHA – mcuboot, mbedtls, oberon-psa-crypto,
+#               trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3), memfault-firmware-sdk (1.47.0)
+#               (facts ncs-west.yml:131,144,148,152,156,260) – a moved tag there goes unnoticed
+#               until NCS_FREEZE_SHA256 is set; all Python packages (PIP_CONSTRAINTS empty: PyPI as
+#               it resolves at build time, no hashes).
+#   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
+#     --freeze' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
+#     build); pip_constraints() = a constraints block (empty: pip runs without -c and BUILD-INFO
+#     says so; non-empty: written to /opt/nrf/pip-constraints.txt and every pip install gets -c).
+#     To fill: BUILD-INFO line 1 -> NCS_COMMIT, 'west-freeze sha256' -> NCS_FREEZE_SHA256, the
+#     '--- pip freeze' lines -> pip_constraints(), then bump @version. Hashes (pip
+#     --require-hashes) only later, if pip accepts them for this set: NOT done in v1.
 #
 # Layout (everything below /opt/nrf, read-only in the image):
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
@@ -87,7 +106,8 @@
 #                      which adds build-test, run-test, extras and compliance (facts zephyr/scripts/
 #                      requirements.txt:1-5). The two nrf files are not in the facts bundle: build()
 #                      follows their -r/-c includes and fails if one pulls in a left-out zephyr file.
-#                      Versions as PyPI resolved them at build time, no hashes; 'pip freeze' in BUILD-INFO
+#                      Versions as PyPI resolved them at build time unless pip_constraints() is
+#                      filled (empty in v1), no hashes; 'pip freeze' in BUILD-INFO
 #   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
@@ -147,8 +167,8 @@
 # Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
 # SHAs as the manifest names them; nrf's commit recorded, pinnable, NOT pinned yet; zephyr's commit
 # pinned by ZEPHYR_COMMIT), the Zephyr SDK release assets (sha256 against the release's own
-# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (unpinned, no
-# hashes; recorded by pip freeze).
+# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (unpinned in v1:
+# pip_constraints() is empty, no hashes; recorded by pip freeze).
 
 set -euo pipefail
 P=/opt/nrf
@@ -165,6 +185,9 @@ SDK_SUM_SHA256="ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a
 # resolved on 2026-12-24 (facts zephyr-commit.txt:1; D-98 a). Empty: record only
 ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
+# sha256 of 'west manifest --freeze' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g). Empty
+# in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
+NCS_FREEZE_SHA256=""
 # build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
 # ASSUMPTION (conf 6, [MEMORY]): nrf's two files sit in nrf/scripts/ next to its requirements.txt
 REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt)
@@ -382,6 +405,14 @@ zephyr_version() {
 
 fail() { echo "nrf: $*" >&2; exit 1; }
 
+# pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines, e.g. the
+# '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: pip installs without -c and
+# BUILD-INFO says "pip constraints: none". Comment and blank lines do not count.
+pip_constraints() {
+  cat <<'EOF'
+EOF
+}
+
 # req_tree FILE [DEPTH] – FILE and every file it includes with -r/--requirement/-c/--constraint
 # (relative to the including file), one per line, depth-first; status 1 (message on stderr) for an
 # included file that is missing or an include chain deeper than 8
@@ -497,7 +528,7 @@ EOF
 
 build() {
   export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha
   # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
   mkdir -p "$P/bin" /tmp/dl
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -538,9 +569,16 @@ build() {
     [ "$v" = "$SDK_VERSION" ] || fail "$SDK_DIR/sdk_version says $v, not $SDK_VERSION"
   fi
 
-  # 2. west in a venv, 3. the NCS workspace
+  # 2. west in a venv, 3. the NCS workspace. pip constraints if the block is filled (D-98 g)
+  local -a pipc=()
+  local pcinfo="none (pip_constraints() is empty in v1: PyPI as resolved at build time)"
+  if pip_constraints | grep -qvE '^[[:space:]]*(#|$)'; then
+    pip_constraints > "$P/pip-constraints.txt"
+    pipc=(-c "$P/pip-constraints.txt")
+    pcinfo="$P/pip-constraints.txt sha256 $(sha256sum "$P/pip-constraints.txt" | cut -d' ' -f1)"
+  fi
   python3 -m venv "$P/venv"
-  "$P/venv/bin/pip" install west
+  "$P/venv/bin/pip" install "${pipc[@]}" west
   "$P/venv/bin/west" init -m "$NCS_URL" --mr "$NCS_TAG" "$P/ncs" || fail "west init of $NCS_URL at $NCS_TAG failed (tag missing?)"
   # the pin right after init, before the long 'west update' (NRF-4, finding 8)
   head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
@@ -556,6 +594,11 @@ build() {
   projs=$(cd "$P/ncs" && "$P/venv/bin/west" list -f '{name} {path}') || fail "west list in $P/ncs failed"
   ! printf '%s\n' "$projs" | grep -q '^matter ' || fail "west list still names matter as active: project-filter not applied (D-98 e)"
   [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
+  # the frozen manifest (every project at the SHA it is checked out at), its sha256 against the pin (D-98 g)
+  freeze=$(cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze) || fail "west manifest --freeze in $P/ncs failed"
+  fsha=$(printf '%s\n' "$freeze" | sha256sum | cut -d' ' -f1)
+  [ -z "$NCS_FREEZE_SHA256" ] || [ "$fsha" = "$NCS_FREEZE_SHA256" ] \
+    || fail "the frozen manifest's sha256 is $fsha, not NCS_FREEZE_SHA256 $NCS_FREEZE_SHA256 (a manifest project's tag moved?)"
   zc=$(git -C "$P/ncs/zephyr" rev-parse HEAD) || fail "git rev-parse in $P/ncs/zephyr failed"
   [ -z "$ZEPHYR_COMMIT" ] || [ "$zc" = "$ZEPHYR_COMMIT" ] \
     || fail "ncs/zephyr is at $zc, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (sdk-zephyr's ncs-v3.4.3 moved?)"
@@ -576,7 +619,7 @@ build() {
   done
   t=$(printf '%s' "$reqs" | grep -E "/zephyr/scripts/$REQ_LEFT_OUT\$" || true)
   [ -z "$t" ] || fail "the build-only requirements pull in a left-out zephyr file (D-98 f): ${t//$'\n'/, }"
-  "$P/venv/bin/pip" install "${req[@]}"
+  "$P/venv/bin/pip" install "${pipc[@]}" "${req[@]}"
 
   # 5. selftests (track 1 converts with the workspace's own uf2conv.py)
   uf2c=$(find "$P/ncs/zephyr/scripts" -name uf2conv.py -type f)
@@ -611,8 +654,11 @@ build() {
     echo "uf2conv $uf2c"
     echo "pip requirements: $(printf '%s' "$reqs" | sort -u | sed "s#^$P/ncs/##" | tr '\n' ' ')"
     echo "built $built"
+    if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze sha256 $fsha (= NCS_FREEZE_SHA256)"
+    else echo "west-freeze sha256 $fsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
+    echo "pip constraints: $pcinfo"
     echo "--- west manifest --freeze"
-    ( cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze )
+    printf '%s\n' "$freeze"
     echo "--- pip freeze"
     "$P/venv/bin/pip" freeze
     echo "--- sizes"
