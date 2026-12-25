@@ -1206,6 +1206,9 @@ if (( first )); then
   done < <(as_claude find "$claude_run" -mindepth 1 -maxdepth 1 -type d -name 'claude-box-session.*' 2>/dev/null || true)
 fi
 cleanup() {
+  # Runs with errexit OFF: the EXIT trap calls it as 'cleanup || true', and bash ignores set -e
+  # inside a function called on the left of '||' (nounset still applies). Guard every step
+  # explicitly ('|| true', 'if', '&&') – never rely on set -e to stop before a later step.
   # Session file (step 8) first – it describes a session that is over now.
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
