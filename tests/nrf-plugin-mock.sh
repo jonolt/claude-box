@@ -251,6 +251,19 @@ for form in "build -h" "build --help -b xiao_ble app" "-h build"; do
   check "wrapper: '$form' is exec'd unchanged (help builds nothing): rc 0, no UF2 check, no exit 4" "$TMP/n9h" eval \
     '[[ $rc == 0 ]] && grep -qxF "FAKE-WEST $(set -- $form; echo $#):$form" "$TMP/n9h.out" && ! grep -qF "west-ncs:" "$TMP/n9h.err" && ! grep -qF FAKE-WEST-CONFIG "$TMP/n9h.err"'
 done
+# NRF-6 new finding 2: west's device commands and build's device targets -> exit 4 before west runs
+rm -rf "$W/build"
+for form in "flash" "debug" "debugserver" "attach" "rtt" "-v flash -r uf2" "-z /x flash" "build -t flash" "build -tdebug" \
+            "build --target debugserver" "build --target=attach" "build -b xiao_ble app -t flash" "build -t menuconfig -t flash" "flash -h"; do
+  # shellcheck disable=SC2086
+  wn "$TMP/nf" "$TMP/west-ncs" $form
+  check "wrapper: '$form' -> exit 4, 'builds only', west not run" "$TMP/nf" eval \
+    '[[ $rc == 4 ]] && grep -qF "west-ncs: refusing" "$TMP/nf.err" && grep -qF "builds only; flash on the host" "$TMP/nf.err" && ! grep -q "^FAKE-WEST" "$TMP/nf.out" && ! grep -qF FAKE-WEST-CONFIG "$TMP/nf.err"'
+done
+wn "$TMP/nf2" env FAKE_NOUF2=1 "$TMP/west-ncs" build -t flashx -b xiao_ble app
+check "wrapper: 'build -t flashx' (not a device target) -> runs, -t exemption (rc 0)" "$TMP/nf2" eval '[[ $rc == 0 ]] && grep -q "^FAKE-WEST" "$TMP/nf2.out"'
+wn "$TMP/nf3" env FAKE_NOUF2=1 "$TMP/west-ncs" build -b xiao_ble app -- -t flash
+check "wrapper: '-t flash' only after '--' (a cmake arg) is not a west target -> not refused (exit 4 for no UF2)" "$TMP/nf3" eval '[[ $rc == 4 ]] && ! grep -qF "refusing" "$TMP/nf3.err"'
 wn "$TMP/n9u" env FAKE_NOUF2=1 "$TMP/west-ncs" build -b xiao_ble app -- -t menuconfig
 check "wrapper: '-t' only after '--' (a cmake arg) does not exempt -> exit 4" "$TMP/n9u" eval '[[ $rc == 4 ]]'
 mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
@@ -491,11 +504,17 @@ check "build: ncs-env without a command -> usage, rc 2; with one -> runs it in t
   '[[ $rc == 2 ]] && grep -qF usage "$TMP/ne" && [[ $(env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" sh -c "echo \$ZEPHYR_SDK_INSTALL_DIR") == "$O/zephyr-sdk-1.0.1" ]]'
 # NRF-4 finding 1: ncs-env refuses what would build or flash without the UF2 check; the rest runs
 ne() { : >"$B/log"; rc=0; env -i PATH=/usr/bin:/bin FAKEB="$B" "$O/bin/ncs-env" "$@" >"$TMP/ne" 2>&1 || rc=$?; }
-for c in "west build -b xiao_ble app" "west -v build" "west -z /x build -d b app" "$O/venv/bin/west build" "west flash" "ninja" "ninja -C build" "cmake --build build"; do
+for c in "west build -b xiao_ble app" "west -v build" "west -z /x build -d b app" "$O/venv/bin/west build" "west build -t flash" "ninja" "ninja -C build" "cmake --build build"; do
   # shellcheck disable=SC2086
   ne $c
   check "build: ncs-env refuses '$c' -> exit 4, points to west-ncs, nothing run" "$TMP/ne" eval \
     '[[ $rc == 4 ]] && grep -qF "ncs-env: refusing" "$TMP/ne" && grep -qF "west-ncs build" "$TMP/ne" && [[ ! -s $B/log ]]'
+done
+for c in "west flash" "west debug" "west debugserver" "west attach" "west rtt" "west -v flash" "$O/venv/bin/west -z /x attach"; do
+  # shellcheck disable=SC2086
+  ne $c
+  check "build: ncs-env refuses '$c' -> exit 4, build only, nothing run (NRF-6 new finding 2)" "$TMP/ne" eval \
+    '[[ $rc == 4 ]] && grep -qF "ncs-env: refusing" "$TMP/ne" && grep -qF "builds only; flash on the host" "$TMP/ne" && [[ ! -s $B/log ]]'
 done
 for c in "west list" "west -z /x list" "west config build.dir-fmt"; do
   # shellcheck disable=SC2086

@@ -8,7 +8,10 @@
 # nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
 # Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
 # (copy the .uf2 to the bootloader's mass-storage volume) – user decision D-92: this plugin has
-# no flash wrapper, and nothing in it writes to a device.
+# no flash wrapper, and nothing in it writes to a device. Both wrappers refuse west's device
+# commands with exit 4 (NRF-6 new finding 2): flash, debug, debugserver, attach, rtt, and
+# 'build -t flash|debug|debugserver|attach' (xiao_ble names uf2 and blackmagicprobe runners,
+# facts zephyr/xiao_ble/board.cmake:6,12-13).
 #
 # Two tracks (the project's fw/TOOLCHAIN.md "At a glance"):
 #   track 1  bare metal (fw/m1): Debian's arm-none-eabi gcc/binutils from @apt, GNU make, python3.
@@ -117,9 +120,11 @@
 #                      without -d in a fresh folder and again from inside its build folder, and the
 #                      default build), never flashed
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
-#                      every zephyr.uf2 below the build folder (see "UF2 check")
+#                      every zephyr.uf2 below the build folder (see "UF2 check"); refuses flash, debug,
+#                      debugserver, attach, rtt and build -t flash|debug|debugserver|attach (exit 4)
 #   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
-#                      refuses west build, west flash, ninja and cmake --build (exit 4, use west-ncs)
+#                      refuses west build, ninja and cmake --build (exit 4, use west-ncs) and west
+#                      flash/debug/debugserver/attach/rtt (exit 4, build only)
 #   BUILD-INFO         versions, commits, checksums, the frozen manifest, pip freeze, sizes
 # Size: the project's own estimate for track 2 is ~8-10 GB (fw/TOOLCHAIN.md:29, not shallow);
 #   this image's real size is in BUILD-INFO ('--- sizes': SDK, workspace, venv, and one line per west
@@ -269,7 +274,9 @@ export PYTHONDONTWRITEBYTECODE=1
 EOF
 }
 
-# west_ncs_run – the west-ncs wrapper's part after the env: any command but 'build' is exec'd;
+# west_ncs_run – the west-ncs wrapper's part after the env: flash, debug, debugserver, attach, rtt
+# and 'build -t flash|debug|debugserver|attach' (-tX, --target=X too) exit 4 before west runs
+# (build only, flashing on the host; NRF-6 new finding 2); any other command but 'build' is exec'd;
 # 'build' runs, and on success every zephyr.uf2 below its build folder goes through the UF2 check
 # (exit 3 on a wrong one). The build folder: -d DIR, -dDIR, --build-dir DIR, --build-dir=DIR after
 # the command word. Words after '--' (cmake args) are not parsed. -z/--zephyr-base before the
@@ -292,10 +299,12 @@ EOF
 west_ncs_run() {
   printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
   cat <<'EOF'
-_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg="" _ncs_help=""
+_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg="" _ncs_help="" _ncs_dev=""
+_ncs_tgt() { case $1 in flash|debug|debugserver|attach) _ncs_dev=1 ;; esac; }
 for _ncs_a in "$@"; do
   if [ -n "$_ncs_next" ]; then
     [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
+    [ "$_ncs_next" = t ] && _ncs_tgt "$_ncs_a"
     _ncs_next=""; continue
   fi
   [ "$_ncs_a" = -- ] && break
@@ -311,11 +320,18 @@ for _ncs_a in "$@"; do
       -d|--build-dir) _ncs_next=d ;;
       --build-dir=*) _ncs_bdir=${_ncs_a#--build-dir=} ;;
       -d?*) _ncs_bdir=${_ncs_a#-d} ;;
-      -t|--target) _ncs_next=skip; _ncs_noimg=1 ;;
-      -t?*|--target=*|--cmake-only) _ncs_noimg=1 ;;
+      -t|--target) _ncs_next=t; _ncs_noimg=1 ;;
+      --target=*) _ncs_tgt "${_ncs_a#--target=}"; _ncs_noimg=1 ;;
+      -t?*) _ncs_tgt "${_ncs_a#-t}"; _ncs_noimg=1 ;;
+      --cmake-only) _ncs_noimg=1 ;;
     esac
   fi
 done
+case $_ncs_cmd in flash|debug|debugserver|attach|rtt) _ncs_dev=1 ;; esac
+if [ -n "$_ncs_dev" ]; then
+  echo "west-ncs: refusing '$*' – this image builds only; flash on the host (copy the .uf2 to the XIAO's UF2 drive, D-92)" >&2
+  exit 4
+fi
 [ "$_ncs_cmd" = build ] && [ -z "$_ncs_help" ] || exec west "$@"
 _ncs_off=""; [ "${NRF_UF2_BASE:-}" = off ] && _ncs_off=1
 if [ -z "$_ncs_bdir" ] && [ -z "$_ncs_off" ]; then
@@ -360,14 +376,16 @@ EOF
 }
 
 # ncs_env_run – the ncs-env wrapper's part after the env: runs "$@", except the commands that
-# would build or flash without west-ncs's UF2 check (NRF-4, finding 1): west build / west flash
-# (global options before the command word skipped, -z/--zephyr-base with its value), ninja, and
-# cmake --build. Those exit 4 with a pointer to west-ncs. Not caught: the same commands hidden in
+# would build without west-ncs's UF2 check (NRF-4, finding 1): west build (global options before the
+# command word skipped, -z/--zephyr-base with its value), ninja, and cmake --build – exit 4 with a
+# pointer to west-ncs; and west's device commands flash, debug, debugserver, attach, rtt – exit 4,
+# build only (NRF-6 new finding 2). Not caught: the same commands hidden in
 # a shell (ncs-env sh -c 'west build'), 'python3 -m west', make with a Makefile generator.
 ncs_env_run() {
   cat <<'EOF'
 [ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }
 _ncs_no() { echo "ncs-env: refusing '$*' – it would skip the UF2 check; build with west-ncs build (e.g. west-ncs build -b xiao_ble --no-sysbuild APP)" >&2; exit 4; }
+_ncs_dev() { echo "ncs-env: refusing '$*' – this image builds only; flash on the host (copy the .uf2 to the XIAO's UF2 drive, D-92)" >&2; exit 4; }
 case ${1##*/} in
     west)
       _ncs_skip=""
@@ -376,7 +394,8 @@ case ${1##*/} in
         case $_ncs_a in
           -z|--zephyr-base) _ncs_skip=1 ;;
           -*) ;;
-          build|flash) _ncs_no "$@" ;;
+          build) _ncs_no "$@" ;;
+          flash|debug|debugserver|attach|rtt) _ncs_dev "$@" ;;
           *) break ;;
         esac
       done ;;
