@@ -97,8 +97,10 @@
 #     Otherwise the wrapper exits 3: an image at 0x26000 "flashes over UF2 without complaint and
 #     then never runs" (fw/TOOLCHAIN.md:61). Exit 4: no zephyr.uf2 was checked after a successful
 #     build, or (before building) the build folder cannot be told (build.dir-fmt with a
-#     {placeholder}: pass -d). NRF_UF2_BASE=off skips the check (e.g. an MCUboot image, or
-#     -t menuconfig / --cmake-only, which write no UF2).
+#     {placeholder}: pass -d). Not exit 4 (D-98 h): a build with -t/--target TARGET or
+#     --cmake-only, which produces no image – it ends rc 0 with a note when no zephyr.uf2 exists
+#     (a zephyr.uf2 that does exist is still checked). NRF_UF2_BASE=off skips the check (e.g. an
+#     MCUboot image, or a build with CONFIG_BUILD_OUTPUT_UF2 off).
 #
 # Devices: none needed to build. Logs: start the session with --serial on a USB-UART bridge
 #   (like the ESP board's CP2102N), e.g. the XIAO's UART pins on a CP210x/FTDI cable with a USB
@@ -210,14 +212,17 @@ EOF
 #   2. else 'west config build.dir-fmt' (read offline from west's config files): unset -> ./build;
 #      a plain value -> that folder; a value with a {placeholder}, or west config failing in any
 #      other way -> exit 4 BEFORE the build (the output folder is not known: pass -d);
-#   3. a build that ends rc 0 with no zephyr.uf2 checked -> exit 4 (e.g. -t menuconfig,
-#      --cmake-only, CONFIG_BUILD_OUTPUT_UF2 off: set NRF_UF2_BASE=off for those).
+#   3. a build that ends rc 0 with no zephyr.uf2 checked -> exit 4 (e.g. CONFIG_BUILD_OUTPUT_UF2
+#      off: set NRF_UF2_BASE=off), except with -t/--target TARGET (-tX, --target=X) or --cmake-only
+#      (no image produced, D-98 h): then rc 0 and a note.
+# ASSUMPTION (conf 6, [MEMORY]): -t/--target and --cmake-only are west build's option names
+# (TODO: confirm in 'west build -h' on the host build).
 # ASSUMPTION (conf 5, [MEMORY]): west build without -d uses the cwd when it is a build folder,
 # else build.dir-fmt (default 'build'); 'west config KEY' prints nothing and exits 1 when unset.
 west_ncs_run() {
   printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
   cat <<'EOF'
-_ncs_cmd="" _ncs_bdir="" _ncs_next=""
+_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg=""
 for _ncs_a in "$@"; do
   if [ -n "$_ncs_next" ]; then
     [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
@@ -235,6 +240,8 @@ for _ncs_a in "$@"; do
       -d|--build-dir) _ncs_next=d ;;
       --build-dir=*) _ncs_bdir=${_ncs_a#--build-dir=} ;;
       -d?*) _ncs_bdir=${_ncs_a#-d} ;;
+      -t|--target) _ncs_next=skip; _ncs_noimg=1 ;;
+      -t?*|--target=*|--cmake-only) _ncs_noimg=1 ;;
     esac
   fi
 done
@@ -269,8 +276,12 @@ while IFS= read -r -d '' _ncs_u; do
     exit 3
   fi
 done < <(find "$_ncs_bdir" -name zephyr.uf2 -type f -print0 2>/dev/null)
+if [ "$_ncs_n" = 0 ] && [ -n "$_ncs_noimg" ]; then
+  echo "west-ncs: no zephyr.uf2 below $_ncs_bdir – none expected (-t/--target or --cmake-only)" >&2
+  exit 0
+fi
 if [ "$_ncs_n" = 0 ]; then
-  echo "west-ncs: the build succeeded but no zephyr.uf2 below $_ncs_bdir was checked (CONFIG_BUILD_OUTPUT_UF2=y? a build without a UF2, e.g. -t menuconfig: NRF_UF2_BASE=off) – exit 4" >&2
+  echo "west-ncs: the build succeeded but no zephyr.uf2 below $_ncs_bdir was checked (CONFIG_BUILD_OUTPUT_UF2=y? a build that writes no UF2 on purpose: NRF_UF2_BASE=off) – exit 4" >&2
   exit 4
 fi
 exit 0

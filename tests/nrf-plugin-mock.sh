@@ -225,6 +225,19 @@ rm -rf "$W/build"
 wn "$TMP/n9" env FAKE_NOUF2=1 "$TMP/west-ncs" build app
 check "wrapper: build rc 0 but no zephyr.uf2 -> exit 4 (not 0) naming CONFIG_BUILD_OUTPUT_UF2 and NRF_UF2_BASE=off" "$TMP/n9" eval \
   '[[ $rc == 4 ]] && grep -qF "CONFIG_BUILD_OUTPUT_UF2=y?" "$TMP/n9.err" && grep -qF "no zephyr.uf2 below build was checked" "$TMP/n9.err" && grep -qF "NRF_UF2_BASE=off" "$TMP/n9.err"'
+# D-98 (h): -t TARGET / --cmake-only produce no image -> no exit 4; a plain build without UF2 still exits 4
+for form in "-t menuconfig" "-tguiconfig" "--target pristine" "--target=rom_report" "--cmake-only"; do
+  # shellcheck disable=SC2086
+  wn "$TMP/n9t" env FAKE_NOUF2=1 "$TMP/west-ncs" build $form -b xiao_ble app
+  check "wrapper: '$form' with no zephyr.uf2 -> rc 0, note 'none expected' (D-98 h)" "$TMP/n9t" eval \
+    '[[ $rc == 0 ]] && grep -qF "none expected (-t/--target or --cmake-only)" "$TMP/n9t.err"'
+done
+wn "$TMP/n9u" env FAKE_NOUF2=1 "$TMP/west-ncs" build -b xiao_ble app -- -t menuconfig
+check "wrapper: '-t' only after '--' (a cmake arg) does not exempt -> exit 4" "$TMP/n9u" eval '[[ $rc == 4 ]]'
+mkdir -p "$W/build/zephyr"; "$F/mkuf2" "$W/build/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
+wn "$TMP/n9v" env FAKE_NOUF2=1 "$TMP/west-ncs" build -t menuconfig
+check "wrapper: '-t menuconfig' with a wrong zephyr.uf2 present -> still checked, exit 3" "$TMP/n9v" eval '[[ $rc == 3 ]] && grep -qF "$GUARD_TEXT" "$TMP/n9v.err"'
+rm -rf "$W/build"
 wn "$TMP/n9b" env FAKE_NOUF2=1 NRF_UF2_BASE=off "$TMP/west-ncs" build -t menuconfig
 check "wrapper: no zephyr.uf2 with NRF_UF2_BASE=off -> rc 0, check skipped (the escape)" "$TMP/n9b" eval '[[ $rc == 0 ]] && grep -qF "UF2 check skipped" "$TMP/n9b.err"'
 mkdir -p "$W/build/a/zephyr" "$W/build/b/zephyr"; "$F/mkuf2" "$W/build/a/zephyr/zephyr.uf2" 0x27000; "$F/mkuf2" "$W/build/b/zephyr/zephyr.uf2" 0x0 0xADA52840 0x20040000 0x1
