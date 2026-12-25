@@ -406,15 +406,29 @@ cat >"$B/git" <<'EOF'
 #!/bin/bash
 echo "git $*" >>"$FAKEB/log"
 # ls-remote of sdk-zephyr's tag (NRF-6 new finding 4): an annotated tag at 5555… (tag object 9999…);
-# FAKE_ZTAG=moved: peeled 7777…; light: only the tag's own line (lightweight tag); none: no output
+# FAKE_ZTAG=moved: peeled 7777…; light: only the tag's own line (lightweight tag); none: no output;
+# extra: also ncs-v3.4.30 (tag object 8888…, peeled 4444…) around it (NRF-8 new finding 1).
+# The ref list is filtered by the patterns as globs, whole name or a '/'-tail (git's matching as
+# recalled, [MEMORY]); no pattern: all lines
 if [ "$1" = ls-remote ]; then
   r=refs/tags/ncs-v3.4.3 z=5555555555555555555555555555555555555555 o=9999999999999999999999999999999999999999
+  x=refs/tags/ncs-v3.4.30
   case ${FAKE_ZTAG-} in
-    moved) printf '%s\t%s\n' "$o" "$r" 7777777777777777777777777777777777777777 "$r^{}" ;;
-    light) printf '%s\t%s\n' "$z" "$r" ;;
-    none) ;;
-    *) printf '%s\t%s\n' "$o" "$r" "$z" "$r^{}" ;;
+    moved) refs=("$o" "$r" 7777777777777777777777777777777777777777 "$r^{}") ;;
+    light) refs=("$z" "$r") ;;
+    none) refs=() ;;
+    extra) refs=(8888888888888888888888888888888888888888 "$x" "$o" "$r" 4444444444444444444444444444444444444444 "$x^{}" "$z" "$r^{}") ;;
+    *) refs=("$o" "$r" "$z" "$r^{}") ;;
   esac
+  pats=("${@:3}")
+  for ((i = 0; i < ${#refs[@]}; i += 2)); do
+    n=${refs[i+1]} hit=$(( ${#pats[@]} == 0 ))
+    for p in "${pats[@]}"; do
+      # shellcheck disable=SC2053
+      [[ $n == $p || $n == */$p ]] && hit=1
+    done
+    [ "$hit" = 1 ] && printf '%s\t%s\n' "${refs[i]}" "$n"
+  done
   exit 0
 fi
 # ncs/zephyr: FAKE_ZHEAD (default 5555…, runbuild pins ZEPHYR_COMMIT to it)
@@ -627,13 +641,16 @@ runbuild "$TMP/b6d" "" FAKE_ZHEAD=6666666666666666666666666666666666666666
 check "build: ncs/zephyr at another commit than ZEPHYR_COMMIT -> fails naming both (D-98 a)" "$TMP/b6d" eval \
   '[[ $brc != 0 ]] && grep -qF "ncs/zephyr is at 6666666666666666666666666666666666666666, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6d"'
 check "build: the sdk-zephyr tag's peeled commit is compared before west update (NRF-6 new finding 4)" "$TMP/b1.log" eval \
-  'grep -qxF "git ls-remote https://github.com/nrfconnect/sdk-zephyr refs/tags/ncs-v3.4.3 refs/tags/ncs-v3.4.3^{}" "$TMP/b1.log" \
+  'grep -qxF "git ls-remote https://github.com/nrfconnect/sdk-zephyr refs/tags/ncs-v3.4.3*" "$TMP/b1.log" \
    && [[ $(grep -n "^git ls-remote" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west update" "$TMP/b1.log" | cut -d: -f1) ]]'
 runbuild "$TMP/b6g" "" FAKE_ZTAG=moved
 cp "$B/log" "$TMP/b6g.log"
 check "build: sdk-zephyr's ncs-v3.4.3 moved (peeled 7777…) -> fails naming both, before west update (log order)" "$TMP/b6g" eval \
   '[[ $brc != 0 ]] && grep -qF "tag ncs-v3.4.3 is commit 7777777777777777777777777777777777777777, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6g" \
    && grep -q "^git ls-remote" "$TMP/b6g.log" && ! grep -q "^west update" "$TMP/b6g.log"'
+runbuild "$TMP/b6x" "" FAKE_ZTAG=extra
+check "build: an extra ref ncs-v3.4.30 next to ncs-v3.4.3 -> the exact-match filter still takes ncs-v3.4.3's peeled commit, rc 0 (NRF-8 new finding 1)" "$TMP/b6x" eval \
+  '[[ $brc == 0 ]] && ! grep -qF "is commit 4444" "$TMP/b6x" && ! grep -qF "is commit 8888" "$TMP/b6x"'
 runbuild "$TMP/b6h" "" FAKE_ZTAG=light
 check "build: a lightweight tag (no peeled line) at ZEPHYR_COMMIT -> rc 0" "$TMP/b6h" eval '[[ $brc == 0 ]]'
 runbuild "$TMP/b6i" "" FAKE_ZTAG=none
