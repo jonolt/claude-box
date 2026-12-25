@@ -12,7 +12,9 @@
 #      (the only change): the hints appear in the summary, and after sanitize no ESC/BEL byte from a
 #      file name reaches the output.
 #  (c) the plugin-name pattern equals setup's PLUGIN_NAME_RE.
-#  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
+#  No root, no network, no podman; writes only to a mktemp directory that is removed at the end
+#  (and, for the rollback line run in a2, its own temp file /tmp/claude-box-rollback.XXXXXX, which
+#  that line removes; the check asserts it is gone).
 #  Run from anywhere:  bash tests/review-mock.sh      (exit 0 = all PASS)
 #  (a2) the printed lines EXECUTED in a clone, with sudo and cmp stubbed (they only log): the merge
 #      guard before/after the merge, the rollback line, and the deleted-plugin chain against a
@@ -171,7 +173,7 @@ After the merge (from /srv/claude-reviewed/proj):
   #   below, in that plugin's place) before the setup run below
   <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
   # rollback 'esp-idf' if that rebuild fails (the version before this merge, <b>):
-  #   t=$(mktemp) && git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/esp-idf.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
+  #   t=$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/esp-idf.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
 EOF
 expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -194,7 +196,7 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello.plugin) /etc/claude-box/plugins/hello.plugin
   <G>sudo claude-box-setup        # setup changed: rebuilds the image and the plugin images
   # rollback 'hello' if that rebuild fails (the version before this merge, <b>):
-  #   t=$(mktemp) && git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/hello.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
+  #   t=$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/hello.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
 EOF
 expect "setup + deleted plugin: the full setup run, then rm" setup-gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
@@ -555,16 +557,24 @@ run_rb() {
         tee)     cat >"$TGT" ;;
       esac
     }
+    shopt -s nullglob; before=(/tmp/claude-box-rollback.*)
     source "$1"
-    [[ -z $(ls -A "$TMPDIR") ]] || echo "temp file left: $(ls -A "$TMPDIR")"' _ "$TMP/x-rb.sh" >"$TMP/x-rb-$n.run" 2>&1
+    [[ -z $(ls -A "$TMPDIR") ]] || echo "temp file left: $(ls -A "$TMPDIR")"
+    after=(/tmp/claude-box-rollback.*)
+    [[ ${#after[@]} -le ${#before[@]} ]] || echo "temp file left in /tmp: ${after[*]}"' _ "$TMP/x-rb.sh" >"$TMP/x-rb-$n.run" 2>&1
 }
 run_rb ok
 rollback_ok() {
   [[ $(wc -l <"$TMP/x-rb.sh") == 1 && $(<"$TMP/x-rb-ok.tgt") == 'v1 plugins/hello.plugin' ]] \
-    && [[ $(<"$TMP/x-rb-ok.log") == $'sudo install -o root -g root -m 644 '"$TMP"/rbtmp-ok/*$' /etc/claude-box/plugins/hello.plugin\nsudo claude-box-setup --plugins-only' ]] \
-    && ! grep -q 'temp file left' "$TMP/x-rb-ok.run"
+    && [[ $(<"$TMP/x-rb-ok.log") =~ ^'sudo install -o root -g root -m 644 '(/tmp/claude-box-rollback\.[A-Za-z0-9]{6})' /etc/claude-box/plugins/hello.plugin'$'\n''sudo claude-box-setup --plugins-only'$ ]] \
+    && [[ ! -e ${BASH_REMATCH[1]} ]] && ! grep -q 'temp file left' "$TMP/x-rb-ok.run"
 }
 check "a2: rollback line (uncommented, run after the merge) writes the pre-merge plugin file, then --plugins-only" "$TMP/x-rb-ok.log" rollback_ok
+# (G5 RT2 Franks@opus.2) the temp file comes from /tmp/claude-box-rollback.XXXXXX, never from
+# $TMPDIR: run_rb points TMPDIR to a scratch folder, which must stay empty; the temp file is gone after
+check "a2: rollback temp file: /tmp/claude-box-rollback.XXXXXX (removed after), nothing created in \$TMPDIR" "$TMP/x-rb-ok.log" \
+  eval "grep -qE '^sudo install .* /tmp/claude-box-rollback\.[A-Za-z0-9]{6} ' '$TMP/x-rb-ok.log' && [[ -d '$TMP/rbtmp-ok' && -z \$(ls -A '$TMP/rbtmp-ok') ]] \
+        && [[ ! -e \$(grep -oE '/tmp/claude-box-rollback\.[A-Za-z0-9]{6}' '$TMP/x-rb-ok.log') ]]"
 # (G5 D-opus.8) git show FAILS: the installed plugin stays as it was (no truncation), no install,
 # no setup run, and the temp file is gone
 run_rb gitfail fail

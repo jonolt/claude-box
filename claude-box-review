@@ -366,12 +366,17 @@ install_hints() {
   # temp file first; only if that succeeds does install replace the plugin (owner and mode set as in
   # the install line above) and setup run; the temp file is removed in every case.
   # ASSUMPTION: the installed copy came from $BASIS (installed after the last merge, as these hints
-  # say). No '--' before "$t": mktemp prints an absolute path (never an option), and the install
+  # say). The temp file comes from a FIXED absolute template in /tmp (G5 RT2 Franks@opus.2), never
+  # from $TMPDIR: a TMPDIR the sandbox could write (no sticky bit) would let it swap the file
+  # between 'git show' and 'sudo install' – root would then install a plugin the sandbox wrote.
+  # /tmp is sticky, the file is yours and mode 0600 (mktemp). ASSUMPTION: /tmp is a sticky,
+  # root-owned folder on the host (standard; TODO: confirm with stat on Ubuntu and CachyOS).
+  # No '--' before "$t": mktemp prints an absolute path (never an option), and the install
   # options are the same as in the plugin install line above.
   for name in "${plugins[@]}"; do
     for name_new in "${new_plugins[@]}"; do [[ $name != "$name_new" ]] || continue 2; done
     echo "  # rollback '$name' if that rebuild fails (the version before this merge, ${base:0:12}):"
-    echo "  #   t=\$(mktemp) && git -C $q show $base:plugins/$name.plugin >\"\$t\" && sudo install -o root -g root -m 644 \"\$t\" /etc/claude-box/plugins/$name.plugin && sudo claude-box-setup --plugins-only; rm -f -- \"\$t\""
+    echo "  #   t=\$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C $q show $base:plugins/$name.plugin >\"\$t\" && sudo install -o root -g root -m 644 \"\$t\" /etc/claude-box/plugins/$name.plugin && sudo claude-box-setup --plugins-only; rm -f -- \"\$t\""
   done
   if (( team )); then
     echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"
