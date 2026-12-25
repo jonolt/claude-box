@@ -127,7 +127,8 @@
 #   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
-#                      via the workspace's zephyr/scripts/build/uf2conv.py. Built by verify, never flashed
+#                      via the workspace's zephyr/scripts/build/uf2conv.py (build() fails if its
+#                      uf2families.json is missing, NRF-6 Q2). Built by verify, never flashed
 #   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built once by build()
 #                      (--no-sysbuild, discarded) and by verify (--no-sysbuild with -d, --no-sysbuild
 #                      without -d in a fresh folder and again from inside its build folder, and the
@@ -798,6 +799,10 @@ build() {
   # 5. selftests (track 1 converts with the workspace's own uf2conv.py)
   uf2c=$(find "$P/ncs/zephyr/scripts" -name uf2conv.py -type f)
   [ -n "$uf2c" ] && [ "$(printf '%s\n' "$uf2c" | wc -l)" = 1 ] || fail "no unique uf2conv.py below $P/ncs/zephyr/scripts: ${uf2c:-none}"
+  # uf2conv.py's main() always loads uf2families.json from its own folder, even for a numeric -f
+  # (facts zephyr/scripts/build/uf2conv.py:285-292, 355; NRF-6 Q2): named here, not first in verify
+  [ -f "$(dirname "$uf2c")/uf2families.json" ] \
+    || fail "no uf2families.json next to $uf2c – uf2conv.py loads it on every run (track 1's selftest and Zephyr's UF2 step would fail)"
   selftest_files "$uf2c"
 
   # 6. wrappers

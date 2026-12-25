@@ -438,6 +438,8 @@ case \$1 in
           [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-base" >zephyr/scripts/requirements-base.txt
           [ -n "\${FAKE_NOSDKV-}" ] || echo "\${FAKE_SDKV:-1.0.1}" >zephyr/SDK_VERSION
           echo "# uf2conv" >zephyr/scripts/build/uf2conv.py
+          # FAKE_NOFAM: no uf2families.json next to it (NRF-6 Q2)
+          [ -n "\${FAKE_NOFAM-}" ] || echo "[]" >zephyr/scripts/build/uf2families.json
           mkdir -p modules/hal/nordic; echo x >modules/hal/nordic/f
           # FAKE_MATTER=dir: a west that fetched matter anyway (project-filter ignored)
           [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
@@ -688,6 +690,9 @@ runbuild "$TMP/b11d" "" "FAKE_NRF_INC=--requirement=../../zephyr/scripts/require
 check "build: an include in --requirement=FILE form of a left-out file -> fails" "$TMP/b11d" eval '[[ $brc != 0 ]] && grep -qF "requirements-compliance.txt" "$TMP/b11d"'
 runbuild "$TMP/b11e" "" "FAKE_NRF_INC=-r nothere.txt"
 check "build: an included requirement file that is missing -> fails" "$TMP/b11e" eval '[[ $brc != 0 ]] && grep -qF "requirement file" "$TMP/b11e" && grep -qF "nothere.txt missing" "$TMP/b11e"'
+runbuild "$TMP/b11f" "" FAKE_NOFAM=1
+check "build: no uf2families.json next to the workspace's uf2conv.py -> fails naming it, before the wrappers (NRF-6 Q2)" "$TMP/b11f" eval \
+  '[[ $brc != 0 ]] && grep -qF "no uf2families.json next to $O/ncs/zephyr/scripts/build/uf2conv.py" "$TMP/b11f" && [[ ! -e $O/bin/west-ncs ]]'
 runbuild "$TMP/b12" "" FAKE_LEAK=1
 check "build: a file naming the scratch folder -> fails naming the file" "$TMP/b12" eval '[[ $brc != 0 ]] && grep -qF "name the discarded $TMP/dl" "$TMP/b12" && grep -qF leak.txt "$TMP/b12"'
 
