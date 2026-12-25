@@ -203,7 +203,8 @@ l_first=$(line '^if flock -xn 9; then first=1; else first=0; fi$')
 l_md=$(line '\| as_claude tee "\$session_dir/CLAUDE\.md" >/dev/null')
 l_exec8=$(line '^exec 8>>"\$lockdir/claude-box\.start\.lock" ')
 l_acq=$(line '^wait_start_lock "Waiting: another claude-box start is in progress')
-l_trap=$(line "^trap 'restore_terminal( \\|\\| true)?; cleanup( \\|\\| true)?(; session_end_line( \\|\\| true)?)?' EXIT$")
+# the best-effort EXIT trap only (W8-3; Franks W8-4 new.3): the older forms no longer match
+l_trap=$(line "^trap 'restore_terminal \\|\\| true; cleanup \\|\\| true; session_end_line \\|\\| true' EXIT$")
 echo "     | lines: exec8=$l_exec8 acquire=$l_acq first=$l_first trap=$l_trap pause=$l_pause session-file=$l_md unlock=${l_unlock:-?} podman-run=$l_run"
 check "d: exactly one 'flock -u 8' in the code" "$TMP/d.unlock" eval "(( \$(wc -l <'$TMP/d.unlock') == 1 ))"
 check "d: the release is after warn_pause and after every re-check (usb, serial, project, team, preamble)" - \
