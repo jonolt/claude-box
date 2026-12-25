@@ -20,7 +20,8 @@
 #      guard before/after the merge, the rollback line, and the deleted-plugin chain against a
 #      scratch mapping (rm not reached while a non-comment line maps the name).
 #  Also: no printed command names a relative source path or runs git without -C /<abs>; submodule
-#  entries (160000), T type changes both ways, deleted symlinks, a UTF-8 caller locale.
+#  entries (160000), T type changes both ways, deleted symlinks, a UTF-8 caller locale, a mode-only
+#  change (100644 -> 100755: installed like a content change; 'install -m' sets the mode, host only).
 #  NOT covered: the real sudo install / claude-box-setup runs – host only.
 # =============================================================================
 set -uo pipefail
@@ -83,6 +84,8 @@ case_branch rename      'git mv plugins/hello.plugin plugins/hello2.plugin'
 case_branch setup-plug  'echo v2 >>claude-box-setup; echo v2 >>plugins/hello.plugin'
 case_branch setup-gone  'echo v2 >>claude-box-setup; git rm -q plugins/esp-idf.plugin'
 case_branch setup-only  'echo v2 >>claude-box-setup'
+# (G5 RT2 Franks@sonnet item 9) a mode-only change (100644 -> 100755, content unchanged) of a plugin and a script
+case_branch mode        'chmod +x plugins/hello.plugin claude-box-start'
 case_branch del-script  'git rm -q claude-box-start'
 case_branch shell       'echo new >claude-box-shell'
 case_branch newtool     'echo new >claude-box-newtool; echo new >claude-box-aaa; echo v2 >>claude-box-start'
@@ -182,6 +185,19 @@ After the merge (from /srv/claude-reviewed/proj):
   <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
   # rollback 'esp-idf' if that rebuild fails (the version before this merge, <b>):
   #   t=$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C /srv/claude-reviewed/proj show <B>:plugins/esp-idf.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/esp-idf.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
+EOF
+expect "mode-only change 100644 -> 100755 of a plugin and a script: installed like a content change (install -m sets the mode)" mode <<'EOF'
+After the merge (from /srv/claude-reviewed/proj):
+  # each command line checks first that <c> is merged (pasted before the merge: only a ✗ line)
+  # paste into bash (bash syntax – not for fish or sh; zsh not tested)
+  <G>sudo install -m 755 /srv/claude-reviewed/proj/claude-box-start /usr/local/bin/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:claude-box-start) /usr/local/bin/claude-box-start
+  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)
+  <G>sudo install -o root -g root -m 644 /srv/claude-reviewed/proj/plugins/hello.plugin /etc/claude-box/plugins/
+  <G>cmp <(git -C /srv/claude-reviewed/proj show HEAD:plugins/hello.plugin) /etc/claude-box/plugins/hello.plugin
+  <G>sudo claude-box-setup --plugins-only        # plugin files changed: rebuilds the plugin images
+  # rollback 'hello' if that rebuild fails (the version before this merge, <b>):
+  #   t=$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C /srv/claude-reviewed/proj show <B>:plugins/hello.plugin >"$t" && sudo install -o root -g root -m 644 "$t" /etc/claude-box/plugins/hello.plugin && sudo claude-box-setup --plugins-only; rm -f -- "$t"
 EOF
 expect "deleted plugin: unmap first, --plugins-only, then the mapping check, then rm (no install line)" gone <<'EOF'
 After the merge (from /srv/claude-reviewed/proj):
