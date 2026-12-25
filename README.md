@@ -152,6 +152,16 @@ Test the notes start prints when `/inbox` is not mounted: `bash tests/inbox-mock
 (`ls -A <inbox>/.`, which needs read and search), not with `test -r`/`-x`: coreutils' `test`
 reported an ACL-only folder as unreadable although `claude` could list it.
 
+**Files you move into the inbox may be unreadable in the box.** Setup's default ACL on the inbox
+only covers files *created* there. A file moved in (`mv`, or a browser saving to another folder
+first and moving it) keeps its own mode and gets no ACL entry for `claude` – e.g. a `640` zip shows
+in `/inbox` but cannot be read. A plain `cp` (not `cp -a`/`-p`) creates a new file that gets the
+default ACL, but the ACL mask is limited by the source's group bits: it works only if the group can
+read the source (e.g. `640`). Measured on Ubuntu (GNU cp 9.7, 2026-12-25, D-110): a copied `600` file
+showed `user:claude:r-x #effective:---` (unreadable), a copied `640` file `#effective:r--` (readable).
+Otherwise, or for anything moved in, grant read afterwards: `setfacl -m u:claude:r <file>`
+(directories: `setfacl -R -m u:claude:rX <dir>`); `setfacl -m` recalculates the mask.
+
 **Warnings pause the start.** If start printed any warning (a line beginning with `! ` – the
 `/inbox` and proxy notes, `--recover`, `--team` without a project, the `--usb`/`--serial`
 passthrough notices, `--serial: … is not connected – skipped`), it says how many and waits for
@@ -375,6 +385,43 @@ Open: all projects, plugin or not, share the one `claude-box-home` volume. It is
 first session of a batch and never with `--recover`, so overlapping plugin and base sessions share
 one live home. Whether plugin projects get their own home – and re-gating M2 (plugin trust) with
 that decision – is not decided yet.
+
+## Session end and crashes
+
+When the session ends, start resets the terminal (mouse tracking, bracketed paste, alternate
+screen, hidden cursor – a crashed TUI leaves them on, so mouse moves print as `35;52;64M…`),
+restores the tab title, cleans up, and prints one last line with the container's exit code:
+`Session ended: exit N`. Start itself exits with that code. Known codes:
+
+- `exit 139` (SIGSEGV – Claude Code crashed). Before closing the tab, scroll up and save the
+  terminal output (the scrollback): the crash text is only there. Restart with
+  `claude-box-start --recover [PROJECT]`, which keeps the home volume and its transcripts instead
+  of wiping it. Then check the host: `journalctl -k -b 0 | grep -iE 'segfault|traps|oom'` (kernel
+  side) and `journalctl _UID=$(id -u claude) PODMAN_EXIT_CODE=139` (which sessions died, when).
+  After a reboot use `-b -1` (the boot before); reading `claude`'s entries may need `sudo`.
+- `exit 137` (SIGKILL – the 4g memory limit, or the container was killed).
+- `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`). Measured with `--init` and a
+  stand-in process (`sleep`, D-110), not with Claude Code: if Claude Code handles SIGTERM itself, a
+  stopped session may end with another code (e.g. 0 or 1) and this hint does not show.
+- `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
+- `exit 126` / `exit 127` (the container could not start `claude` – check the image).
+- `exit 0`: normal end.
+
+Open check (D-112 measured the reset in Konsole on the normal screen only): if a session ends
+while the terminal is on the alternate screen (a TUI that crashes mid-render), the reset (`?1047l`)
+leaves the cursor where it was on the alternate screen, and the end line may land mid-screen over
+earlier output. Whether Claude Code uses the alternate screen is not known yet. To see what your
+terminal does, run this once and note where `X` lands (right below `40` is good):
+
+```bash
+seq 40; printf '\033[?1049h\033[5;1Hfoo'; printf '\033[?1047l'; echo X
+```
+
+The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps
+orphaned child processes. Without it PID 1 was `claude` itself, which does not reap them: 492 of
+the 512-process limit were counted in one session (2026-12-25); forks fail at the limit – a suspected
+cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends with 139, also with
+`--read-only` (measured on Ubuntu, podman 5.7.0, D-110).
 
 ## Known gaps
 

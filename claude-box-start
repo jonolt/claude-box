@@ -852,12 +852,28 @@ if [[ -n ${KONSOLE_VERSION:-} ]]; then
      && $konsole_title != "$title" ]] || konsole_title='%d : %n'
 fi
 printf '\033[22;0t\033]0;%s\007\033]30;%s\007' "$title" "$title"
+# restore_terminal also undoes the modes a crashed TUI leaves on (D-89: Claude Code 2.1.332 died
+# with SIGSEGV and left the tab in SGR mouse-tracking mode – mouse moves printed "35;52;64M…"):
+# mouse tracking 1000/1002/1003, SGR (1006) and urxvt (1015) mouse encoding, bracketed paste (2004),
+# the alternate screen (1047: leave it without restoring a cursor) and a hidden cursor (25). Only when stdout is a terminal (never into
+# a pipe or log file); start already aborts without a terminal (above), this guards the EXIT trap.
+# No 'stty sane' (deliberately): the host tty's line settings belong to podman's -t client, which
+# set them raw and restores them on its own exit; 'sane' would also overwrite the user's own
+# settings (erase char, -ixon, …), and a saved 'stty -g' depends on the host's stty (uutils
+# coreutils on Ubuntu, not measured for stty). The garbage seen in D-89 was escape-level only.
+# 1047l, not 1049l (D-112, measured in Konsole 25.12.3): 1049l on the normal screen restores a stale
+# saved cursor (the end lines then overwrite earlier output); 1047l does not move the cursor there.
+# OPEN (Franks W8-4 new.1, not measured): D-112 tested the normal screen only. If the session ends
+# ON the alternate screen, 1047l keeps the alternate screen's cursor position, so the end line may
+# print mid-screen. Does Claude Code use the alternate screen at all? Unknown; user check in the
+# README (Session end and crashes). No change until that is answered.
 restore_terminal() {
+  if [[ -t 1 ]]; then printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1047l\033[?25h'; fi
   [[ -n $konsole_title ]] && printf '\033]30;%s\007' "$konsole_title"
   printf '\033[23;0t'
   return 0
 }
-trap restore_terminal EXIT
+trap 'restore_terminal || true' EXIT
 for c in flock ip awk stat sed find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
@@ -1194,6 +1210,9 @@ if (( first )); then
   done < <(as_claude find "$claude_run" -mindepth 1 -maxdepth 1 -type d -name 'claude-box-session.*' 2>/dev/null || true)
 fi
 cleanup() {
+  # Runs with errexit OFF: the EXIT trap calls it as 'cleanup || true', and bash ignores set -e
+  # inside a function called on the left of '||' (nounset still applies). Guard every step
+  # explicitly ('|| true', 'if', '&&') – never rely on set -e to stop before a later step.
   # Session file (step 8) first – it describes a session that is over now.
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
@@ -1228,7 +1247,33 @@ cleanup_start_lock() {
   fi
   return 1
 }
-trap 'restore_terminal; cleanup' EXIT
+# session_end_line – the last line of a start whose session ran (session_rc set after the final
+# podman run, empty before: an abort prints nothing here). Runs in the EXIT trap after
+# restore_terminal and cleanup, so it comes after the terminal reset and any cleanup line.
+# 139/137: podman's 128+signal (D-89: both 2026-12-24 crashes were 139, host journal).
+# 143: SIGTERM – with --init an external 'podman stop' ends the session with 143 (D-110, measured
+# on Ubuntu, podman 5.7.0, with a 'sleep' stand-in, not Claude Code: if Claude Code handles SIGTERM
+# itself the code may differ). 125: podman's own error (e.g. a failing option or mount), not claude's.
+# 126/127: the container command could not be run / was not found (e.g. a broken image).
+# ASSUMPTION: podman's 126/127 convention is from memory (Franks W8-4 new.5), not measured here.
+session_rc=
+session_end_line() {
+  [[ -n $session_rc ]] || return 0
+  case $session_rc in
+    0)   echo "Session ended: exit 0" ;;
+    139) echo "Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and save the terminal output before closing the tab; restart with --recover to keep the home and its transcripts)" ;;
+    137) echo "Session ended: exit 137 (SIGKILL – memory limit or killed)" ;;
+    143) echo "Session ended: exit 143 (SIGTERM – the container was stopped)" ;;
+    125) echo "Session ended: exit 125 (podman itself failed – see the message above)" ;;
+    126|127) echo "Session ended: exit $session_rc (the container could not start claude – check the image)" ;;
+    *)   echo "Session ended: exit $session_rc" ;;
+  esac
+  return 0
+}
+# Best-effort (W8-3, Franks W8-2 finding 3): each step '|| true', so a failing tty write in
+# restore_terminal (tab closed: EIO) or in the end line cannot stop the trap under set -e and skip
+# cleanup (session dir, proxy stop) or the end line; the script still exits with the session's code.
+trap 'restore_terminal || true; cleanup || true; session_end_line || true' EXIT
 
 proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
 if ! proxy_running; then
@@ -1642,12 +1687,24 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
+# The session's exit code is kept (not left to set -e: '&& … || …' below) and named by the EXIT
+# trap's session_end_line; the trap also runs restore_terminal and cleanup on every exit code. The
+# script then exits with the session's code (as before, when set -e passed podman's status on),
+# so a caller still sees a crash. No line between 'flock -u 8' and the podman run (warn-mock d).
+# --init (D-103): podman's catatonit is PID 1 and reaps orphaned zombies. Without it PID 1 is
+# claude itself, which does not: 492 zombies of the 512-process limit (PIDS) were counted in a
+# session (2026-12-25); forks fail at the limit – a suspected cause of the exit-139 crashes. The
+# proxy already runs with --init (so catatonit is installed wherever start works). Keys incl.
+# Ctrl-C reach claude through the tty (it reads them in raw mode), not as signals from podman;
+# start never stops or signals this container itself.
+# Measured (D-110, Ubuntu, podman 5.7.0, sh as stand-in for claude): with --init a SIGSEGV still
+# ends as 139, also with --read-only, so session_end_line keeps its 139 hint.
 # Release the start lock (held since the first-session decision): other starts may go on now.
 # Known remaining window (pre-existing): a start that takes the lock now sees this session's
 # shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
 # still be wiping the shared home (BOX_WIPE=1) – its container can start during that wipe.
 flock -u 8
-as_claude podman run --rm -it --pull=never --tz=local \
+as_claude podman run --rm -it --init --pull=never --tz=local \
   --network "$NET" \
   "${term_env[@]}" \
   -e HTTPS_PROXY="http://$PROXY_IP:8888" -e HTTP_PROXY="http://$PROXY_IP:8888" \
@@ -1667,4 +1724,5 @@ as_claude podman run --rm -it --pull=never --tz=local \
   -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
-  "$image_id" /usr/local/bin/claude
+  "$image_id" /usr/local/bin/claude && session_rc=0 || session_rc=$?
+exit "$session_rc"
