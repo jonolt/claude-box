@@ -399,6 +399,8 @@ restores the tab title, cleans up, and prints one last line with the container's
   of wiping it. Then check the host: `journalctl -k -b 0 | grep -iE 'segfault|traps|oom'` (kernel
   side) and `journalctl _UID=$(id -u claude) PODMAN_EXIT_CODE=139` (which sessions died, when).
 - `exit 137` (SIGKILL – the 4g memory limit, or the container was killed).
+- `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`; measured with `--init`, D-110).
+- `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
 - `exit 0`: normal end.
 
 The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps

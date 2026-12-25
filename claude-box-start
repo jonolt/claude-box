@@ -1244,6 +1244,8 @@ cleanup_start_lock() {
 # podman run, empty before: an abort prints nothing here). Runs in the EXIT trap after
 # restore_terminal and cleanup, so it comes after the terminal reset and any cleanup line.
 # 139/137: podman's 128+signal (D-89: both 2026-12-24 crashes were 139, host journal).
+# 143: SIGTERM – with --init an external 'podman stop' ends the session with 143 (D-110, measured
+# on Ubuntu, podman 5.7.0). 125: podman's own error (e.g. a failing option or mount), not claude's.
 session_rc=
 session_end_line() {
   [[ -n $session_rc ]] || return 0
@@ -1251,6 +1253,8 @@ session_end_line() {
     0)   echo "Session ended: exit 0" ;;
     139) echo "Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and save the terminal output before closing the tab; restart with --recover to keep the home and its transcripts)" ;;
     137) echo "Session ended: exit 137 (SIGKILL – memory limit or killed)" ;;
+    143) echo "Session ended: exit 143 (SIGTERM – the container was stopped)" ;;
+    125) echo "Session ended: exit 125 (podman itself failed – see the message above)" ;;
     *)   echo "Session ended: exit $session_rc" ;;
   esac
   return 0
