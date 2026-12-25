@@ -40,9 +40,15 @@
 #     from it by name (exactly one each: linux-<arch> + minimal, linux-<arch> + arm-zephyr-eabi,
 #     .tar.xz), and each download must match its line (sha256sum -c). No hash is written here
 #     from memory: the published sha256.sum is the reference, and its own sha256 is recorded in
-#     BUILD-INFO. SDK_SUM_SHA256 pins it once known (empty: take the published file as it is).
-#     After the first host build, copy both values from BUILD-INFO into NCS_COMMIT and
-#     SDK_SUM_SHA256 and bump @version: a moved tag or a replaced release then fails the build.
+#     BUILD-INFO. SDK_SUM_SHA256 pins it: since NRF-5 (D-98 a) it holds the sha256 of the sdk-ng
+#     v1.0.1 sha256.sum the user fetched on the host 2026-12-24 (facts bundle D-97), so a replaced
+#     release, or a replaced asset whose line changed, fails the build;
+#   - ZEPHYR_COMMIT: after west update, ncs/zephyr must be at the commit that the manifest's zephyr
+#     revision ncs-v3.4.3 (facts ncs-west.yml:66-68) named on 2026-12-24 (facts zephyr-commit.txt:1),
+#     pinned since NRF-5 (D-98 a). A moved ncs-v3.4.3 tag in sdk-zephyr fails the build;
+#   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
+#     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
+#     sdk-nrf tag then fails the build too.
 #   URLs and asset-name patterns are recalled, not checked (no github in the box): a wrong one
 #   fails the download loudly.
 #
@@ -103,10 +109,10 @@
 #   (fw/m1/Makefile:13-15, plichtenheft_fw_draft_log.md:538-542). This image has no SWD tools.
 #
 # Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
-# SHAs as the manifest names them; nrf's commit recorded and pinnable), the Zephyr SDK release
-# assets (sha256 against the release's own sha256.sum – that file comes over HTTPS from the same
-# release, so it protects against a broken download, not against a replaced release until
-# SDK_SUM_SHA256 is pinned); Python packages from PyPI (unpinned, no hashes; recorded by pip freeze).
+# SHAs as the manifest names them; nrf's commit recorded, pinnable, NOT pinned yet; zephyr's commit
+# pinned by ZEPHYR_COMMIT), the Zephyr SDK release assets (sha256 against the release's own
+# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (unpinned, no
+# hashes; recorded by pip freeze).
 
 set -euo pipefail
 P=/opt/nrf
@@ -116,7 +122,12 @@ NCS_URL=https://github.com/nrfconnect/sdk-nrf
 ZEPHYR_EXPECT=4.4        # VERSION_MAJOR.VERSION_MINOR of the workspace's zephyr/VERSION
 SDK_VERSION=1.0.1
 SDK_URL=https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v$SDK_VERSION
-SDK_SUM_SHA256=""        # empty: take the release's sha256.sum as published (BUILD-INFO records its sha256)
+# sha256 of sdk-ng v$SDK_VERSION's sha256.sum as fetched by the user on the host 2026-12-24 (facts bundle
+# D-97; D-98 a). Empty would mean: take the published file as it is (BUILD-INFO records its sha256)
+SDK_SUM_SHA256="ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a"
+# the commit of ncs/zephyr after west update: the manifest's revision ncs-v3.4.3 (facts ncs-west.yml:66-68)
+# resolved on 2026-12-24 (facts zephyr-commit.txt:1; D-98 a). Empty: record only
+ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
 REQ_FILES=(zephyr/scripts/requirements.txt nrf/scripts/requirements.txt)
 BOARD=xiao_ble
@@ -420,7 +431,7 @@ EOF
 
 build() {
   export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-  local arch sumsha min tc h n gcc head zv v uf2c built w
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w
   # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
   mkdir -p "$P/bin" /tmp/dl
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -462,6 +473,9 @@ build() {
   [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
   ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
   [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
+  zc=$(git -C "$P/ncs/zephyr" rev-parse HEAD) || fail "git rev-parse in $P/ncs/zephyr failed"
+  [ -z "$ZEPHYR_COMMIT" ] || [ "$zc" = "$ZEPHYR_COMMIT" ] \
+    || fail "ncs/zephyr is at $zc, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (sdk-zephyr's ncs-v3.4.3 moved?)"
   zv=$(zephyr_version "$P/ncs/zephyr/VERSION") || fail "$P/ncs/zephyr/VERSION missing or not in the expected format"
   [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT.x (facts D-97: 4.4.2) – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
   [ -f "$P/ncs/zephyr/SDK_VERSION" ] || fail "$P/ncs/zephyr/SDK_VERSION missing"
@@ -487,6 +501,7 @@ build() {
   {
     echo "nrf $NCS_TAG $head"
     echo "zephyr $zv"
+    echo "zephyr-commit $zc${ZEPHYR_COMMIT:+ (= ZEPHYR_COMMIT)}"
     echo "zephyr-sdk $SDK_VERSION sha256.sum $sumsha"
     echo "asset $min"
     echo "asset $tc"

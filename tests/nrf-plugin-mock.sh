@@ -51,7 +51,7 @@ sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/pl
 for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -71,16 +71,21 @@ check "header text: build only / no flash wrapper, SWD rule, --recover, offline 
 check "header text: only west update is shallow; west init clones the manifest repo in full (finding 9)" - eval \
   'grep -qF "clones the" "$PLUGIN" && grep -qF "manifest repo ncs/nrf in full" "$PLUGIN" && grep -qF "Only '"'"'west update --narrow --fetch-opt=--depth=1'"'"' is" "$PLUGIN" \
    && ! grep -qF -- "--depth=1: shallow, no other branches/tags" "$PLUGIN"'
-# pins_ok FILE: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; NCS_COMMIT empty or 40-hex, SDK_SUM_SHA256 empty
-# or 64-hex (filled from BUILD-INFO after the first host build, finding 10); a 64-hex string on no
-# other line (no hash written from memory)
+# pins_ok FILE: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; NCS_COMMIT and ZEPHYR_COMMIT empty or 40-hex,
+# SDK_SUM_SHA256 empty or 64-hex (filled from BUILD-INFO or the facts bundle, finding 10); a 64-hex
+# string on no other line (no hash written from memory)
 pins_ok() {
   grep -qx "NCS_TAG=v3.4.3" "$1" && grep -qx "ZEPHYR_EXPECT=4.4 .*" "$1" && grep -qx "SDK_VERSION=1.0.1" "$1" \
-    && [[ $(grep -c "^NCS_COMMIT=" "$1") == 1 && $(grep -c "^SDK_SUM_SHA256=" "$1") == 1 ]] \
+    && [[ $(grep -c "^NCS_COMMIT=" "$1") == 1 && $(grep -c "^SDK_SUM_SHA256=" "$1") == 1 && $(grep -c "^ZEPHYR_COMMIT=" "$1") == 1 ]] \
     && grep -qE '^NCS_COMMIT="([0-9a-f]{40})?"( |$)' "$1" && grep -qE '^SDK_SUM_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
+    && grep -qE '^ZEPHYR_COMMIT="([0-9a-f]{40})?"( |$)' "$1" \
     && ! grep -vE '^SDK_SUM_SHA256=' "$1" | grep -qE '[0-9a-f]{64}'
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
+# D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
+check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT still empty" - eval \
+  'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \
+   && grep -qxF "ZEPHYR_COMMIT=\"d3802faa1ae4b60a4434cd87329bd100164d8a91\"" "$PLUGIN" && grep -qxF "NCS_COMMIT=\"\"            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)" "$PLUGIN"'
 H40=$(printf '4%.0s' {1..40}) H64=$(printf 'a6%.0s' {1..32})
 pin() { sed -e "s/^NCS_COMMIT=\"[0-9a-f]*\"/NCS_COMMIT=\"$1\"/" -e "s/^SDK_SUM_SHA256=\"[0-9a-f]*\"/SDK_SUM_SHA256=\"$2\"/" "$PLUGIN" >"$TMP/pinned"; }  # whatever the pins hold now
 check "pins: filled pins (40-hex commit, 64-hex sum) pass; one filled, the other empty pass" - eval \
@@ -304,6 +309,8 @@ EOF
 cat >"$B/git" <<'EOF'
 #!/bin/bash
 echo "git $*" >>"$FAKEB/log"
+# ncs/zephyr: FAKE_ZHEAD (default 5555…, runbuild pins ZEPHYR_COMMIT to it)
+case $2 in */zephyr) [ "$3" = rev-parse ] && echo "${FAKE_ZHEAD:-5555555555555555555555555555555555555555}"; exit 0 ;; esac
 # FAKE_HEAD_AFTER: the commit once west update has run (its zephyr/VERSION exists)
 if [ "$3" = rev-parse ] && [ -n "${FAKE_HEAD_AFTER-}" ] && [ -f "$2/../zephyr/VERSION" ]; then echo "$FAKE_HEAD_AFTER"; exit 0; fi
 [ "$3" = rev-parse ] && echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
@@ -343,9 +350,13 @@ esac
 EOF
 chmod 755 "$B"/*
 nb=0
-runbuild() {  # runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/nrf of this run; the snippet runs after the plugin's variables
+# runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/nrf of this run; the snippet runs after the
+# plugin's variables and after the pins are set to the fakes (SDK_SUM_SHA256: the fake release's
+# sha256.sum; ZEPHYR_COMMIT: the fake git's default) – the plugin's real pins are checked in section 0
+runbuild() {
   local o=$1 snip=${2-}; shift; shift || true; nb=$((nb + 1)); O=$TMP/opt-b$nb; mkdir -p "$O"; : >"$B/log"
   rm -rf "$TMP/dl"
+  snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; $snip"
   ( env FAKEB="$B" FAKE_REL="$TMP/rel" "$@" PATH="$B:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; eval "$4"; build' sb "$TMP/plugin.sh" "$TMP/build.sh" "$O" "$snip" ) >"$o" 2>&1
   brc=$?
@@ -367,6 +378,7 @@ check "build: pip install west, then both requirements files in one call" "$TMP/
   'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements.txt -r $O/ncs/nrf/scripts/requirements.txt" "$TMP/b1.log"'
 check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
   '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
+   && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
    && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
@@ -439,6 +451,15 @@ check "build: west update moves nrf away from the checked commit -> fails" "$TMP
 runbuild "$TMP/b6b" 'NCS_COMMIT=1111111111111111111111111111111111111111'
 check "build: NCS_COMMIT pinned and equal -> rc 0, BUILD-INFO line 1 names it" "$TMP/b6b" eval \
   '[[ $brc == 0 && $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]]'
+runbuild "$TMP/b6d" "" FAKE_ZHEAD=6666666666666666666666666666666666666666
+check "build: ncs/zephyr at another commit than ZEPHYR_COMMIT -> fails naming both (D-98 a)" "$TMP/b6d" eval \
+  '[[ $brc != 0 ]] && grep -qF "ncs/zephyr is at 6666666666666666666666666666666666666666, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6d"'
+runbuild "$TMP/b6e" 'ZEPHYR_COMMIT=""' FAKE_ZHEAD=6666666666666666666666666666666666666666
+check "build: ZEPHYR_COMMIT empty -> any zephyr commit passes, BUILD-INFO records it" "$TMP/b6e" eval \
+  '[[ $brc == 0 ]] && grep -qxF "zephyr-commit 6666666666666666666666666666666666666666" "$O/BUILD-INFO"'
+runbuild "$TMP/b6f" "SDK_SUM_SHA256=ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a"
+check "build: the plugin's real SDK_SUM_SHA256 against a release whose sha256.sum differs -> fails before any asset" "$TMP/b6f" eval \
+  '[[ $brc != 0 ]] && grep -qF "not SDK_SUM_SHA256 ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a" "$TMP/b6f" && [[ ! -e $O/zephyr-sdk-1.0.1 ]]'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
 runbuild "$TMP/b7b" "" FAKE_ZV=4.4.7
