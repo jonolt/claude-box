@@ -1250,6 +1250,8 @@ cleanup_start_lock() {
 # 143: SIGTERM – with --init an external 'podman stop' ends the session with 143 (D-110, measured
 # on Ubuntu, podman 5.7.0, with a 'sleep' stand-in, not Claude Code: if Claude Code handles SIGTERM
 # itself the code may differ). 125: podman's own error (e.g. a failing option or mount), not claude's.
+# 126/127: the container command could not be run / was not found (e.g. a broken image).
+# ASSUMPTION: podman's 126/127 convention is from memory (Franks W8-4 new.5), not measured here.
 session_rc=
 session_end_line() {
   [[ -n $session_rc ]] || return 0
@@ -1259,6 +1261,7 @@ session_end_line() {
     137) echo "Session ended: exit 137 (SIGKILL – memory limit or killed)" ;;
     143) echo "Session ended: exit 143 (SIGTERM – the container was stopped)" ;;
     125) echo "Session ended: exit 125 (podman itself failed – see the message above)" ;;
+    126|127) echo "Session ended: exit $session_rc (the container could not start claude – check the image)" ;;
     *)   echo "Session ended: exit $session_rc" ;;
   esac
   return 0

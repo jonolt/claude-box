@@ -2,7 +2,7 @@
 # =============================================================================
 #  tests/exit-mock.sh – checks how claude-box-start ends a session (W8, D-89/D-103): the final
 #  podman run's exit code is kept and named in one last line ("Session ended: exit N", with a
-#  hint for 139, 137, 143 and 125, nothing extra for 0); the script exits with that code; cleanup (session
+#  hint for 139, 137, 143, 125 and 126/127, nothing extra for 0); the script exits with that code; cleanup (session
 #  dir removal, proxy stop by the last session) still runs on a non-zero exit; restore_terminal
 #  sends the mode-reset sequence (mouse, paste, alt screen, cursor) on a terminal and not into a
 #  pipe; the session's podman run carries --init; an abort before the session prints no end line.
@@ -55,6 +55,7 @@ MSG139='Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and 
 MSG137='Session ended: exit 137 (SIGKILL – memory limit or killed)'
 MSG143='Session ended: exit 143 (SIGTERM – the container was stopped)'
 MSG125='Session ended: exit 125 (podman itself failed – see the message above)'
+MSG127='Session ended: exit 127 (the container could not start claude – check the image)'
 
 # ---- static: the pieces exist, in the order the EXIT trap needs
 TRAP="trap 'restore_terminal || true; cleanup || true; session_end_line || true' EXIT"
@@ -98,13 +99,14 @@ run() {
   ASLOG=$TMP/as.$1 LK=$TMP/lk RC=$1 ABORT=${2:-0} bash "$TMP/h.sh" >"$TMP/out.$1" 2>"$TMP/err.$1" </dev/null
   rc=$?
 }
-for c in 0 1 125 137 139 143; do
+for c in 0 1 125 127 137 139 143; do
   run "$c"
   check "exit $c: start exits with the session's code" "$TMP/out.$c" eval "(( rc == $c ))"
   case $c in
     0)   want='Session ended: exit 0' ;;
     1)   want='Session ended: exit 1' ;;
     125) want=$MSG125 ;;
+    127) want=$MSG127 ;;
     137) want=$MSG137 ;;
     143) want=$MSG143 ;;
     139) want=$MSG139 ;;

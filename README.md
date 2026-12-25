@@ -404,6 +404,7 @@ restores the tab title, cleans up, and prints one last line with the container's
   stand-in process (`sleep`, D-110), not with Claude Code: if Claude Code handles SIGTERM itself, a
   stopped session may end with another code (e.g. 0 or 1) and this hint does not show.
 - `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
+- `exit 126` / `exit 127` (the container could not start `claude` – check the image).
 - `exit 0`: normal end.
 
 The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps
