@@ -543,6 +543,63 @@ zephyr_version() {
 
 fail() { echo "ncs3-4: $*" >&2; exit 1; }
 
+# link_audit DIR LIST – prints "<dangling|out|loop|unreadable> LINK -> TARGET" for every symlink below
+# DIR that claude-box-setup's final image check would reject (D-139, NRF-14 item 2), so build() fails
+# early with its own message instead of setup after the final image. The same walk as setup's lchk
+# (claude-box-setup:859-900, rule text :789-796): each target resolved component by component, no
+# symlink followed by the OS; 'out' = through /tmp, /var/tmp, /home, /root, /work, /run, /dev/shm,
+# /proc or /sys; 'loop' = more than 40 hops; the same run-time targets allowed (/dev/null, …,
+# /dev/fd/N, /proc/self/fd/N, /proc/self/exe). Differences, both on purpose: it resolves against the
+# build container's root, not a mounted image (the same tree, the image is this root committed);
+# $P, a path inside it and a folder above it are never 'out' (P=/opt/ncs3-4: neither it nor /opt is
+# under a listed prefix, so this changes nothing in the real build; it lets the mock run with P
+# below /tmp). LIST: a scratch file for
+# find's output (no process substitution)
+link_audit() {
+  local d=$1 list=$2 L T rest cur c nxt hops st RL
+  _la_forbidden() {
+    case $1 in "$P"|"$P"/*) return 1 ;; esac
+    case $P in "$1"/*) return 1 ;; esac
+    case $1 in /tmp|/tmp/*|/var/tmp|/var/tmp/*|/home|/home/*|/root|/root/*|/work|/work/*|/run|/run/*) return 0 ;;
+               /dev/shm|/dev/shm/*|/proc|/proc/*|/sys|/sys/*) return 0 ;; esac
+    return 1; }
+  _la_runtime() {
+    local n
+    case $1 in /dev/null|/dev/zero|/dev/full|/dev/random|/dev/urandom|/dev/tty|/dev/stdin|/dev/stdout|/dev/stderr) return 0 ;;
+               /proc/self/exe) return 0 ;;
+               /dev/fd/*) n=${1#/dev/fd/} ;;
+               /proc/self/fd/*) n=${1#/proc/self/fd/} ;;
+               *) return 1 ;; esac
+    case $n in ""|*[!0-9]*) return 1 ;; esac
+    return 0; }
+  find -P "$d" -type l -print0 > "$list" || { echo "scanfail find $d"; return 0; }
+  while IFS= read -r -d '' L; do
+    if ! T=$(readlink -- "$L"); then echo "unreadable $L"; continue; fi
+    rest=$T hops=0 st=ok
+    case $T in /*) cur= ;; *) cur=${L%/*} ;; esac
+    if _la_runtime "$T"; then rest=
+    elif _la_forbidden "$T"; then rest= st=out; fi
+    while [ -n "$rest" ]; do
+      c=${rest%%/*}
+      if [ "$c" = "$rest" ]; then rest=; else rest=${rest#*/}; fi
+      case $c in ""|.) continue ;; ..) cur=${cur%/*}; continue ;; esac
+      nxt=$cur/$c
+      if _la_forbidden "$nxt"; then st=out; break; fi
+      if [ -L "$nxt" ]; then
+        hops=$((hops + 1))
+        if [ "$hops" -gt 40 ]; then st=loop; break; fi
+        if ! RL=$(readlink -- "$nxt"); then st=dangling; break; fi
+        if [ -n "$rest" ]; then rest=$RL/$rest; else rest=$RL; fi
+        case $RL in /*) cur=; if _la_runtime "$rest"; then break; elif _la_forbidden "$rest"; then st=out; break; fi ;; esac
+      elif [ -d "$nxt" ]; then cur=$nxt
+      elif [ -z "$rest" ] && [ -e "$nxt" ]; then cur=$nxt
+      else st=dangling; break; fi
+    done
+    if [ "$st" != ok ]; then printf '%s %s -> %s\n' "$st" "$L" "$T"; fi
+  done < "$list"
+  rm -f -- "$list"
+}
+
 # pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines, e.g. the
 # '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: the constraints file then holds
 # only the west lock's 9 name==version lines, and BUILD-INFO says so. Comment and blank lines do not count. A west line
@@ -940,6 +997,14 @@ build() {
     || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
   uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
   rm -rf /tmp/dl/zb
+
+  # 6c. symlinks (D-139, NRF-14 item 2): none below $P may dangle (find -xtype l), and none may be
+  # what setup's image check rejects (link_audit: dangling, into /tmp, /home, …, > 40 hops) – fails
+  # here, naming the links, instead of in setup after the final image
+  t=$(find "$P" -xtype l) || fail "find $P -xtype l failed"
+  [ -z "$t" ] || fail "dangling symlinks below $P – claude-box-setup's image check would reject the image ('symlink dangles'); add a known one to BSIM_KNOWN_DANGLING only if it is BabbleSim's (D-139): ${t//$'\n'/, }"
+  t=$(link_audit "$P" /tmp/dl/links)
+  [ -z "$t" ] || fail "symlinks below $P that claude-box-setup's image check would reject (D-139): ${t//$'\n'/; }"
 
   # 7. BUILD-INFO
   {
