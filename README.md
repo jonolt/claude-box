@@ -407,6 +407,16 @@ restores the tab title, cleans up, and prints one last line with the container's
 - `exit 126` / `exit 127` (the container could not start `claude` – check the image).
 - `exit 0`: normal end.
 
+Open check (D-112 measured the reset in Konsole on the normal screen only): if a session ends
+while the terminal is on the alternate screen (a TUI that crashes mid-render), the reset (`?1047l`)
+leaves the cursor where it was on the alternate screen, and the end line may land mid-screen over
+earlier output. Whether Claude Code uses the alternate screen is not known yet. To see what your
+terminal does, run this once and note where `X` lands (right below `40` is good):
+
+```bash
+seq 40; printf '\033[?1049h\033[5;1Hfoo'; printf '\033[?1047l'; echo X
+```
+
 The session container runs with `podman run --init`: podman's `catatonit` is PID 1 and reaps
 orphaned child processes. Without it PID 1 was `claude` itself, which does not reap them: 492 of
 the 512-process limit were counted in one session (2026-12-25); forks fail at the limit – a suspected

@@ -863,6 +863,10 @@ printf '\033[22;0t\033]0;%s\007\033]30;%s\007' "$title" "$title"
 # coreutils on Ubuntu, not measured for stty). The garbage seen in D-89 was escape-level only.
 # 1047l, not 1049l (D-112, measured in Konsole 25.12.3): 1049l on the normal screen restores a stale
 # saved cursor (the end lines then overwrite earlier output); 1047l does not move the cursor there.
+# OPEN (Franks W8-4 new.1, not measured): D-112 tested the normal screen only. If the session ends
+# ON the alternate screen, 1047l keeps the alternate screen's cursor position, so the end line may
+# print mid-screen. Does Claude Code use the alternate screen at all? Unknown; user check in the
+# README (Session end and crashes). No change until that is answered.
 restore_terminal() {
   if [[ -t 1 ]]; then printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1047l\033[?25h'; fi
   [[ -n $konsole_title ]] && printf '\033]30;%s\007' "$konsole_title"
