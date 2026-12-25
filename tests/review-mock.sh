@@ -81,11 +81,12 @@ case_branch odd-script  "echo x >claude-box-Shell; echo x >claude-box-shell.bak;
                          echo x >claude-box-review.orig; echo v2 >>claude-box-start"
 case_branch many25      'for i in $(seq -w 1 25); do echo x >plugins/X$i.plugin; done'
 case_branch many20      'for i in $(seq -w 1 20); do echo x >plugins/X$i.plugin; done'
-# valid names per class (G5 Franks@sonnet fix list): 25 / 20 new plugins and NEW host scripts; 25
-# deleted plugins against a base 'gbase' that has them
-case_branch valid25     'for i in $(seq -w 1 25); do echo x >plugins/v$i.plugin; done; for c in {a..y}; do echo x >claude-box-x$c; done'
+# valid names per class (G5 Franks@sonnet fix list): 25 / 20 new plugins and NEW host scripts (valid25
+# also deletes claude-box-start: the script list's --diff-filter=AMT leaves it out); 25 deleted
+# plugins plus one deleted symlink plugin (gl) against a base 'gbase' that has them
+case_branch valid25     'for i in $(seq -w 1 25); do echo x >plugins/v$i.plugin; done; for c in {a..y}; do echo x >claude-box-x$c; done; git rm -q claude-box-start'
 case_branch valid20     'for i in $(seq -w 1 20); do echo x >plugins/v$i.plugin; done; for c in {a..t}; do echo x >claude-box-x$c; done'
-case_branch gbase       'for i in $(seq -w 1 25); do echo x >plugins/g$i.plugin; done'
+case_branch gbase       'for i in $(seq -w 1 25); do echo x >plugins/g$i.plugin; done; ln -s /etc/shadow plugins/gl.plugin'
 g checkout -q -b gone25 gbase && g rm -q 'plugins/g*.plugin' && g commit -qm gone25 && g checkout -q main
 case_branch link        'ln -s /etc/shadow plugins/ln.plugin; rm claude-box-team; ln -s /bin/sh claude-box-team'
 case_branch odd         "echo x >plugins/Bad.plugin; echo x >'plugins/a b.plugin'; mkdir -p plugins/sub; echo x >plugins/sub/y.plugin
@@ -390,14 +391,18 @@ check "a: exactly 20 refused names: all 20 listed, no 'more' line" "$TMP/many20.
 # count and a git command that lists the full change – that command, run in the repo, gives all 25
 HREPO=$R hints valid25 >"$TMP/valid25.out"; HREPO=$R hints valid20 >"$TMP/valid20.out"
 HREPO=$R HBASIS=gbase hints gone25 >"$TMP/gone25.out"
-# listed FILE WHAT – run the 'list:' git command of FILE's "… and N more WHAT" line; prints its line count
-listed() { local c; c=$(sed -n "s/^  # … and [0-9]* more $2 not shown .* – list: //p" "$1"); [[ -n $c ]] && eval "$c" | wc -l; }
+# listed FILE WHAT – run the 'list …: git -C …' command of FILE's "… and N more WHAT" line (on that
+# line or a '#' line after it); prints its line count
+listed() {
+  local c; c=$(awk -v w="more $2 not shown" 'index($0, w) { on = 1 } on && /: git -C / { sub(/.*: git -C /, "git -C "); print; exit }' "$1")
+  [[ -n $c ]] && eval "$c" | wc -l
+}
 v25_ok() {
   local f=$TMP/valid25.out
   [[ $(grep -c "cmp <(git -C $R show HEAD:plugins/v" "$f") == 20 ]] \
     && [[ $(grep 'sudo install -o root' "$f" | grep -o 'plugins/v[0-9]*\.plugin' | wc -l) == 20 ]] \
     && [[ $(grep -c "^  # new plugin 'v" "$f") == 20 ]] && ! grep -q 'v2[1-5]' "$f" \
-    && grep -qF "  # … and 5 more plugin files not shown (not installed) – list: git -C $R diff --name-only --no-renames " "$f" \
+    && grep -qF "  # … and 5 more plugin files not shown (not installed) – list (ALL not deleted plugins/*.plugin paths of the change: also the 20 above, paths in subfolders, refused names, symlinks and submodule entries): git -C $R diff --name-only --no-renames " "$f" \
     && [[ $(listed "$f" 'plugin files') == 25 ]]
 }
 check "a: 25 valid new plugins: 20 installed / cmp / map hints, then '… and 5 more plugin files' with a list command (lists 25)" \
@@ -406,7 +411,8 @@ v25s_ok() {
   local f=$TMP/valid25.out
   [[ $(grep -c '^  # NEW host script' "$f") == 20 && $(grep -c 'sudo install -m 755' "$f") == 20 ]] \
     && ! grep -qE 'claude-box-x[u-y]' "$f" \
-    && grep -qF '  # … and 5 more NEW host scripts not shown (not installed) – list: ' "$f" \
+    && grep -qF '  # … and 5 more NEW host scripts not shown (not installed) – list (ALL added/changed/type-changed claude-box-* paths of the change: also the 20 above, the known scripts, paths below claude-box-* folders, refused names, symlinks and submodule entries): ' "$f" \
+    && grep -qF " --diff-filter=AMT -- 'claude-box-*'" "$f" && grep -qF '# claude-box-start is deleted by this change' "$f" \
     && [[ $(listed "$f" 'NEW host scripts') == 25 ]]
 }
 check "a: 25 valid NEW host scripts: 20 shown with install + cmp, then '… and 5 more NEW host scripts' (list gives 25)" \
@@ -416,10 +422,17 @@ g25_ok() {
   [[ $(grep -c '^  # plugins/g[0-9]*\.plugin is deleted by this change' "$f") == 20 ]] \
     && [[ $(grep 'sudo rm --' "$f" | grep -o '/etc/claude-box/plugins/g[0-9]*\.plugin' | wc -l) == 20 ]] \
     && ! grep -q 'g2[1-5]' "$f" \
-    && grep -qF '  # … and 5 more deleted plugin files not shown (not removed below) – list: ' "$f" \
-    && [[ $(listed "$f" 'deleted plugin files') == 25 ]]
+    && ! grep 'sudo rm --' "$f" | grep -q 'gl\.plugin' \
+    && grep -qxF '  # plugins/gl.plugin (deleted) was no regular file before this change – never installable, nothing to remove' "$f" \
+    && [[ $(grep -A4 -xF '  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by' "$f") == "$g25_more" ]] \
+    && [[ $(listed "$f" 'deleted plugin files') == 26 ]]
 }
-check "a: 25 deleted plugins: 20 hints and 20 files in the rm, then '… and 5 more deleted plugin files' (list gives 25)" \
+g25_more="  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by
+  #   hand: first, as root, unmap it as above, then check as in the setup line below that no project line
+  #   still maps it (only grep rc 1 = not mapped). Not every listed path was installable: the list holds
+  #   ALL deleted plugins/*.plugin paths of the change – also the 20 above, paths in subfolders, refused
+  #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: git -C $R diff --name-only --no-renames $(g rev-parse gbase)...$(g rev-parse gone25) --diff-filter=D -- 'plugins/*.plugin'"
+check "a: 25 deleted regular plugins + 1 deleted symlink: 20 hints and 20 files in the rm, the symlink only noted, then the '… and 5 more' text (unmap first, check, ALL deleted paths) and a list that gives all 26" \
   "$TMP/gone25.out" g25_ok
 check "a: exactly 20 valid new plugins and NEW scripts: all 20 shown, no 'more' line" "$TMP/valid20.out" \
   eval "[[ \$(grep -c \"cmp <(git -C $R show HEAD:plugins/v\" '$TMP/valid20.out') == 20 && \$(grep -c '^  # NEW host script' '$TMP/valid20.out') == 20 ]] \

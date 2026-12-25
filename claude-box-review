@@ -291,7 +291,10 @@ install_hints() {
     echo "  ${g}sudo install -m 755 $q/$p /usr/local/bin/"
     echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"
   done
-  (( ! more_new )) || echo "  # … and $more_new more NEW host scripts not shown (not installed) – list: $list -- 'claude-box-*'"
+  # The 'list:' lines (G5 Franks@opus.1, Franks@sonnet.2) say what the command really prints: a
+  # pathspec '*' also matches '/', and the list has no name check – so ALL paths of that kind in
+  # the change, incl. the $cap shown, refused names and non-regular entries (symlinks, submodules).
+  (( ! more_new )) || echo "  # … and $more_new more NEW host scripts not shown (not installed) – list (ALL added/changed/type-changed claude-box-* paths of the change: also the $cap above, the known scripts, paths below claude-box-* folders, refused names, symlinks and submodule entries): $list --diff-filter=AMT -- 'claude-box-*'"
   if (( ${#plugins[@]} )); then
     echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
     src=""; for name in "${plugins[@]}"; do src+=" $q/plugins/$name.plugin"; done
@@ -299,7 +302,7 @@ install_hints() {
     for name in "${plugins[@]}"; do
       echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
     done
-    (( ! more_plug )) || echo "  # … and $more_plug more plugin files not shown (not installed) – list: $list --diff-filter=d -- 'plugins/*.plugin'"
+    (( ! more_plug )) || echo "  # … and $more_plug more plugin files not shown (not installed) – list (ALL not deleted plugins/*.plugin paths of the change: also the $cap above, paths in subfolders, refused names, symlinks and submodule entries): $list --diff-filter=d -- 'plugins/*.plugin'"
   fi
   for name in "${new_plugins[@]}"; do
     echo "  # new plugin '$name': no project gets it until it is mapped – as root, add '$name' to a project's"
@@ -312,7 +315,13 @@ install_hints() {
     echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no"
     echo "  #   project line still maps '$name' the installed file is removed (one command, joined by &&):"
   done
-  (( ! more_gone )) || echo "  # … and $more_gone more deleted plugin files not shown (not removed below) – list: $list --diff-filter=D -- 'plugins/*.plugin'"
+  if (( more_gone )); then
+    echo "  # … and $more_gone more deleted plugin files not shown (not removed below). Before any rm of one of them by"
+    echo "  #   hand: first, as root, unmap it as above, then check as in the setup line below that no project line"
+    echo "  #   still maps it (only grep rc 1 = not mapped). Not every listed path was installable: the list holds"
+    echo "  #   ALL deleted plugins/*.plugin paths of the change – also the $cap above, paths in subfolders, refused"
+    echo "  #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: $list --diff-filter=D -- 'plugins/*.plugin'"
+  fi
   local cmd="" rm="" alt
   if (( ${#gone_plugins[@]} )); then
     # The rm runs only if no mapping line still names a deleted plugin (G5 D-opus.2: setup succeeds

@@ -109,8 +109,11 @@ MANIFEST format needs the matching `verify_team` change in `claude-box-start` (c
 symlink, a submodule entry and a deleted script are never put into a command – they are
 listed as `#` lines, shell-quoted (at most 20, then `… and N more`). Valid names are capped the
 same way per class (NEW host scripts, installed plugins, deleted plugins: at most 20 each); for the
-rest nothing is installed or removed, one `# … and N more … – list: git -C <copy> diff --name-only …`
-line gives the command that lists them all. Test: `bash tests/review-mock.sh`.
+rest nothing is installed or removed, one `# … and N more …` line gives a `git -C <copy> diff
+--name-only …` command that lists ALL paths of that kind in the change – also the 20 shown, refused
+names, symlinks and submodule entries (scripts: `--diff-filter=AMT`, so no deleted ones). For
+deleted plugins that line also says: before any `rm` by hand, unmap the plugin first and check as in
+the setup line that no project line still maps it. Test: `bash tests/review-mock.sh`.
 
 ## USB-DFU passthrough (optional, off by default)
 
