@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  tests/nrf-plugin-mock.sh – checks the parts of plugins/nrf.plugin that run without NCS, the
+#  tests/ncs3-4-plugin-mock.sh – checks the parts of plugins/ncs3-4.plugin that run without NCS, the
 #  Zephyr SDK or an ARM compiler: setup's parse_plugin accepts its header; the UF2 checker
 #  (start address, family, end, vector table) on UF2 files written like the project's uf2conv.py;
 #  the west-ncs wrapper's build-folder parsing and UF2 check on a fake west; sum_pick,
@@ -10,7 +10,7 @@
 #  Real upstream data used as fixtures (facts bundle D-97): the v1.0.1 sha256.sum linux lines, the
 #  asset names, the VERSION formats, the zephyr requirement file names.
 #  No root, no network; writes only to a mktemp directory.
-#  Run from anywhere:  bash tests/nrf-plugin-mock.sh      (exit 0 = all PASS)
+#  Run from anywhere:  bash tests/ncs3-4-plugin-mock.sh      (exit 0 = all PASS)
 #  Optional: NRF_UF2CONV=/path/to/uf2conv.py also cross-checks the checker against that converter
 #  (e.g. the project's fw/vendor/uf2conv.py).
 #
@@ -27,7 +27,7 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-PLUGIN=$HERE/../plugins/nrf.plugin
+PLUGIN=$HERE/../plugins/ncs3-4.plugin
 SETUP=$HERE/../claude-box-setup
 TMP=$(realpath "$(mktemp -d)")
 trap 'chmod -R u+w -- "$TMP" 2>/dev/null; rm -rf -- "$TMP"' EXIT
@@ -66,11 +66,15 @@ done
 ( source "$TMP/plugin.sh"; declare -f verify ) | sed "s#/work#$TMP/work#g" >"$TMP/verify.sh"; [[ -s $TMP/verify.sh ]] || missing+=("plugin:verify")
 if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exit 1; fi
 
-hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" nrf \
+hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" ncs3-4 \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${P_APT[*]} env=${#P_ENV[@]} writes=${#P_WRITES[@]}" ) >"$TMP/hdr" 2>&1; }
 check "header: setup's parse_plugin accepts it: @version 1, @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=1 path=/opt/nrf/bin git=/opt/nrf/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
+  'hdr && grep -qxF "OK v=1 path=/opt/ncs3-4/bin git=/opt/ncs3-4/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
 check "header: no newlib, no nrfutil/J-Link package" - eval '! grep -E "^# @apt:.*(newlib|nrfutil|jlink)" "$PLUGIN"'
+# the rename to ncs3-4 (D-132, NRF-10): name, folder and prefixes; the naming policy in the header
+check "name: P=/opt/ncs3-4, no /opt/nrf, no 'nrf:' / 'nrf verify:' / BUILD-INFO 'nrf ' prefix left; naming policy (D-132) stated" - eval \
+  'grep -qx "P=/opt/ncs3-4" "$PLUGIN" && ! grep -qE "/opt/nrf\b|\"nrf:|nrf verify:|\"nrf \\\$NCS_TAG" "$PLUGIN" \
+   && grep -qF "the plugin name carries them (ncs3-4 = NCS v3.4.x" "$PLUGIN" && grep -qF "A new minor is a new plugin file next to this one" "$PLUGIN"'
 check "header text: build only / no flash wrapper, SWD rule, --recover, offline west update, versions from Gibbs" - eval \
   'grep -qF "BUILD ONLY" "$PLUGIN" && grep -qF "no flash wrapper" "$PLUGIN" && grep -qF "NEVER flash over SWD" "$PLUGIN" \
    && grep -qF -- "--recover" "$PLUGIN" && grep -qF "'"'"'west-ncs update'"'"' (and west init, pip install) needs the network" "$PLUGIN" \
@@ -494,7 +498,7 @@ esac
 EOF
 chmod 755 "$B"/*
 nb=0
-# runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/nrf of this run; the snippet runs after the
+# runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/ncs3-4 of this run; the snippet runs after the
 # plugin's variables and after the pins are set to the fakes (SDK_SUM_SHA256: the fake release's
 # sha256.sum; ZEPHYR_COMMIT: the fake git's default) – the plugin's real pins are checked in section 0
 runbuild() {
@@ -550,8 +554,8 @@ check "build: the hashed west install, then the three build-only requirements fi
    && [[ $(grep -c "^pip install" "$TMP/b1.log") == 2 ]] && ! grep -qE "requirements(-(build-test|run-test|extras|compliance|actions))?\.txt" "$TMP/b1.log"'
 check "build: BUILD-INFO names the requirement files installed" "$O/BUILD-INFO" eval \
   'grep -qxF "pip requirements: nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt zephyr/scripts/requirements-base.txt " "$O/BUILD-INFO"'
-check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
-  '[[ $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
+check "build: BUILD-INFO: line 1 ncs3-4 + sdk-nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets, toolchain, frozen manifest, pip freeze, sizes" "$O/BUILD-INFO" eval \
+  '[[ $(head -1 "$O/BUILD-INFO") == "ncs3-4 v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qxF "zephyr 4.4.2" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
@@ -607,7 +611,7 @@ check "build: selftest-bare: linker script 0x27000/0xC6000 + RAM 0x20006000/0x3A
 check "build: selftest-zephyr: CONFIG_BUILD_OUTPUT_UF2=y, find_package(Zephyr … ZEPHYR_BASE), main.c" - eval \
   '[[ $(cat "$O/selftest-zephyr/prj.conf") == CONFIG_BUILD_OUTPUT_UF2=y ]] && grep -qF "find_package(Zephyr REQUIRED HINTS \$ENV{ZEPHYR_BASE})" "$O/selftest-zephyr/CMakeLists.txt" \
    && grep -qF "int main(void)" "$O/selftest-zephyr/src/main.c"'
-check "build: no file below /opt/nrf names the scratch folder" - eval '! grep -rqF "$TMP/dl" "$O"'
+check "build: no file below /opt/ncs3-4 names the scratch folder" - eval '! grep -rqF "$TMP/dl" "$O"'
 # the built wrapper end to end: its own venv/bin/west first on PATH (here the fake venv west) – 'list' exec'd
 rc=0; (cd "$TMP" && FAKEB=$B "$O/bin/west-ncs" list) >/dev/null 2>&1 || rc=$?
 check "build: the built west-ncs runs the venv's west" - eval '[[ $rc == 0 ]] && grep -qF "west list" "$B/log"'
@@ -637,7 +641,7 @@ runbuild "$TMP/b6c" "" FAKE_HEAD_AFTER=3333333333333333333333333333333333333333
 check "build: west update moves nrf away from the checked commit -> fails" "$TMP/b6c" eval '[[ $brc != 0 ]] && grep -qF "west update moved" "$TMP/b6c"'
 runbuild "$TMP/b6b" 'NCS_COMMIT=1111111111111111111111111111111111111111'
 check "build: NCS_COMMIT pinned and equal -> rc 0, BUILD-INFO line 1 names it" "$TMP/b6b" eval \
-  '[[ $brc == 0 && $(head -1 "$O/BUILD-INFO") == "nrf v3.4.3 1111111111111111111111111111111111111111" ]]'
+  '[[ $brc == 0 && $(head -1 "$O/BUILD-INFO") == "ncs3-4 v3.4.3 1111111111111111111111111111111111111111" ]]'
 runbuild "$TMP/b6d" "" FAKE_ZHEAD=6666666666666666666666666666666666666666
 check "build: ncs/zephyr at another commit than ZEPHYR_COMMIT -> fails naming both (D-98 a)" "$TMP/b6d" eval \
   '[[ $brc != 0 ]] && grep -qF "ncs/zephyr is at 6666666666666666666666666666666666666666, not ZEPHYR_COMMIT 5555555555555555555555555555555555555555" "$TMP/b6d"'
@@ -683,7 +687,7 @@ runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
 check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
 cp "$B/log" "$TMP/b7i.log"
-check "build: a filled pip_constraints() -> appended after the lock's 9 lines in /opt/nrf/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
+check "build: a filled pip_constraints() -> appended after the lock's 9 lines in /opt/ncs3-4/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
   '[[ $brc == 0 ]] && [[ $(head -9 "$O/pip-constraints.txt") == "$LOCKPINS" ]] \
    && [[ $(tail -n +10 "$O/pip-constraints.txt") == "$(printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32")" ]] \
    && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b7i.log" \
@@ -816,15 +820,15 @@ runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a 
 runverify "$TMP/v1"
 check "verify (fakes): rc 0; track 1 and track 2 UF2 lines, .config/.dts report, default build reported" "$TMP/v1" eval \
   '[[ $vrc == 0 ]] && grep -qF "work/bare/build/selftest.uf2: start 0x27000" "$TMP/v1" && grep -qF "SP 0x20040000" "$TMP/v1" \
-   && grep -qF "work/zb1/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "nrf verify: --no-sysbuild .config: CONFIG_FLASH_LOAD_OFFSET=0x27000" "$TMP/v1" \
-   && grep -qF "code partition: reg = < 0x27000 0xc5000 >;" "$TMP/v1" && grep -qF "nrf verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
+   && grep -qF "work/zb1/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "ncs3-4 verify: --no-sysbuild .config: CONFIG_FLASH_LOAD_OFFSET=0x27000" "$TMP/v1" \
+   && grep -qF "code partition: reg = < 0x27000 0xc5000 >;" "$TMP/v1" && grep -qF "ncs3-4 verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
    && [[ -z $(ls -A "$TMP/work") ]]'
 check "verify: the no-'-d' path (NRF-6 new finding 1): fresh folder -> build/zephyr/zephyr.uf2, inside it -> ./zephyr/zephyr.uf2, build -h lists both options" "$TMP/v1" eval \
   'grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
    && grep -qF "work/nd/build/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" \
-   && grep -qxF "nrf verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target" "$TMP/v1"'
+   && grep -qxF "ncs3-4 verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target" "$TMP/v1"'
 check "verify: one timestamp line per step (start, 1, 2, 2b, 2b incremental, 3, end; NRF-8 new finding 6)" "$TMP/v1" eval \
-  '[[ $(grep -cE "^nrf verify: step (start|1 track 1|2 zb1|2b nd|2b nd incremental|3 zb2|end) [0-9]{2}:[0-9]{2}:[0-9]{2}Z$" "$TMP/v1") == 7 ]]'
+  '[[ $(grep -cE "^ncs3-4 verify: step (start|1 track 1|2 zb1|2b nd|2b nd incremental|3 zb2|end) [0-9]{2}:[0-9]{2}:[0-9]{2}Z$" "$TMP/v1") == 7 ]]'
 runverify "$TMP/v1b" FAKE_ND=elsewhere
 check "verify: a west that builds into another folder without -d -> wrapper exit 4, verify fails naming the no-'-d' build" "$TMP/v1b" eval \
   '[[ $vrc != 0 ]] && grep -qF "no zephyr.uf2 below build was checked" "$TMP/v1b" && grep -qF "west-ncs build without -d in a fresh folder: rc 4" "$TMP/v1b"'
@@ -871,17 +875,17 @@ runverify "$TMP/v8" FAKE_GIT_REFUSE=1
 check "verify: git refuses the workspace (safe.directory) -> fails" "$TMP/v8" eval '[[ $vrc != 0 ]] && grep -qF "safe.directory" "$TMP/v8"'
 # NRF-4 finding 11: negative cases for verify's own checks
 chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$OV/BUILD-INFO" "$TMP/bi.keep"
-sed -i '1s/.*/nrf v3.4.2 1111111111111111111111111111111111111111/' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+sed -i '1s/.*/ncs3-4 v3.4.2 1111111111111111111111111111111111111111/' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
 runverify "$TMP/v9"
 check "verify: BUILD-INFO line 1 names another tag -> fails naming the line" "$TMP/v9" eval \
-  '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: nrf v3.4.2 1111" "$TMP/v9" && ! grep -qF selftest.uf2 "$TMP/v9"'
+  '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: ncs3-4 v3.4.2 1111" "$TMP/v9" && ! grep -qF selftest.uf2 "$TMP/v9"'
 chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1d' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
 runverify "$TMP/v9b"
 check "verify: BUILD-INFO line 1 missing (file starts with the zephyr line) -> fails" "$TMP/v9b" eval '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: zephyr 4.4.2" "$TMP/v9b"'
 chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV/BUILD-INFO"
 runverify "$TMP/v10"
 rm -f "$OV/x"; chmod a-w "$OV"
-check "verify: /opt/nrf writable -> fails before any build" "$TMP/v10" eval '[[ $vrc != 0 ]] && grep -qF "$OV is writable" "$TMP/v10" && ! grep -qF selftest.uf2 "$TMP/v10"'
+check "verify: /opt/ncs3-4 writable -> fails before any build" "$TMP/v10" eval '[[ $vrc != 0 ]] && grep -qF "$OV is writable" "$TMP/v10" && ! grep -qF selftest.uf2 "$TMP/v10"'
 runverify "$TMP/v10b"
 check "verify: back read-only with the original BUILD-INFO -> rc 0 (the cases above restored the image)" "$TMP/v10b" eval '[[ $vrc == 0 ]]'
 PW=$TMP/pw; mkdir -p "$PW"; sed 's/^    exit 3$/    exit 0/' "$OV/bin/west-ncs" >"$PW/west-ncs"; chmod 755 "$PW/west-ncs"
@@ -891,5 +895,5 @@ VPRE=$PW runverify "$TMP/v11" FAKE_NSB_BASE=0x0
 check "verify: a wrapper patched to exit 0 on a wrong UF2, --no-sysbuild image at 0x0 -> verify's own track-2 check fails" "$TMP/v11" eval \
   '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v11" && grep -qF "track 2: UF2 check failed" "$TMP/v11" && ! grep -qF -- "--no-sysbuild failed" "$TMP/v11"'
 
-echo "nrf-plugin-mock.sh: bash $BASH_VERSION – $npass passed, $nfail failed"
+echo "ncs3-4-plugin-mock.sh: bash $BASH_VERSION – $npass passed, $nfail failed"
 (( nfail == 0 ))
