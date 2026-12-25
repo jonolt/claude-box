@@ -24,6 +24,10 @@
 #  Modelled from a measurement (D-136, host log 2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0):
 #  the fake west refuses 'manifest --freeze' without --active-only while manifest.project-filter is
 #  set (that message, rc 1).
+#  Modelled from host build 2 (D-139, 2026-12-25-ubuntu-ncs3-4-build-2.log :4077, :4998): the fake west
+#  update clones a 'tools/bsim' whose Makefile is a dangling link to components/common/Makefile.
+#  link_audit is checked against setup's lchk lists here, but run on the mock's tree, not on a real
+#  mounted image.
 #  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
 #  zephyr/scripts/requirements-west.txt.
 # =============================================================================
@@ -58,10 +62,10 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 # 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
 # would cut functions short); each function under test must exist (declare -F)
 sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
-for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail pip_constraints west_lock req_tree selftest_files judge_default build verify; do
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail link_audit pip_constraints west_lock req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 BSIM_KNOWN_DANGLING NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -513,6 +517,24 @@ case \$1 in
           # FAKE_MATTER=dir: a west that fetched matter anyway (project-filter ignored)
           [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
+          # bsim as on host build 2 (D-139, log :4077, :4998): tools/bsim cloned, its Makefile a link into
+          # components/ (not fetched). FAKE_BSIM=none: no bsim; other: the link names another target;
+          # resolves: components/common/Makefile exists (the link does not dangle)
+          if [ "\${FAKE_BSIM-}" != none ]; then
+            mkdir -p tools/bsim; echo "manifest: {}" >tools/bsim/west.yml
+            case \${FAKE_BSIM-} in
+              other) ln -s components/other/Makefile tools/bsim/Makefile ;;
+              resolves) mkdir -p tools/bsim/components/common; echo x >tools/bsim/components/common/Makefile; ln -s components/common/Makefile tools/bsim/Makefile ;;
+              *) ln -s components/common/Makefile tools/bsim/Makefile ;;
+            esac
+          fi
+          # FAKE_LINK (NRF-14 item 2): dangle – a dangling link outside bsim; out – a link out of the
+          # image root's allowed places (into the mock's /tmp, outside \$P); runtime – a link to /dev/null (allowed)
+          case \${FAKE_LINK-} in
+            dangle) mkdir -p modules/lib/fake; ln -s ../nothere modules/lib/fake/dead ;;
+            out) mkdir -p "$TMP/elsewhere" modules/lib/fake; ln -s "$TMP/elsewhere" modules/lib/fake/out ;;
+            runtime) mkdir -p modules/lib/fake; ln -s /dev/null modules/lib/fake/null ;;
+          esac
           exit 0 ;;
   # manifest --freeze as west 1.4.0 behaves (D-136, measured on the first host build): while
   # manifest.project-filter is set, refused without --active-only (that message, rc 1)
@@ -552,7 +574,7 @@ runbuild() {
 mkrel
 runbuild "$TMP/b1"
 cp "$B/log" "$TMP/b1.log"
-brc_b1=$brc
+brc_b1=$brc OV1=$O
 check "build (fakes): rc 0" "$TMP/b1" eval '[[ $brc == 0 ]]'
 check "build: sha256.sum then exactly the two linux assets fetched over https from the SDK release (not the .7z)" "$TMP/b1.log" eval \
   '[[ $(grep -c "^curl " "$TMP/b1.log") == 3 ]] && grep -qF "$SDK_URL/sha256.sum" "$TMP/b1.log" \
@@ -823,6 +845,52 @@ check "build: no uf2families.json next to the workspace's uf2conv.py -> fails na
   '[[ $brc != 0 ]] && grep -qF "no uf2families.json next to $O/ncs/zephyr/scripts/build/uf2conv.py" "$TMP/b11f" && [[ ! -e $O/bin/west-ncs ]]'
 runbuild "$TMP/b12" "" FAKE_LEAK=1
 check "build: a file naming the scratch folder -> fails naming the file" "$TMP/b12" eval '[[ $brc != 0 ]] && grep -qF "name the discarded $TMP/dl" "$TMP/b12" && grep -qF leak.txt "$TMP/b12"'
+
+# D-139 (CONFIRMED DEFECT, host build 2): item 1 – only the known dangling bsim link is deleted; item 2 –
+# build() fails before BUILD-INFO on any symlink setup's image check would reject
+check "build: the known dangling bsim link (tools/bsim/Makefile -> components/common/Makefile) deleted after west update, the rest of bsim kept; BUILD-INFO: count 1 and the link (D-139 item 1)" "$OV1/BUILD-INFO" eval \
+  '[[ ! -L $OV1/ncs/tools/bsim/Makefile && -f $OV1/ncs/tools/bsim/west.yml ]] && grep -qxF "bsim dangling symlinks removed (D-139): 1" "$OV1/BUILD-INFO" \
+   && grep -qxF "  removed ncs/tools/bsim/Makefile -> components/common/Makefile" "$OV1/BUILD-INFO" && [[ -z $(find "$OV1" -xtype l) ]]'
+check "build: BSIM_KNOWN_DANGLING names exactly the one link setup rejected on host build 2 (log :4998); bsim is not project-filtered (D-139)" - eval \
+  '[[ $(grep -c "^BSIM_KNOWN_DANGLING=" "$PLUGIN") == 1 ]] && grep -qxF "BSIM_KNOWN_DANGLING=(tools/bsim/Makefile=components/common/Makefile)" "$PLUGIN" \
+   && grep -qxF "west config manifest.project-filter -- -matter (cwd $OV1/ncs)" "$TMP/b1.log" && ! grep -qE "^[^#]*project-filter[^#]*bsim" "$PLUGIN"'
+runbuild "$TMP/b13" "" FAKE_BSIM=none
+check "build: no bsim in the workspace -> rc 0, BUILD-INFO count 0, no 'removed' line" "$TMP/b13" eval \
+  '[[ $brc == 0 ]] && grep -qxF "bsim dangling symlinks removed (D-139): 0" "$O/BUILD-INFO" && ! grep -q "^  removed " "$O/BUILD-INFO"'
+runbuild "$TMP/b13b" "" FAKE_BSIM=resolves
+check "build: the bsim link resolves (its target exists) -> kept, rc 0, count 0" "$TMP/b13b" eval \
+  '[[ $brc == 0 && -L $O/ncs/tools/bsim/Makefile ]] && grep -qxF "bsim dangling symlinks removed (D-139): 0" "$O/BUILD-INFO"'
+runbuild "$TMP/b13c" "" FAKE_BSIM=other
+check "build: the bsim Makefile dangles to ANOTHER target -> not deleted, build fails before BUILD-INFO naming it (item 2)" "$TMP/b13c" eval \
+  '[[ $brc != 0 && -L $O/ncs/tools/bsim/Makefile && ! -e $O/BUILD-INFO ]] \
+   && grep -qF "ncs3-4: dangling symlinks below $O – claude-box-setup'"'"'s image check would reject the image ('"'"'symlink dangles'"'"')" "$TMP/b13c" \
+   && grep -qF "$O/ncs/tools/bsim/Makefile" "$TMP/b13c"'
+runbuild "$TMP/b14" "" FAKE_LINK=dangle
+check "build: west update leaves another dangling link -> build fails before BUILD-INFO with the item-2 message naming it (D-139 item 2)" "$TMP/b14" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "ncs3-4: dangling symlinks below $O – claude-box-setup'"'"'s image check would reject the image" "$TMP/b14" \
+   && grep -qF "$O/ncs/modules/lib/fake/dead" "$TMP/b14" && grep -qF "west-ncs: UF2 ok" "$TMP/b14"'
+runbuild "$TMP/b14b" "" FAKE_LINK=out
+check "build: a link that resolves outside the allowed places (into /tmp, outside \$P) -> build fails before BUILD-INFO, link_audit names it 'out' (setup's 'symlink resolves into /tmp, …')" "$TMP/b14b" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "symlinks below $O that claude-box-setup'"'"'s image check would reject (D-139): out $O/ncs/modules/lib/fake/out -> $TMP/elsewhere" "$TMP/b14b"'
+runbuild "$TMP/b14c" "" FAKE_LINK=runtime
+check "build: a link to /dev/null (a run-time target setup allows) -> rc 0" "$TMP/b14c" eval '[[ $brc == 0 && -L $O/ncs/modules/lib/fake/null ]]'
+# link_audit on its own: the cases of setup's lchk; P set to the test tree
+LA=$TMP/la; mkdir -p "$LA/p/a/b" "$LA/q"
+ln -s b "$LA/p/a/ok"; ln -s ../a/b/nothere "$LA/p/a/dang"; ln -s y "$LA/p/a/x"; ln -s x "$LA/p/a/y"; ln -s /dev/null "$LA/p/a/null"
+ln -s /dev/fd/3 "$LA/p/a/fd"; ln -s /proc/self/fd/x "$LA/p/a/badfd"; ln -s "$LA/q" "$LA/p/a/outabs"; ln -s ../../q "$LA/p/a/outrel"
+ln -s ok "$LA/p/a/chain"; ln -s /home "$LA/p/a/home"
+( source "$TMP/plugin.sh"; P=$LA/p; link_audit "$LA/p" "$LA/list" ) >"$TMP/la.out" 2>&1
+check "link_audit (D-139 item 2): dangling, loop (both links), out (absolute and relative into /tmp, /home, /proc/self/fd/x) reported; ok, chain, /dev/null, /dev/fd/3 not; list file removed" "$TMP/la.out" eval \
+  '[[ $(wc -l < "$TMP/la.out") == 7 ]] && grep -qxF "dangling $LA/p/a/dang -> ../a/b/nothere" "$TMP/la.out" \
+   && grep -qxF "loop $LA/p/a/x -> y" "$TMP/la.out" && grep -qxF "loop $LA/p/a/y -> x" "$TMP/la.out" \
+   && grep -qxF "out $LA/p/a/outabs -> $LA/q" "$TMP/la.out" && grep -qxF "out $LA/p/a/outrel -> ../../q" "$TMP/la.out" \
+   && grep -qxF "out $LA/p/a/home -> /home" "$TMP/la.out" && grep -qxF "out $LA/p/a/badfd -> /proc/self/fd/x" "$TMP/la.out" && [[ ! -e $LA/list ]]'
+# at least as strict as setup: the same forbidden and run-time lists and the same 40-hop limit as setup's lchk
+lpat() { grep -oE '(/[^ )|]*\|)*/[^ )|]*\) return 0' | sort; }
+check "link_audit uses setup's lchk lists (forbidden prefixes, run-time targets) and its 40-hop limit word for word (D-139 item 2)" - eval \
+  '[[ -n $(sed -n "/^lchk=/,/^done'"'"'/p" "$SETUP" | lpat) && $(sed -n "/^lchk=/,/^done'"'"'/p" "$SETUP" | lpat) == "$(sed -n "/^link_audit() {/,/^}/p" "$PLUGIN" | lpat)" ]] \
+   && sed -n "/^lchk=/,/^done'"'"'/p" "$SETUP" | grep -qF "if [ \"\$hops\" -gt 40 ]; then st=loop; break; fi" \
+   && sed -n "/^link_audit() {/,/^}/p" "$PLUGIN" | grep -qF "if [ \"\$hops\" -gt 40 ]; then st=loop; break; fi"'
 
 # ---- 5. verify() against fakes (the image of run b1, made read-only like the image)
 runbuild "$TMP/bv"; OV=$O; chmod -R a-w "$OV"
