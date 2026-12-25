@@ -362,9 +362,16 @@ case \$1 in
           [ -n "\${FAKE_NOREQ-}" ] || echo "zephyr-base" >zephyr/scripts/requirements-base.txt
           [ -n "\${FAKE_NOSDKV-}" ] || echo "\${FAKE_SDKV:-1.0.1}" >zephyr/SDK_VERSION
           echo "# uf2conv" >zephyr/scripts/build/uf2conv.py
+          mkdir -p modules/hal/nordic; echo x >modules/hal/nordic/f
+          # FAKE_MATTER=dir: a west that fetched matter anyway (project-filter ignored)
+          [ "\${FAKE_MATTER-}" = dir ] && mkdir -p modules/lib/matter
           [ -n "\${FAKE_LEAK-}" ] && echo "url file://$TMP/d""l/x" >zephyr/leak.txt
           exit 0 ;;
   manifest) echo "manifest: {projects: [fake]}" ;;
+  # active projects; FAKE_MATTER=list: matter still listed
+  list) [ "\${2-}" = -f ] && { echo "nrf nrf"; echo "zephyr zephyr"; echo "hal_nordic modules/hal/nordic"; [ "\${FAKE_MATTER-}" = list ] && echo "matter modules/lib/matter"; } ; exit 0 ;;
+  # config: 'manifest.project-filter' reads back what the plugin set (FAKE_PF overrides)
+  config) [ "\$#" = 2 ] && [ "\$2" = manifest.project-filter ] && echo "\${FAKE_PF--matter}"; exit 0 ;;
 esac
 EOF
 chmod 755 "$B"/*
@@ -405,6 +412,13 @@ check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
    && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
    && grep -qxF "uf2conv $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/BUILD-INFO"'
+check "build: matter excluded before west update (project-filter -matter), NCS's group-filter untouched (finding 7, D-98 e)" "$TMP/b1.log" eval \
+  'grep -qxF "west config manifest.project-filter -- -matter (cwd $O/ncs)" "$TMP/b1.log" \
+   && [[ $(grep -n "west config manifest.project-filter -- -matter" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "west update" "$TMP/b1.log" | cut -d: -f1) ]] \
+   && ! grep -qF "group-filter" "$TMP/b1.log" && ! grep -qE "^[^#]*manifest\.group-filter" "$PLUGIN"'
+check "build: BUILD-INFO sizes: totals and one line per west project" "$O/BUILD-INFO" eval \
+  'grep -qxF -- "--- sizes per west project (D-98 e)" "$O/BUILD-INFO" && grep -qE "^[0-9.]+[KMG]?	hal_nordic modules/hal/nordic$" "$O/BUILD-INFO" \
+   && grep -qE "^[0-9.]+[KMG]?	zephyr zephyr$" "$O/BUILD-INFO" && grep -qE "^[0-9.]+[KMG]?	nrf nrf$" "$O/BUILD-INFO"'
 check "build: wrappers west-ncs and ncs-env only, mode 755, bash -n; no flash wrapper" - eval \
   '[[ $(ls "$O/bin" | tr "\n" " ") == "ncs-env west-ncs " && $(stat -c %a "$O/bin/west-ncs") == 755 && $(stat -c %a "$O/bin/ncs-env") == 755 ]] \
    && bash -n "$O/bin/west-ncs" && bash -n "$O/bin/ncs-env"'
@@ -482,6 +496,15 @@ check "build: ZEPHYR_COMMIT empty -> any zephyr commit passes, BUILD-INFO record
 runbuild "$TMP/b6f" "SDK_SUM_SHA256=ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a"
 check "build: the plugin's real SDK_SUM_SHA256 against a release whose sha256.sum differs -> fails before any asset" "$TMP/b6f" eval \
   '[[ $brc != 0 ]] && grep -qF "not SDK_SUM_SHA256 ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a" "$TMP/b6f" && [[ ! -e $O/zephyr-sdk-1.0.1 ]]'
+runbuild "$TMP/b7m" "" FAKE_MATTER=dir
+check "build: west update fetched modules/lib/matter anyway -> fails naming project-filter (D-98 e)" "$TMP/b7m" eval \
+  '[[ $brc != 0 ]] && grep -qF "west update fetched matter" "$TMP/b7m"'
+runbuild "$TMP/b7n" "" FAKE_MATTER=list
+check "build: west list still names matter -> fails (D-98 e)" "$TMP/b7n" eval '[[ $brc != 0 ]] && grep -qF "west list still names matter" "$TMP/b7n"'
+runbuild "$TMP/b7o" "" FAKE_PF=
+cp "$B/log" "$TMP/b7o.log"
+check "build: project-filter does not read back as -matter -> fails before west update" "$TMP/b7o" eval \
+  '[[ $brc != 0 ]] && grep -qF "reads back as" "$TMP/b7o" && ! grep -qF "west update" "$TMP/b7o.log"'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
 runbuild "$TMP/b7b" "" FAKE_ZV=4.4.7
