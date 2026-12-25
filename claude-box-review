@@ -343,7 +343,7 @@ install_hints() {
     # grep – 'command' skips both. Readable as you: setup creates the file root:root 644
     # (claude-box-setup main 76dbdac:1773, box/setup-devices-log e10ddcc:2126:
     #   chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
-    # ) in $CONF, made 755 (76dbdac:1683). ASSUMPTION: root has not made it 0600 since (setup's
+    # ) in $CONF, made 755 (76dbdac:1684). ASSUMPTION: root has not made it 0600 since (setup's
     # root_policy allows that); if so grep gives rc 2 and the file is kept – fail-safe.
     # rc 2 (G5 RT2 Franks@sonnet.1): pasting the line again does not help while the file stays
     # unreadable – the text names the manual remedy (check as root, then rm by hand; or chmod 644).
