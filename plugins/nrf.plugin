@@ -10,8 +10,12 @@
 # (copy the .uf2 to the bootloader's mass-storage volume) – user decision D-92: this plugin has
 # no flash wrapper, and nothing in it writes to a device. Both wrappers refuse west's device
 # commands with exit 4 (NRF-6 new finding 2): flash, debug, debugserver, attach, rtt, and
-# 'build -t flash|debug|debugserver|attach' (xiao_ble names uf2 and blackmagicprobe runners,
-# facts zephyr/xiao_ble/board.cmake:6,12-13).
+# 'build -t flash|debug|debugserver|attach|rtt' (xiao_ble names uf2 and blackmagicprobe runners,
+# facts zephyr/xiao_ble/board.cmake:6,12-13). ASSUMPTION (conf 5, [MEMORY]): Zephyr also defines
+# an 'rtt' build target next to the other four, hence -t rtt (NRF-8 TOP 1). Both lists are a
+# denylist by decision (NRF-8, Gibbs): they guard accidents, not intent – west aliases
+# (alias.f flash), argparse abbreviations (--targ flash), combined short flags (-ctflash) and
+# device-touching extension commands of NCS/Zephyr pass.
 #
 # Two tracks (the project's fw/TOOLCHAIN.md "At a glance"):
 #   track 1  bare metal (fw/m1): Debian's arm-none-eabi gcc/binutils from @apt, GNU make, python3.
@@ -151,7 +155,7 @@
 #                      default build), never flashed
 #   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
 #                      every zephyr.uf2 below the build folder (see "UF2 check"); refuses flash, debug,
-#                      debugserver, attach, rtt and build -t flash|debug|debugserver|attach (exit 4)
+#                      debugserver, attach, rtt and build -t flash|debug|debugserver|attach|rtt (exit 4)
 #   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
 #                      refuses west build, ninja and cmake --build (exit 4, use west-ncs) and west
 #                      flash/debug/debugserver/attach/rtt (exit 4, build only)
@@ -321,7 +325,7 @@ EOF
 }
 
 # west_ncs_run – the west-ncs wrapper's part after the env: flash, debug, debugserver, attach, rtt
-# and 'build -t flash|debug|debugserver|attach' (-tX, --target=X too) exit 4 before west runs
+# and 'build -t flash|debug|debugserver|attach|rtt' (-tX, --target=X too) exit 4 before west runs
 # (build only, flashing on the host; NRF-6 new finding 2); any other command but 'build' is exec'd;
 # 'build' runs, and on success every zephyr.uf2 below its build folder goes through the UF2 check
 # (exit 3 on a wrong one). The build folder: -d DIR, -dDIR, --build-dir DIR, --build-dir=DIR after
@@ -346,7 +350,7 @@ west_ncs_run() {
   printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
   cat <<'EOF'
 _ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg="" _ncs_help="" _ncs_dev=""
-_ncs_tgt() { case $1 in flash|debug|debugserver|attach) _ncs_dev=1 ;; esac; }
+_ncs_tgt() { case $1 in flash|debug|debugserver|attach|rtt) _ncs_dev=1 ;; esac; }
 for _ncs_a in "$@"; do
   if [ -n "$_ncs_next" ]; then
     [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a

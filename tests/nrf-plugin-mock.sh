@@ -275,7 +275,8 @@ done
 # NRF-6 new finding 2: west's device commands and build's device targets -> exit 4 before west runs
 rm -rf "$W/build"
 for form in "flash" "debug" "debugserver" "attach" "rtt" "-v flash -r uf2" "-z /x flash" "build -t flash" "build -tdebug" \
-            "build --target debugserver" "build --target=attach" "build -b xiao_ble app -t flash" "build -t menuconfig -t flash" "flash -h"; do
+            "build --target debugserver" "build --target=attach" "build -b xiao_ble app -t flash" "build -t menuconfig -t flash" "flash -h" \
+            "build -t rtt" "build -trtt" "build --target rtt" "build --target=rtt"; do
   # shellcheck disable=SC2086
   wn "$TMP/nf" "$TMP/west-ncs" $form
   check "wrapper: '$form' -> exit 4, 'builds only', west not run" "$TMP/nf" eval \
