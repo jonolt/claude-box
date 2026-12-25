@@ -322,13 +322,15 @@ install_hints() {
   # is a bash syntax error ('<name' is a redirection, then '>' meets ';'), so nothing runs and no
   # "1 = not mapped" is printed; a name inside the single-quoted regex would run and print 1. The
   # regex is double-quoted for $n, so its '$' (line end) is printed as '\$'. An empty n (n=;) makes
-  # the group '()', which matches any 'proj: …' line: rc 0 "mapped" – fail-safe.
+  # the group '()', which matches any 'proj: …' line: rc 0 "mapped" – fail-safe. The rc legend is
+  # a comment line of its own (G5 RT4 Franks@sonnet.2): the command line pastes whole, no '(' error.
   local re_pre='^[^#]*[[:space:]:](' re_post=')([[:space:]]|$)' re_post_dq=')([[:space:]]|\$)'
   if (( more_gone )); then
     echo "  # … and $more_gone more deleted plugin files not shown (not removed below). Before any rm of one of them by"
     echo "  #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its"
     echo "  #   name in place of <name> (only rc 1 = not mapped):"
-    echo "  #   n=<name>; command grep -Eq -- \"$re_pre\$n$re_post_dq\" /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)"
+    echo "  #   n=<name>; command grep -Eq -- \"$re_pre\$n$re_post_dq\" /etc/claude-box/project-plugins; echo \$?"
+    echo "  #   (1 = not mapped; 0 = mapped; 2 = cannot read)"
     echo "  #   Not every listed path was installable: the list holds"
     echo "  #   ALL deleted plugins/*.plugin paths of the change – also the $cap above, paths in subfolders, refused"
     echo "  #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: $list --diff-filter=D -- 'plugins/*.plugin'"

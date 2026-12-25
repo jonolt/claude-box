@@ -450,13 +450,14 @@ g25_ok() {
     && ! grep -q 'g2[1-5]' "$f" \
     && ! grep 'sudo rm --' "$f" | grep -q 'gl\.plugin' \
     && grep -qxF '  # plugins/gl.plugin (deleted) was no regular file before this change – never installable, nothing to remove' "$f" \
-    && [[ $(grep -A6 -xF '  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by' "$f") == "$g25_more" ]] \
+    && [[ $(grep -A7 -xF '  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by' "$f") == "$g25_more" ]] \
     && [[ $(listed "$f" 'deleted plugin files') == 26 ]]
 }
 g25_more="  # … and 5 more deleted plugin files not shown (not removed below). Before any rm of one of them by
   #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its
   #   name in place of <name> (only rc 1 = not mapped):
-  #   n=<name>; command grep -Eq -- \"^[^#]*[[:space:]:](\$n)([[:space:]]|\\\$)\" /etc/claude-box/project-plugins; echo \$?   (1 = not mapped; 0 = mapped; 2 = cannot read)
+  #   n=<name>; command grep -Eq -- \"^[^#]*[[:space:]:](\$n)([[:space:]]|\\\$)\" /etc/claude-box/project-plugins; echo \$?
+  #   (1 = not mapped; 0 = mapped; 2 = cannot read)
   #   Not every listed path was installable: the list holds
   #   ALL deleted plugins/*.plugin paths of the change – also the 20 above, paths in subfolders, refused
   #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: git -C $R diff --name-only --no-renames $(g rev-parse gbase)...$(g rev-parse gone25) --diff-filter=D -- 'plugins/*.plugin'"
@@ -464,12 +465,14 @@ check "a: 25 deleted regular plugins + 1 deleted symlink: 20 hints and 20 files 
   "$TMP/gone25.out" g25_ok
 # (G5 RT3 Franks@opus.1, @sonnet.1) the '<name>' template of the "more" block, with a HIDDEN name
 # (g21) put in and run (real 'command grep'; $MAP in place of /etc/claude-box/project-plugins):
-# rc 0 while 'proj: g21' maps it, rc 1 for a mapping that names only g2 and g210, rc 2 without a file
+# rc 0 while 'proj: g21' maps it, rc 1 for a mapping that names only g2 and g210, rc 2 without a file.
+# (G5 RT4 Franks@sonnet.2) the WHOLE pasted line (only the leading '  #   ' removed, its own
+# '; echo $?' kept) runs: what it prints on stdout is the rc, and the legend is not on that line
 g25_tmpl_rc() {
-  local c; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*//' \
+  local c; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | sed -e 's/^  #   //' \
                -e 's/n=<name>;/n=g21;/' -e "s|/etc/claude-box/project-plugins|$1|")
-  [[ -n $c ]] || { echo none; return; }
-  bash -c "$c" 2>/dev/null; echo $?
+  [[ -n $c && $c == *'; echo $?' ]] || { echo none; return; }
+  bash -c "$c" 2>/dev/null
 }
 printf 'proj: g21\n' >"$TMP/map-g21"; printf 'proj: g2 g210\n# p: g21\n' >"$TMP/map-g21no"
 check "a: 25 deleted plugins: the '<name>' check with hidden g21 put in gives rc 0 for 'proj: g21', 1 for 'proj: g2 g210', 2 for no file" - \
@@ -478,7 +481,7 @@ check "a: 25 deleted plugins: the '<name>' check with hidden g21 put in gives rc
 # mapping that does NOT map anything ('proj: g2 g210', so a run grep would say 1): it must fail
 # loudly – no "1" (nor anything else) on stdout, bash exit != 0 (a syntax error: nothing runs)
 g25_tmpl_unfilled() {
-  local c rc; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | grep -F '; echo $?' | sed -e 's/^  #   //' -e 's/; echo \$?.*/; echo $?/' \
+  local c rc; c=$(grep -F 'n=<name>;' "$TMP/gone25.out" | sed -e 's/^  #   //' \
                   -e "s|/etc/claude-box/project-plugins|$TMP/map-g21no|")
   [[ $c == 'n=<name>; '* ]] || return 1
   local out; out=$(cd "$TMP" && bash -c "$c" 2>/dev/null); rc=$?
