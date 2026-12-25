@@ -26,7 +26,7 @@
 #            fw/TOOLCHAIN.md:231); Debian's versions differ (user decision D-92: not needed).
 #            BUILD-INFO records the Debian package versions.
 #   track 2  Zephyr / nRF Connect SDK (fw/sniff, fw/app): NCS west workspace + Zephyr SDK
-#            (arm-zephyr-eabi only) + a Python venv with west and the requirements.
+#            (arm-zephyr-eabi only) + a Python venv with west (hash-pinned) and the requirements.
 #
 # Versions – chosen by Gibbs (D-92), NOT by the project (its fw/versions.lock leaves
 # zephyr_sdk_version and ncs_version blank): NCS v3.4.3 (sdk-nrf tag; release notes as relayed:
@@ -56,7 +56,9 @@
 #   recalled, not checked (no github in the box): a wrong one fails the download loudly.
 #
 # What is pinned NOW (v1, NRF-5 findings 2 and 3, D-98 g) – and what is not:
-#   pinned:     the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
+#   pinned:     west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
+#               requirements-west.txt, embedded as west_lock(), pip --require-hashes; NRF-6 new
+#               finding 3); the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
 #               (ZEPHYR_COMMIT), and with it zephyr's own west.yml, from which NCS imports its
 #               allowlisted modules (facts ncs-west.yml:69-114); the NCS and Zephyr versions (VERSION
 #               files, checked).
@@ -64,15 +66,24 @@
 #               projects whose revision is a tag, not a SHA – mcuboot, mbedtls, oberon-psa-crypto,
 #               trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3), memfault-firmware-sdk (1.47.0)
 #               (facts ncs-west.yml:131,144,148,152,156,260) – a moved tag there goes unnoticed
-#               until NCS_FREEZE_SHA256 is set; all Python packages (PIP_CONSTRAINTS empty: PyPI as
-#               it resolves at build time, no hashes).
+#               until NCS_FREEZE_SHA256 is set; the Python packages other than west's lock
+#               (pip_constraints() empty: PyPI as it resolves at build time, no hashes; only
+#               west==1.4.0 is held by -c, so the build requirements cannot move west).
 #   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
 #     --freeze' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
-#     build); pip_constraints() = a constraints block (empty: pip runs without -c and BUILD-INFO
-#     says so; non-empty: written to /opt/nrf/pip-constraints.txt and every pip install gets -c).
+#     build); pip_constraints() = a constraints block (empty in v1; /opt/nrf/pip-constraints.txt is
+#     always written: west==WEST_VERSION, then the block's lines, and the requirements install gets
+#     -c with it; BUILD-INFO names its sha256 and whether the block is empty).
 #     To fill: BUILD-INFO line 1 -> NCS_COMMIT, 'west-freeze sha256' -> NCS_FREEZE_SHA256, the
 #     '--- pip freeze' lines -> pip_constraints(), then bump @version. Hashes (pip
-#     --require-hashes) only later, if pip accepts them for this set: NOT done in v1.
+#     --require-hashes) for the requirements beyond west's lock only later, if pip accepts them
+#     for this set: NOT done in v1.
+#   ASSUMPTION (conf 5, [MEMORY]) VERIFY BEFORE USE: zephyr's west lock was compiled
+#     '--universal --python-version 3.12' (facts requirements-west.txt:2) and the image's Debian
+#     python3 may be newer; its hashes are taken to cover the wheels pip picks there, and docopt
+#     0.6.2 (one hash, :7-8) to build from its sdist in pip's isolated build env. If not, the
+#     hashed install fails LOUDLY in build() before west init, naming the Python version (BUILD-INFO
+#     'python' records it on success); then pin west==1.4.0 without hashes or a matching python.
 #
 # Layout (everything below /opt/nrf, read-only in the image):
 #   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
@@ -101,7 +112,8 @@
 #                      [MEMORY]): this west supports manifest.project-filter (west >= 1.1) – if not,
 #                      matter is fetched and build() FAILS after the update (modules/lib/matter exists,
 #                      or 'west list' names matter). 'west manifest --freeze' is in BUILD-INFO
-#   venv/              Python venv: west + the build-only requirements (NRF-5, finding 12, D-98 f):
+#   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
+#                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
 #                      with zephyr", facts zephyr/scripts/requirements-base.txt:1) and nrf/scripts/
 #                      requirements-base.txt + requirements-build.txt (what nrf/scripts/requirements.txt
@@ -109,8 +121,9 @@
 #                      which adds build-test, run-test, extras and compliance (facts zephyr/scripts/
 #                      requirements.txt:1-5). The two nrf files are not in the facts bundle: build()
 #                      follows their -r/-c includes and fails if one pulls in a left-out zephyr file.
-#                      Versions as PyPI resolved them at build time unless pip_constraints() is
-#                      filled (empty in v1), no hashes; 'pip freeze' in BUILD-INFO
+#                      Versions as PyPI resolved them at build time (west held at 1.4.0 by -c) unless
+#                      pip_constraints() is filled (empty in v1), no hashes; 'pip freeze' and the
+#                      'west' and 'python' lines in BUILD-INFO
 #   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
 #                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
@@ -125,7 +138,7 @@
 #   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
 #                      refuses west build, ninja and cmake --build (exit 4, use west-ncs) and west
 #                      flash/debug/debugserver/attach/rtt (exit 4, build only)
-#   BUILD-INFO         versions, commits, checksums, the frozen manifest, pip freeze, sizes
+#   BUILD-INFO         versions (incl. west and python), commits, checksums, the frozen manifest, pip freeze, sizes
 # Size: the project's own estimate for track 2 is ~8-10 GB (fw/TOOLCHAIN.md:29, not shallow);
 #   this image's real size is in BUILD-INFO ('--- sizes': SDK, workspace, venv, and one line per west
 #   project path). Not measured yet.
@@ -175,8 +188,9 @@
 # Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
 # SHAs as the manifest names them; nrf's commit recorded, pinnable, NOT pinned yet; zephyr's commit
 # pinned by ZEPHYR_COMMIT), the Zephyr SDK release assets (sha256 against the release's own
-# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (unpinned in v1:
-# pip_constraints() is empty, no hashes; recorded by pip freeze).
+# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (west and its
+# dependencies by zephyr's hashed lock; the rest unpinned in v1: pip_constraints() is empty, no
+# hashes; recorded by pip freeze).
 
 set -euo pipefail
 P=/opt/nrf
@@ -199,6 +213,11 @@ NCS_FREEZE_SHA256=""
 # build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
 # ASSUMPTION (conf 6, [MEMORY]): nrf's two files sit in nrf/scripts/ next to its requirements.txt
 REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt)
+# west itself: zephyr's own hashed lock (facts zephyr/scripts/requirements-west.txt:1-108, embedded in
+# west_lock() below; NRF-6 new finding 3 / Q1), installed with --require-hashes before west init.
+# WEST_LOCK_SHA256 = sha256 of that facts file; build() fails if west_lock() no longer matches it
+WEST_VERSION=1.4.0
+WEST_LOCK_SHA256="8dca43c1238fe62453241aa666131968b61d63580c80d4deecdab46ea3fc01e1"
 # requirement files that must not be installed, not even through an include (D-98 f)
 REQ_LEFT_OUT='requirements(-(build-test|run-test|extras|compliance|actions))?\.txt'
 BOARD=xiao_ble
@@ -433,10 +452,127 @@ zephyr_version() {
 fail() { echo "nrf: $*" >&2; exit 1; }
 
 # pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines, e.g. the
-# '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: pip installs without -c and
-# BUILD-INFO says "pip constraints: none". Comment and blank lines do not count.
+# '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: the constraints file then holds
+# only west==WEST_VERSION, and BUILD-INFO says so. Comment and blank lines do not count. A west line
+# other than west==WEST_VERSION fails the build.
 pip_constraints() {
   cat <<'EOF'
+EOF
+}
+
+# west_lock – zephyr's requirements-west.txt, byte for byte as in the facts bundle (D-97; facts
+# zephyr/scripts/requirements-west.txt:1-108): west==1.4.0 (:105-107) and its 8 dependencies, each
+# with sha256 hashes, compiled by uv for Python 3.12 (:2). Not from memory: copied from the file.
+west_lock() {
+  cat <<'EOF'
+# This file was autogenerated by uv via the following command:
+#    uv pip compile --universal --python-version 3.12 --generate-hashes requirements-west.in --output-file requirements-west.txt
+colorama==0.4.6 \
+    --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    # via west
+docopt==0.6.2 \
+    --hash=sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491
+    # via pykwalify
+packaging==26.0 \
+    --hash=sha256:00243ae351a257117b6a241061796684b084ed1c516a08c48a3f7e147a9d80b4 \
+    --hash=sha256:b36f1fef9334a5588b4166f8bcd26a14e521f2b55e6b9de3aaa80d3ff7a37529
+    # via west
+pykwalify==1.8.0 \
+    --hash=sha256:731dfa87338cca9f559d1fca2bdea37299116e3139b73f78ca90a543722d6651 \
+    --hash=sha256:796b2ad3ed4cb99b88308b533fb2f559c30fa6efb4fa9fda11347f483d245884
+    # via west
+python-dateutil==2.9.0.post0 \
+    --hash=sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3 \
+    --hash=sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427
+    # via pykwalify
+pyyaml==6.0.3 \
+    --hash=sha256:00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c \
+    --hash=sha256:0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a \
+    --hash=sha256:02893d100e99e03eda1c8fd5c441d8c60103fd175728e23e431db1b589cf5ab3 \
+    --hash=sha256:02ea2dfa234451bbb8772601d7b8e426c2bfa197136796224e50e35a78777956 \
+    --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6 \
+    --hash=sha256:10892704fc220243f5305762e276552a0395f7beb4dbf9b14ec8fd43b57f126c \
+    --hash=sha256:16249ee61e95f858e83976573de0f5b2893b3677ba71c9dd36b9cf8be9ac6d65 \
+    --hash=sha256:1d37d57ad971609cf3c53ba6a7e365e40660e3be0e5175fa9f2365a379d6095a \
+    --hash=sha256:1ebe39cb5fc479422b83de611d14e2c0d3bb2a18bbcb01f229ab3cfbd8fee7a0 \
+    --hash=sha256:214ed4befebe12df36bcc8bc2b64b396ca31be9304b8f59e25c11cf94a4c033b \
+    --hash=sha256:2283a07e2c21a2aa78d9c4442724ec1eb15f5e42a723b99cb3d822d48f5f7ad1 \
+    --hash=sha256:22ba7cfcad58ef3ecddc7ed1db3409af68d023b7f940da23c6c2a1890976eda6 \
+    --hash=sha256:27c0abcb4a5dac13684a37f76e701e054692a9b2d3064b70f5e4eb54810553d7 \
+    --hash=sha256:28c8d926f98f432f88adc23edf2e6d4921ac26fb084b028c733d01868d19007e \
+    --hash=sha256:2e71d11abed7344e42a8849600193d15b6def118602c4c176f748e4583246007 \
+    --hash=sha256:34d5fcd24b8445fadc33f9cf348c1047101756fd760b4dacb5c3e99755703310 \
+    --hash=sha256:37503bfbfc9d2c40b344d06b2199cf0e96e97957ab1c1b546fd4f87e53e5d3e4 \
+    --hash=sha256:3c5677e12444c15717b902a5798264fa7909e41153cdf9ef7ad571b704a63dd9 \
+    --hash=sha256:3ff07ec89bae51176c0549bc4c63aa6202991da2d9a6129d7aef7f1407d3f295 \
+    --hash=sha256:41715c910c881bc081f1e8872880d3c650acf13dfa8214bad49ed4cede7c34ea \
+    --hash=sha256:418cf3f2111bc80e0933b2cd8cd04f286338bb88bdc7bc8e6dd775ebde60b5e0 \
+    --hash=sha256:44edc647873928551a01e7a563d7452ccdebee747728c1080d881d68af7b997e \
+    --hash=sha256:4a2e8cebe2ff6ab7d1050ecd59c25d4c8bd7e6f400f5f82b96557ac0abafd0ac \
+    --hash=sha256:4ad1906908f2f5ae4e5a8ddfce73c320c2a1429ec52eafd27138b7f1cbe341c9 \
+    --hash=sha256:501a031947e3a9025ed4405a168e6ef5ae3126c59f90ce0cd6f2bfc477be31b7 \
+    --hash=sha256:5190d403f121660ce8d1d2c1bb2ef1bd05b5f68533fc5c2ea899bd15f4399b35 \
+    --hash=sha256:5498cd1645aa724a7c71c8f378eb29ebe23da2fc0d7a08071d89469bf1d2defb \
+    --hash=sha256:5cf4e27da7e3fbed4d6c3d8e797387aaad68102272f8f9752883bc32d61cb87b \
+    --hash=sha256:5e0b74767e5f8c593e8c9b5912019159ed0533c70051e9cce3e8b6aa699fcd69 \
+    --hash=sha256:5ed875a24292240029e4483f9d4a4b8a1ae08843b9c54f43fcc11e404532a8a5 \
+    --hash=sha256:5fcd34e47f6e0b794d17de1b4ff496c00986e1c83f7ab2fb8fcfe9616ff7477b \
+    --hash=sha256:5fdec68f91a0c6739b380c83b951e2c72ac0197ace422360e6d5a959d8d97b2c \
+    --hash=sha256:6344df0d5755a2c9a276d4473ae6b90647e216ab4757f8426893b5dd2ac3f369 \
+    --hash=sha256:64386e5e707d03a7e172c0701abfb7e10f0fb753ee1d773128192742712a98fd \
+    --hash=sha256:652cb6edd41e718550aad172851962662ff2681490a8a711af6a4d288dd96824 \
+    --hash=sha256:66291b10affd76d76f54fad28e22e51719ef9ba22b29e1d7d03d6777a9174198 \
+    --hash=sha256:66e1674c3ef6f541c35191caae2d429b967b99e02040f5ba928632d9a7f0f065 \
+    --hash=sha256:6adc77889b628398debc7b65c073bcb99c4a0237b248cacaf3fe8a557563ef6c \
+    --hash=sha256:79005a0d97d5ddabfeeea4cf676af11e647e41d81c9a7722a193022accdb6b7c \
+    --hash=sha256:7c6610def4f163542a622a73fb39f534f8c101d690126992300bf3207eab9764 \
+    --hash=sha256:7f047e29dcae44602496db43be01ad42fc6f1cc0d8cd6c83d342306c32270196 \
+    --hash=sha256:8098f252adfa6c80ab48096053f512f2321f0b998f98150cea9bd23d83e1467b \
+    --hash=sha256:850774a7879607d3a6f50d36d04f00ee69e7fc816450e5f7e58d7f17f1ae5c00 \
+    --hash=sha256:8d1fab6bb153a416f9aeb4b8763bc0f22a5586065f86f7664fc23339fc1c1fac \
+    --hash=sha256:8da9669d359f02c0b91ccc01cac4a67f16afec0dac22c2ad09f46bee0697eba8 \
+    --hash=sha256:8dc52c23056b9ddd46818a57b78404882310fb473d63f17b07d5c40421e47f8e \
+    --hash=sha256:9149cad251584d5fb4981be1ecde53a1ca46c891a79788c0df828d2f166bda28 \
+    --hash=sha256:93dda82c9c22deb0a405ea4dc5f2d0cda384168e466364dec6255b293923b2f3 \
+    --hash=sha256:96b533f0e99f6579b3d4d4995707cf36df9100d67e0c8303a0c55b27b5f99bc5 \
+    --hash=sha256:9c57bb8c96f6d1808c030b1687b9b5fb476abaa47f0db9c0101f5e9f394e97f4 \
+    --hash=sha256:9c7708761fccb9397fe64bbc0395abcae8c4bf7b0eac081e12b809bf47700d0b \
+    --hash=sha256:9f3bfb4965eb874431221a3ff3fdcddc7e74e3b07799e0e84ca4a0f867d449bf \
+    --hash=sha256:a33284e20b78bd4a18c8c2282d549d10bc8408a2a7ff57653c0cf0b9be0afce5 \
+    --hash=sha256:a80cb027f6b349846a3bf6d73b5e95e782175e52f22108cfa17876aaeff93702 \
+    --hash=sha256:b30236e45cf30d2b8e7b3e85881719e98507abed1011bf463a8fa23e9c3e98a8 \
+    --hash=sha256:b3bc83488de33889877a0f2543ade9f70c67d66d9ebb4ac959502e12de895788 \
+    --hash=sha256:b865addae83924361678b652338317d1bd7e79b1f4596f96b96c77a5a34b34da \
+    --hash=sha256:b8bb0864c5a28024fac8a632c443c87c5aa6f215c0b126c449ae1a150412f31d \
+    --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc \
+    --hash=sha256:bdb2c67c6c1390b63c6ff89f210c8fd09d9a1217a465701eac7316313c915e4c \
+    --hash=sha256:c1ff362665ae507275af2853520967820d9124984e0f7466736aea23d8611fba \
+    --hash=sha256:c2514fceb77bc5e7a2f7adfaa1feb2fb311607c9cb518dbc378688ec73d8292f \
+    --hash=sha256:c3355370a2c156cffb25e876646f149d5d68f5e0a3ce86a5084dd0b64a994917 \
+    --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5 \
+    --hash=sha256:d0eae10f8159e8fdad514efdc92d74fd8d682c933a6dd088030f3834bc8e6b26 \
+    --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f \
+    --hash=sha256:ebc55a14a21cb14062aa4162f906cd962b28e2e9ea38f9b4391244cd8de4ae0b \
+    --hash=sha256:eda16858a3cab07b80edaf74336ece1f986ba330fdb8ee0d6c0d68fe82bc96be \
+    --hash=sha256:ee2922902c45ae8ccada2c5b501ab86c36525b883eff4255313a253a3160861c \
+    --hash=sha256:efd7b85f94a6f21e4932043973a7ba2613b059c4a000551892ac9f1d11f5baf3 \
+    --hash=sha256:f7057c9a337546edc7973c0d3ba84ddcdf0daa14533c2065749c9075001090e6 \
+    --hash=sha256:fa160448684b4e94d80416c0fa4aac48967a969efe22931448d853ada8baf926 \
+    --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0
+    # via west
+ruamel-yaml==0.19.1 \
+    --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93 \
+    --hash=sha256:53eb66cd27849eff968ebf8f0bf61f46cdac2da1d1f3576dd4ccee9b25c31993
+    # via pykwalify
+six==1.17.0 \
+    --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \
+    --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
+    # via python-dateutil
+west==1.4.0 \
+    --hash=sha256:908a07ae7cc334a88cb2f069b430484dfdfdda0c3422d14b9e23a43030cf9cc6 \
+    --hash=sha256:9a625825a556b35e3aafabe0d96acd1c45f1db341b25dcccb254acd5b4b82f5e
+    # via -r requirements-west.in
 EOF
 }
 
@@ -555,7 +691,7 @@ EOF
 
 build() {
   export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha t
   # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
   mkdir -p "$P/bin" /tmp/dl
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -596,16 +732,27 @@ build() {
     [ "$v" = "$SDK_VERSION" ] || fail "$SDK_DIR/sdk_version says $v, not $SDK_VERSION"
   fi
 
-  # 2. west in a venv, 3. the NCS workspace. pip constraints if the block is filled (D-98 g)
+  # 2. west in a venv from zephyr's hashed lock (NRF-6 new finding 3), 3. the NCS workspace.
+  # The later requirements install gets -c: west==WEST_VERSION, plus pip_constraints() if filled (D-98 g)
   local -a pipc=()
-  local pcinfo="none (pip_constraints() is empty in v1: PyPI as resolved at build time)"
-  if pip_constraints | grep -qvE '^[[:space:]]*(#|$)'; then
-    pip_constraints > "$P/pip-constraints.txt"
-    pipc=(-c "$P/pip-constraints.txt")
-    pcinfo="$P/pip-constraints.txt sha256 $(sha256sum "$P/pip-constraints.txt" | cut -d' ' -f1)"
-  fi
+  local pcinfo wv pyv
+  west_lock > "$P/requirements-west.txt"
+  [ "$(sha256sum < "$P/requirements-west.txt" | cut -d' ' -f1)" = "$WEST_LOCK_SHA256" ] \
+    || fail "west_lock() does not match WEST_LOCK_SHA256 (facts zephyr/scripts/requirements-west.txt) – edited by hand?"
+  grep -qxF "west==$WEST_VERSION \\" "$P/requirements-west.txt" || fail "the west lock does not pin west==$WEST_VERSION"
+  t=$(pip_constraints | grep -iE '^[[:space:]]*west[[:space:]]*[=<>!~]' | grep -vxF "west==$WEST_VERSION" || true)
+  [ -z "$t" ] || fail "pip_constraints() names another west than $WEST_VERSION: $t"
+  { echo "west==$WEST_VERSION"; pip_constraints; } > "$P/pip-constraints.txt"
+  pipc=(-c "$P/pip-constraints.txt")
+  if pip_constraints | grep -qvE '^[[:space:]]*(#|$)'; then pcinfo="west==$WEST_VERSION + pip_constraints()"
+  else pcinfo="west==$WEST_VERSION only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)"; fi
+  pcinfo="$P/pip-constraints.txt sha256 $(sha256sum "$P/pip-constraints.txt" | cut -d' ' -f1): $pcinfo"
+  pyv=$(python3 --version 2>&1)
   python3 -m venv "$P/venv"
-  "$P/venv/bin/pip" install "${pipc[@]}" west
+  "$P/venv/bin/pip" install --require-hashes -r "$P/requirements-west.txt" \
+    || fail "pip install --require-hashes of zephyr's west lock failed – it was compiled for Python 3.12 (requirements-west.txt:2), this is $pyv: a distribution without a listed hash? (NRF-6 new finding 3)"
+  wv=$("$P/venv/bin/pip" freeze | sed -n 's/^west==//p')
+  [ "$wv" = "$WEST_VERSION" ] || fail "the venv has west '${wv}', not $WEST_VERSION after the hashed install"
   "$P/venv/bin/west" init -m "$NCS_URL" --mr "$NCS_TAG" "$P/ncs" || fail "west init of $NCS_URL at $NCS_TAG failed (tag missing?)"
   # the pin right after init, before the long 'west update' (NRF-4, finding 8)
   head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
@@ -679,6 +826,8 @@ build() {
       echo "deb $w $(dpkg-query -W -f '${Version}' "$w" 2>/dev/null || echo '?')"
     done
     echo "uf2conv $uf2c"
+    echo "west $wv: $("$P/venv/bin/west" --version 2>&1 | head -1) (zephyr's requirements-west.txt, --require-hashes, sha256 $WEST_LOCK_SHA256)"
+    echo "python $pyv"
     echo "pip requirements: $(printf '%s' "$reqs" | sort -u | sed "s#^$P/ncs/##" | tr '\n' ' ')"
     echo "built $built"
     if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze sha256 $fsha (= NCS_FREEZE_SHA256)"

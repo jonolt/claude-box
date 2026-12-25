@@ -51,10 +51,10 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 # 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
 # would cut functions short); each function under test must exist (declare -F)
 sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
-for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail pip_constraints req_tree selftest_files judge_default build verify; do
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail pip_constraints west_lock req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT NCS_FREEZE_SHA256 NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -83,7 +83,7 @@ pins_ok() {
     && grep -qE '^NCS_COMMIT="([0-9a-f]{40})?"( |$)' "$1" && grep -qE '^SDK_SUM_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
     && grep -qE '^ZEPHYR_COMMIT="([0-9a-f]{40})?"( |$)' "$1" \
     && [[ $(grep -c "^NCS_FREEZE_SHA256=" "$1") == 1 ]] && grep -qE '^NCS_FREEZE_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
-    && ! sed '/^pip_constraints() {$/,/^}$/d' "$1" | grep -vE '^(SDK_SUM_SHA256|NCS_FREEZE_SHA256)=' | grep -qE '[0-9a-f]{64}'
+    && ! sed -e '/^pip_constraints() {$/,/^}$/d' -e '/^west_lock() {$/,/^}$/d' "$1" | grep -vE '^(SDK_SUM_SHA256|NCS_FREEZE_SHA256|WEST_LOCK_SHA256)=' | grep -qE '[0-9a-f]{64}'
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
@@ -94,6 +94,19 @@ check "pins (v1, D-98 g): NCS_FREEZE_SHA256 empty, pip_constraints() empty; the 
 check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT still empty" - eval \
   'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \
    && grep -qxF "ZEPHYR_COMMIT=\"d3802faa1ae4b60a4434cd87329bd100164d8a91\"" "$PLUGIN" && grep -qxF "NCS_COMMIT=\"\"            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)" "$PLUGIN"'
+# NRF-6 new finding 3: west from zephyr's hashed lock, embedded byte for byte (facts zephyr/scripts/requirements-west.txt)
+check "west lock: west_lock() hashes to WEST_LOCK_SHA256, pins west==1.4.0 with hashes, uv header for Python 3.12" - eval \
+  '[[ $(source "$TMP/plugin.sh"; west_lock | sha256sum | cut -d" " -f1) == "$(var "$PLUGIN" WEST_LOCK_SHA256 | cut -d\" -f2)" ]] \
+   && grep -qxF "WEST_VERSION=1.4.0" "$PLUGIN" && grep -qxF "WEST_LOCK_SHA256=\"8dca43c1238fe62453241aa666131968b61d63580c80d4deecdab46ea3fc01e1\"" "$PLUGIN" \
+   && (source "$TMP/plugin.sh"; west_lock) | grep -qxF "west==1.4.0 \\" \
+   && [[ $( (source "$TMP/plugin.sh"; west_lock) | grep -c -- "--hash=sha256:[0-9a-f]\{64\}") == 88 && $( (source "$TMP/plugin.sh"; west_lock) | wc -l) == 108 ]] \
+   && (source "$TMP/plugin.sh"; west_lock) | sed -n 2p | grep -qF -- "--python-version 3.12 --generate-hashes"'
+if [[ -n ${NRF_FACTS:-} ]]; then
+  check "west lock: west_lock() is byte-identical to $NRF_FACTS/zephyr/scripts/requirements-west.txt" - eval \
+    '(source "$TMP/plugin.sh"; west_lock) | cmp -s - "$NRF_FACTS/zephyr/scripts/requirements-west.txt"'
+else
+  echo "SKIP west_lock() against the facts bundle's requirements-west.txt (set NRF_FACTS)"
+fi
 H40=$(printf '4%.0s' {1..40}) H64=$(printf 'a6%.0s' {1..32})
 pin() { sed -e "s/^NCS_COMMIT=\"[0-9a-f]*\"/NCS_COMMIT=\"$1\"/" -e "s/^SDK_SUM_SHA256=\"[0-9a-f]*\"/SDK_SUM_SHA256=\"$2\"/" "$PLUGIN" >"$TMP/pinned"; }  # whatever the pins hold now
 check "pins: filled pins (40-hex commit, 64-hex sum) pass; one filled, the other empty pass" - eval \
@@ -398,14 +411,16 @@ cat >"$B/venv-pip" <<'EOF'
 #!/bin/bash
 echo "pip $*" >>"$FAKEB/log"
 case $1 in
-  install) shift; while [ $# -gt 0 ]; do [ "$1" = -r ] && { [ -f "$2" ] || exit 1; }; shift; done ;;
-  freeze) echo "west==1.9.9" ;;
+  install) [ "${2-}" = --require-hashes ] && [ -n "${FAKE_HASH_RC-}" ] && exit "$FAKE_HASH_RC"
+           shift; while [ $# -gt 0 ]; do [ "$1" = -r ] && { [ -f "$2" ] || exit 1; }; shift; done ;;
+  freeze) echo "west==${FAKE_WESTV:-1.4.0}" ;;
 esac
 EOF
 cat >"$B/venv-west" <<EOF
 #!/bin/bash
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
 case \$1 in
+  --version) echo "West version: v\${FAKE_WESTV:-1.4.0}"; exit 0 ;;
   init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; printf -- '-r requirements-base.txt\n-r requirements-build.txt\n' >"\$d/nrf/scripts/requirements.txt"
         # nrf's build-only files (not in the facts bundle); FAKE_NRF_INC: an extra line in requirements-build.txt
         echo "nrf-base" >"\$d/nrf/scripts/requirements-base.txt"
@@ -468,13 +483,21 @@ check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
-check "build: v1 without constraints: no -c, no constraints file, BUILD-INFO says so (D-98 g)" "$O/BUILD-INFO" eval \
-  '! grep -qF -- " -c " "$TMP/b1.log" && [[ ! -e $O/pip-constraints.txt ]] && grep -qxF "pip constraints: none (pip_constraints() is empty in v1: PyPI as resolved at build time)" "$O/BUILD-INFO"'
+check "build: v1 constraints file holds only west==1.4.0, BUILD-INFO says so and names its sha256 (D-98 g, NRF-6 new finding 3)" "$O/BUILD-INFO" eval \
+  '[[ $(cat "$O/pip-constraints.txt") == "west==1.4.0" ]] \
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west==1.4.0 only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)" "$O/BUILD-INFO"'
+check "build: west from the embedded lock: requirements-west.txt = west_lock(), pip --require-hashes before west init (NRF-6 new finding 3)" "$TMP/b1.log" eval \
+  'west_lock | cmp -s - "$O/requirements-west.txt" && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b1.log" \
+   && [[ $(grep -n "^pip install --require-hashes" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west init" "$TMP/b1.log" | cut -d: -f1) ]] \
+   && ! grep -qxF "pip install west" "$TMP/b1.log"'
+check "build: BUILD-INFO records west's version (pip freeze and west --version), the lock sha256 and python" "$O/BUILD-INFO" eval \
+  'grep -qxF "west 1.4.0: West version: v1.4.0 (zephyr'"'"'s requirements-west.txt, --require-hashes, sha256 $WEST_LOCK_SHA256)" "$O/BUILD-INFO" \
+   && grep -qE "^python Python 3\.[0-9]+" "$O/BUILD-INFO"'
 FZ=$(printf '%s\n' "manifest: {projects: [fake]}" | sha256sum | cut -d' ' -f1)
 check "build: BUILD-INFO records the frozen manifest and its sha256 (not pinned in v1)" "$O/BUILD-INFO" eval \
   'grep -qxF "west-freeze sha256 $FZ (not pinned: NCS_FREEZE_SHA256 empty)" "$O/BUILD-INFO" && grep -qxF "manifest: {projects: [fake]}" "$O/BUILD-INFO"'
-check "build: pip install west, then the three build-only requirements files in one call (finding 12, D-98 f)" "$TMP/b1.log" eval \
-  'grep -qxF "pip install west" "$TMP/b1.log" && grep -qxF "pip install -r $O/ncs/zephyr/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-build.txt" "$TMP/b1.log" \
+check "build: the hashed west install, then the three build-only requirements files in one call with -c (finding 12, D-98 f)" "$TMP/b1.log" eval \
+  'grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b1.log" && grep -qxF "pip install -c $O/pip-constraints.txt -r $O/ncs/zephyr/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-build.txt" "$TMP/b1.log" \
    && [[ $(grep -c "^pip install" "$TMP/b1.log") == 2 ]] && ! grep -qE "requirements(-(build-test|run-test|extras|compliance|actions))?\.txt" "$TMP/b1.log"'
 check "build: BUILD-INFO names the requirement files installed" "$O/BUILD-INFO" eval \
   'grep -qxF "pip requirements: nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt zephyr/scripts/requirements-base.txt " "$O/BUILD-INFO"'
@@ -483,7 +506,7 @@ check "build: BUILD-INFO: nrf tag+commit, zephyr 4.4.2, sdk + sum sha256, assets
    && grep -qxF "zephyr-commit 5555555555555555555555555555555555555555 (= ZEPHYR_COMMIT)" "$O/BUILD-INFO" \
    && grep -qxF "zephyr-sdk 1.0.1 sha256.sum $(sha256sum "$TMP/rel/sha256.sum" | cut -d" " -f1)" "$O/BUILD-INFO" \
    && [[ $(grep -c "^asset [0-9a-f]\{64\} " "$O/BUILD-INFO") == 2 ]] && grep -qF "arm-zephyr-eabi-gcc zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc: arm-zephyr-eabi-gcc (Zephyr SDK 1.0.1)" "$O/BUILD-INFO" \
-   && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.9.9" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
+   && grep -qxF -- "--- west manifest --freeze" "$O/BUILD-INFO" && grep -qxF "west==1.4.0" "$O/BUILD-INFO" && grep -qxF -- "--- sizes" "$O/BUILD-INFO" \
    && grep -qxF "uf2conv $O/ncs/zephyr/scripts/build/uf2conv.py" "$O/BUILD-INFO"'
 check "build: matter excluded before west update (project-filter -matter), NCS's group-filter untouched (finding 7, D-98 e)" "$TMP/b1.log" eval \
   'grep -qxF "west config manifest.project-filter -- -matter (cwd $O/ncs)" "$TMP/b1.log" \
@@ -594,12 +617,27 @@ runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
 check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
 cp "$B/log" "$TMP/b7i.log"
-check "build: a filled pip_constraints() -> written to /opt/nrf/pip-constraints.txt, both pip installs get -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
-  '[[ $brc == 0 ]] && grep -qxF "west==1.4.0" "$O/pip-constraints.txt" && grep -qxF "pip install -c $O/pip-constraints.txt west" "$TMP/b7i.log" \
+check "build: a filled pip_constraints() -> appended to west==1.4.0 in /opt/nrf/pip-constraints.txt, the requirements install gets -c, BUILD-INFO names its sha256 (finding 2)" "$TMP/b7i.log" eval \
+  '[[ $brc == 0 ]] && [[ $(head -1 "$O/pip-constraints.txt") == west==1.4.0 ]] && grep -qxF "pyelftools==0.32" "$O/pip-constraints.txt" \
+   && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b7i.log" \
    && grep -qF "pip install -c $O/pip-constraints.txt -r $O/ncs/zephyr/scripts/requirements-base.txt" "$TMP/b7i.log" \
-   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1)" "$O/BUILD-INFO"'
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west==1.4.0 + pip_constraints()" "$O/BUILD-INFO"'
 runbuild "$TMP/b7j" 'pip_constraints() { printf "%s\n" "# only a comment" ""; }'
-check "build: a pip_constraints() with only comments/blank lines counts as empty -> no -c" "$TMP/b7j" eval '[[ $brc == 0 ]] && ! grep -qF -- " -c " "$B/log" && [[ ! -e $O/pip-constraints.txt ]]'
+check "build: a pip_constraints() with only comments/blank lines counts as empty -> BUILD-INFO says 'west==1.4.0 only'" "$TMP/b7j" eval \
+  '[[ $brc == 0 ]] && [[ $(head -1 "$O/pip-constraints.txt") == west==1.4.0 ]] && grep -qF ": west==1.4.0 only (pip_constraints() is empty" "$O/BUILD-INFO"'
+runbuild "$TMP/b7k" 'pip_constraints() { printf "%s\n" "West == 1.3.0"; }'
+check "build: pip_constraints() names another west -> fails before the venv (NRF-6 new finding 3)" "$TMP/b7k" eval \
+  '[[ $brc != 0 ]] && grep -qF "pip_constraints() names another west than 1.4.0: West == 1.3.0" "$TMP/b7k" && ! grep -q "^pip " "$B/log"'
+runbuild "$TMP/b7l" "" FAKE_HASH_RC=1
+cp "$B/log" "$TMP/b7l.log"
+check "build: the hashed west install fails (e.g. no hash for this Python) -> fails loudly naming Python 3.12 and this python, before west init" "$TMP/b7l" eval \
+  '[[ $brc != 0 ]] && grep -qF "pip install --require-hashes of zephyr'"'"'s west lock failed" "$TMP/b7l" && grep -qF "compiled for Python 3.12" "$TMP/b7l" \
+   && grep -qF "this is Python 3." "$TMP/b7l" && ! grep -q "^west init" "$TMP/b7l.log"'
+runbuild "$TMP/b7m2" "" FAKE_WESTV=1.5.0
+check "build: the venv has another west after the hashed install -> fails naming both" "$TMP/b7m2" eval '[[ $brc != 0 ]] && grep -qF "the venv has west '"'"'1.5.0'"'"', not 1.4.0" "$TMP/b7m2"'
+runbuild "$TMP/b7n2" 'west_lock() { printf "west==1.4.0 \\\\\n    --hash=sha256:%s\n" "$(printf "0%.0s" {1..64})"; }'
+check "build: west_lock() edited (no longer the facts file) -> fails naming WEST_LOCK_SHA256, nothing installed" "$TMP/b7n2" eval \
+  '[[ $brc != 0 ]] && grep -qF "west_lock() does not match WEST_LOCK_SHA256" "$TMP/b7n2" && ! grep -q "^pip " "$B/log"'
 runbuild "$TMP/b7" "" FAKE_ZV=4.3.0
 check "build: the workspace's Zephyr is not 4.4 -> fails naming both" "$TMP/b7" eval '[[ $brc != 0 ]] && grep -qF "brings Zephyr 4.3.0, not 4.4" "$TMP/b7"'
 runbuild "$TMP/b7b" "" FAKE_ZV=4.4.7
