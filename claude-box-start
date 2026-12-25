@@ -1245,7 +1245,8 @@ cleanup_start_lock() {
 # restore_terminal and cleanup, so it comes after the terminal reset and any cleanup line.
 # 139/137: podman's 128+signal (D-89: both 2026-12-24 crashes were 139, host journal).
 # 143: SIGTERM – with --init an external 'podman stop' ends the session with 143 (D-110, measured
-# on Ubuntu, podman 5.7.0). 125: podman's own error (e.g. a failing option or mount), not claude's.
+# on Ubuntu, podman 5.7.0, with a 'sleep' stand-in, not Claude Code: if Claude Code handles SIGTERM
+# itself the code may differ). 125: podman's own error (e.g. a failing option or mount), not claude's.
 session_rc=
 session_end_line() {
   [[ -n $session_rc ]] || return 0

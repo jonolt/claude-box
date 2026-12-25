@@ -400,7 +400,9 @@ restores the tab title, cleans up, and prints one last line with the container's
   side) and `journalctl _UID=$(id -u claude) PODMAN_EXIT_CODE=139` (which sessions died, when).
   After a reboot use `-b -1` (the boot before); reading `claude`'s entries may need `sudo`.
 - `exit 137` (SIGKILL – the 4g memory limit, or the container was killed).
-- `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`; measured with `--init`, D-110).
+- `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`). Measured with `--init` and a
+  stand-in process (`sleep`, D-110), not with Claude Code: if Claude Code handles SIGTERM itself, a
+  stopped session may end with another code (e.g. 0 or 1) and this hint does not show.
 - `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
 - `exit 0`: normal end.
 
