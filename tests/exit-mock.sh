@@ -44,7 +44,8 @@ line() { grep -nE -- "$1" "$START" | head -1 | cut -d: -f1 | grep . || echo 0; }
 # unconditionally) is stripped before comparing lines
 POP=$'\033[23;0t'
 lastline() { tail -n1 "$1" | sed "s/^${POP//[/\\[}//"; }
-RESET=$'\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1049l\033[?25h'
+# ?1047l, not ?1049l (D-112: 1049l restores a stale cursor in Konsole on the normal screen)
+RESET=$'\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1047l\033[?25h'
 MSG139='Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and save the terminal output before closing the tab; restart with --recover to keep the home and its transcripts)'
 MSG137='Session ended: exit 137 (SIGKILL – memory limit or killed)'
 
@@ -116,7 +117,7 @@ check "abort before the session: exit 1, no 'Session ended' line, cleanup ran" "
 if command -v script >/dev/null; then
   : >"$TMP/as.t"
   ASLOG=$TMP/as.t LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh'" /dev/null >"$TMP/out.t" 2>&1 </dev/null
-  check "tty: mode-reset sequence emitted (?1000l ?1002l ?1003l ?1006l ?1015l ?2004l ?1049l ?25h)" "$TMP/out.t" \
+  check "tty: mode-reset sequence emitted (?1000l ?1002l ?1003l ?1006l ?1015l ?2004l ?1047l ?25h)" "$TMP/out.t" \
     grep -qF -- "$RESET" "$TMP/out.t"
   check "tty: the end line follows the reset (139 hint)" "$TMP/out.t" eval \
     "tr -d '\r' <'$TMP/out.t' | grep -qF -- \"\$MSG139\""
