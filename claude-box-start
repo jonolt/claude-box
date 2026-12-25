@@ -869,7 +869,7 @@ restore_terminal() {
   printf '\033[23;0t'
   return 0
 }
-trap restore_terminal EXIT
+trap 'restore_terminal || true' EXIT
 for c in flock ip awk stat sed find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
@@ -1255,7 +1255,10 @@ session_end_line() {
   esac
   return 0
 }
-trap 'restore_terminal; cleanup; session_end_line' EXIT
+# Best-effort (W8-3, Franks W8-2 finding 3): each step '|| true', so a failing tty write in
+# restore_terminal (tab closed: EIO) or in the end line cannot stop the trap under set -e and skip
+# cleanup (session dir, proxy stop) or the end line; the script still exits with the session's code.
+trap 'restore_terminal || true; cleanup || true; session_end_line || true' EXIT
 
 proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
 if ! proxy_running; then

@@ -6,6 +6,8 @@
 #  dir removal, proxy stop by the last session) still runs on a non-zero exit; restore_terminal
 #  sends the mode-reset sequence (mouse, paste, alt screen, cursor) on a terminal and not into a
 #  pipe; the session's podman run carries --init; an abort before the session prints no end line.
+#  The EXIT trap is best-effort: a failing restore_terminal (stub, or writes into /dev/full) still
+#  leaves cleanup and the exit code intact.
 #  No root, no network, no podman; writes only to a mktemp directory that is removed at the end.
 #  Run from anywhere:  bash tests/exit-mock.sh      (exit 0 = all PASS)
 #
@@ -50,14 +52,15 @@ MSG139='Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and 
 MSG137='Session ended: exit 137 (SIGKILL – memory limit or killed)'
 
 # ---- static: the pieces exist, in the order the EXIT trap needs
-l_trap=$(line "^trap 'restore_terminal; cleanup; session_end_line' EXIT$")
+TRAP="trap 'restore_terminal || true; cleanup || true; session_end_line || true' EXIT"
+l_trap=$(grep -nxF -- "$TRAP" "$START" | head -1 | cut -d: -f1 | grep . || echo 0)
 l_rcinit=$(line '^session_rc=$')
 l_endfn=$(line '^session_end_line\(\) \{$')
 l_unlock=$(line '^flock -u 8$')
 l_run=$(line '^as_claude podman run --rm -it ')
 l_exit=$(line '^exit "\$session_rc"$')
 echo "     | lines: session_rc=$l_rcinit session_end_line=$l_endfn trap=$l_trap unlock=$l_unlock run=$l_run exit=$l_exit"
-check "static: EXIT trap is 'restore_terminal; cleanup; session_end_line'" - eval "(( $l_trap > 0 ))"
+check "static: EXIT trap is best-effort, in order: '$TRAP'" - eval "(( $l_trap > 0 ))"
 check "static: session_rc= and session_end_line are defined before the trap (an abort there finds them)" - \
   eval "(( $l_rcinit > 0 && $l_endfn > 0 && $l_rcinit < $l_trap && $l_endfn < $l_trap ))"
 check "static: one session podman run, after 'flock -u 8', followed by exit \"\$session_rc\" at the end" - \
@@ -75,7 +78,10 @@ check "static: one session podman run, after 'flock -u 8', followed by exit \"\$
   echo 'exec 7>>"$LK/p.lock" 8>>"$LK/start.lock" 9>>"$LK/sitzung.lock"; flock -x 8; flock -s 9'
   for f in session_dir_ok cleanup cleanup_start_lock restore_terminal session_end_line; do extract "$f"; done
   grep -x 'session_rc=' "$START"
-  grep -x "trap 'restore_terminal; cleanup; session_end_line' EXIT" "$START"
+  echo '[[ ${RT_FAIL:-0} == 1 ]] && restore_terminal() { echo "restore_terminal: stub fails"; return 1; }'
+  # the trap line by pattern, not exact: a non-best-effort trap still runs here, so the functional
+  # best-effort cases below catch it on their own (the static check above wants the exact line)
+  grep -E -- "^trap 'restore_terminal[^']*session_end_line[^']*' EXIT$" "$START"
   echo '[[ ${ABORT:-0} == 1 ]] && { echo "✗ ABORT: test"; exit 1; }'
   awk '/^flock -u 8$/ { on = 1 } on { print }' "$START"
 } >"$TMP/h.sh"
@@ -108,6 +114,22 @@ check "--init: the session podman run carries --init (D-103)" "$TMP/argv" eval \
   "(( \$(wc -l <'$TMP/argv') == 1 )) && grep -qE '^podman run --rm -it( [^ ]+)* --init( |$)' '$TMP/argv'"
 check "--init: argv still ends in the image and /usr/local/bin/claude" "$TMP/argv" eval \
   "grep -qE ' sha256:feed /usr/local/bin/claude$' '$TMP/argv'"
+# best-effort trap (Franks W8-2 finding 3): a failing restore_terminal must not skip cleanup or the
+# end line. (a) stub: restore_terminal returns 1; (b) the real restore_terminal writing into /dev/full
+# (every write fails with ENOSPC, standing in for a closed tab's EIO): cleanup still runs, exit code kept
+: >"$TMP/as.rt"
+ASLOG=$TMP/as.rt LK=$TMP/lk RC=139 ABORT=0 RT_FAIL=1 bash "$TMP/h.sh" >"$TMP/out.rt" 2>&1 </dev/null
+rc=$?
+check "best-effort: restore_terminal returns 1 -> cleanup still ran (rm -rf session dir, podman stop proxy)" "$TMP/as.rt" eval \
+  "has '$TMP/as.rt' 'rm -rf -- /run/user/1001/claude-box-session.ABCDEFGH' && has '$TMP/as.rt' 'podman stop -t 2 claude-box-proxy'"
+check "best-effort: restore_terminal returns 1 -> end line still printed, exit 139 kept" "$TMP/out.rt" eval \
+  "(( rc == 139 )) && has '$TMP/out.rt' 'restore_terminal: stub fails' && [[ \$(lastline '$TMP/out.rt') == \"\$MSG139\" ]]"
+: >"$TMP/as.full"
+ASLOG=$TMP/as.full LK=$TMP/lk RC=139 ABORT=0 bash "$TMP/h.sh" >/dev/full 2>&1 </dev/null
+rc=$?
+check "best-effort: every tty write fails (stdout /dev/full) -> cleanup still ran, exit 139 kept" "$TMP/as.full" eval \
+  "(( rc == 139 )) && has '$TMP/as.full' 'rm -rf -- /run/user/1001/claude-box-session.ABCDEFGH' && has '$TMP/as.full' 'podman stop -t 2 claude-box-proxy'"
+
 # abort before the session: no end line, exit 1, cleanup still runs
 run 5 1
 check "abort before the session: exit 1, no 'Session ended' line, cleanup ran" "$TMP/out.5" eval \
