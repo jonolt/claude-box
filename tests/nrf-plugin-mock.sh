@@ -683,6 +683,9 @@ check "verify: default image 1 byte past 0xEC000 (into NCS settings storage) -> 
 runverify "$TMP/v6c" FAKE_NSB_SIZE=0xC5001
 check "verify: --no-sysbuild image 1 byte past 0xEC000 -> the wrapper refuses it (default end 0xEC000), verify fails" "$TMP/v6c" eval \
   '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v6c" && grep -qF "beyond 0xEC000" "$TMP/v6c"'
+runverify "$TMP/v6e" FAKE_SB_SIZE=0xC5001 NRF_UF2_BASE=off
+check "verify: wrapper check off, default image 1 byte past 0xEC000 -> verify's own check (end NCS_APP_END) fails it" "$TMP/v6e" eval \
+  '[[ $vrc != 0 ]] && grep -qF "the wrapper'"'"'s check missed it" "$TMP/v6e" && grep -qF "beyond 0xEC000" "$TMP/v6e"'
 runverify "$TMP/v6d" FAKE_SB_SIZE=0xC5000 FAKE_NSB_SIZE=0xC5000
 check "verify: both images exactly up to 0xEC000 -> rc 0" "$TMP/v6d" eval '[[ $vrc == 0 ]]'
 runverify "$TMP/v7" FAKE_SB_BASE=0x0 NRF_UF2_BASE=off
