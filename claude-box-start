@@ -852,7 +852,17 @@ if [[ -n ${KONSOLE_VERSION:-} ]]; then
      && $konsole_title != "$title" ]] || konsole_title='%d : %n'
 fi
 printf '\033[22;0t\033]0;%s\007\033]30;%s\007' "$title" "$title"
+# restore_terminal also undoes the modes a crashed TUI leaves on (D-89: Claude Code 2.1.332 died
+# with SIGSEGV and left the tab in SGR mouse-tracking mode – mouse moves printed "35;52;64M…"):
+# mouse tracking 1000/1002/1003, SGR (1006) and urxvt (1015) mouse encoding, bracketed paste (2004),
+# the alternate screen (1049) and a hidden cursor (25). Only when stdout is a terminal (never into
+# a pipe or log file); start already aborts without a terminal (above), this guards the EXIT trap.
+# No 'stty sane' (deliberately): the host tty's line settings belong to podman's -t client, which
+# set them raw and restores them on its own exit; 'sane' would also overwrite the user's own
+# settings (erase char, -ixon, …), and a saved 'stty -g' depends on the host's stty (uutils
+# coreutils on Ubuntu, not measured for stty). The garbage seen in D-89 was escape-level only.
 restore_terminal() {
+  if [[ -t 1 ]]; then printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1049l\033[?25h'; fi
   [[ -n $konsole_title ]] && printf '\033]30;%s\007' "$konsole_title"
   printf '\033[23;0t'
   return 0
