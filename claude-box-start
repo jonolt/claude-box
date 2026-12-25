@@ -1238,7 +1238,22 @@ cleanup_start_lock() {
   fi
   return 1
 }
-trap 'restore_terminal; cleanup' EXIT
+# session_end_line – the last line of a start whose session ran (session_rc set after the final
+# podman run, empty before: an abort prints nothing here). Runs in the EXIT trap after
+# restore_terminal and cleanup, so it comes after the terminal reset and any cleanup line.
+# 139/137: podman's 128+signal (D-89: both 2026-12-24 crashes were 139, host journal).
+session_rc=
+session_end_line() {
+  [[ -n $session_rc ]] || return 0
+  case $session_rc in
+    0)   echo "Session ended: exit 0" ;;
+    139) echo "Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and save the terminal output before closing the tab; restart with --recover to keep the home and its transcripts)" ;;
+    137) echo "Session ended: exit 137 (SIGKILL – memory limit or killed)" ;;
+    *)   echo "Session ended: exit $session_rc" ;;
+  esac
+  return 0
+}
+trap 'restore_terminal; cleanup; session_end_line' EXIT
 
 proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
 if ! proxy_running; then
@@ -1652,6 +1667,10 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
+# The session's exit code is kept (not left to set -e: '&& … || …' below) and named by the EXIT
+# trap's session_end_line; the trap also runs restore_terminal and cleanup on every exit code. The
+# script then exits with the session's code (as before, when set -e passed podman's status on),
+# so a caller still sees a crash. No line between 'flock -u 8' and the podman run (warn-mock d).
 # Release the start lock (held since the first-session decision): other starts may go on now.
 # Known remaining window (pre-existing): a start that takes the lock now sees this session's
 # shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
@@ -1677,4 +1696,5 @@ as_claude podman run --rm -it --pull=never --tz=local \
   -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
-  "$image_id" /usr/local/bin/claude
+  "$image_id" /usr/local/bin/claude && session_rc=0 || session_rc=$?
+exit "$session_rc"
