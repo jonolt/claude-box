@@ -51,7 +51,7 @@ sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/pl
 for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
-for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE GUARD_TEXT TC_BIN; do
+for v in P NCS_TAG NCS_COMMIT ZEPHYR_COMMIT NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
   var "$PLUGIN" "$v" >/dev/null || missing+=("plugin:$v")
 done
 # build() and verify(): the scratch folder /tmp/dl -> $TMP/dl, verify's /work -> $TMP/work
@@ -200,6 +200,11 @@ check "wrapper: a zephyr.uf2 at 0x26000 -> exit 3, GUARD_TEXT, 'do not flash'" "
   '[[ $rc == 3 ]] && grep -qF "$GUARD_TEXT" "$TMP/n2.err" && grep -qF "starts at 0x26000" "$TMP/n2.err" && grep -qF "do not flash" "$TMP/n2.err"'
 wn "$TMP/n2b" env NRF_UF2_BASE=0x26000 FAKE_BASE=0x26000 "$TMP/west-ncs" build app
 check "wrapper: NRF_UF2_BASE=0x26000 accepts that image" "$TMP/n2b" eval '[[ $rc == 0 ]] && grep -qF "UF2 ok" "$TMP/n2b.err"'
+"$F/mkuf2" "$U/end-ec.uf2" 0x27000 0xADA52840 0x20040000 0x270BD 0xC5000; "$F/mkuf2" "$U/end-ec1.uf2" 0x27000 0xADA52840 0x20040000 0x270BD 0xC5001
+check "uf2_check: an image exactly up to 0xEC000 passes the track-2 end, one byte more fails (D-98 d)" "$TMP/uc.out" eval \
+  'uc "$U/end-ec.uf2" 0x27000 0xADA52840 "$NCS_APP_END" && ! uc "$U/end-ec1.uf2" 0x27000 0xADA52840 "$NCS_APP_END" && grep -qF "beyond 0xEC000" "$TMP/uc.out"'
+check "wrapper: default NRF_UF2_END is 0xEC000 (NCS app end, D-98 d), not the bare-metal 0xED000" - eval \
+  'west_ncs_run | grep -qF "\${NRF_UF2_END:-0xEC000}" && ! west_ncs_run | grep -qF 0xED000 && [[ $NCS_APP_END == 0xEC000 && $APP_END == 0xED000 ]]'
 wn "$TMP/n3" env NRF_UF2_BASE=off FAKE_BASE=0x0 "$TMP/west-ncs" build app
 check "wrapper: NRF_UF2_BASE=off -> rc 0, says the check is skipped" "$TMP/n3" eval '[[ $rc == 0 ]] && grep -qF "UF2 check skipped" "$TMP/n3.err"'
 rm -rf "$W/build"
@@ -313,11 +318,11 @@ printf '%s\n' 'VERSION_MAJOR = 3' 'VERSION_MINOR = 4' 'PATCHLEVEL = 3' 'VERSION_
 check "zephyr_version: the nrf/VERSION format of the facts bundle (ncs-VERSION, VERSION_METADATA = lts) -> 3.4.3" - eval '[[ $(zephyr_version "$TMP/NV") == 3.4.3 ]]'
 check "zephyr_version: 4.4.99; a missing key or file -> status 1" - eval \
   '[[ $(zephyr_version "$TMP/V") == 4.4.99 ]] && ! zephyr_version "$TMP/V2" && ! zephyr_version "$TMP/nope"'
-check "judge_default: 0+ok pass, 0+bad fail, 3+bad pass, 3 without bad fail, other rc pass with a note" - eval \
-  'judge_default 0 " ok ok" >/dev/null && ! judge_default 0 " ok bad" >/dev/null && judge_default 3 " bad" >/dev/null \
-   && ! judge_default 3 " ok" >/dev/null && [[ $(judge_default 1 "") == "build failed (rc 1)"* ]]'
-check "judge_default: 0 with no zephyr.uf2 fail (the wrapper must exit 4); 4 with none pass; 4 with an image fail" - eval \
-  '! judge_default 0 "" >/dev/null && [[ $(judge_default 4 "") == *"no zephyr.uf2 (wrapper exit 4)"* ]] && ! judge_default 4 " ok" >/dev/null'
+check "judge_default (hard, D-98 d): only rc 0 with every zephyr.uf2 ok passes; 0+bad, 3+bad, 3+ok, other rc fail" - eval \
+  'judge_default 0 " ok ok" >/dev/null && ! judge_default 0 " ok bad" >/dev/null && ! judge_default 3 " bad" >/dev/null \
+   && ! judge_default 3 " ok" >/dev/null && ! judge_default 1 "" >/dev/null && [[ $(judge_default 1 "") == "build failed (rc 1)" ]]'
+check "judge_default: 0 with no zephyr.uf2 fail; 4 with none fail (names exit 4); 4 with an image fail" - eval \
+  '! judge_default 0 "" >/dev/null && ! judge_default 4 "" >/dev/null && [[ $(judge_default 4 "") == *"no zephyr.uf2 (wrapper exit 4)"* ]] && ! judge_default 4 " ok" >/dev/null'
 
 # ---- 4. build() against fakes
 B=$TMP/fb; mkdir -p "$B" "$TMP/rel"; ARCH=$(uname -m)
@@ -612,8 +617,9 @@ case \$1 in --version) echo "West version: v9.9"; exit 0 ;; list) exit 0 ;; buil
 d=build sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
 if [ \$sb = 0 ]; then z=\$d/zephyr; b=\${FAKE_NSB_BASE:-0x27000}; else [ -n "\${FAKE_SB_RC-}" ] && exit "\$FAKE_SB_RC"; [ -n "\${FAKE_SB_NOUF2-}" ] && exit 0; z=\$d/zs/zephyr; b=\${FAKE_SB_BASE:-0x27000}; fi
-mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))"
-echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc6000 >;\n};\n' >"\$z/zephyr.dts"
+if [ \$sb = 0 ]; then nb=\${FAKE_NSB_SIZE:-700}; else nb=\${FAKE_SB_SIZE:-700}; fi
+mkdir -p "\$z"; "$F/mkuf2" "\$z/zephyr.uf2" "\$b" 0xADA52840 0x20010000 "\$((b + 0x101))" "\$nb"
+echo "CONFIG_FLASH_LOAD_OFFSET=\$b" >"\$z/.config"; printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc5000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
 runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper)
@@ -626,7 +632,7 @@ runverify "$TMP/v1"
 check "verify (fakes): rc 0; track 1 and track 2 UF2 lines, .config/.dts report, default build reported" "$TMP/v1" eval \
   '[[ $vrc == 0 ]] && grep -qF "work/bare/build/selftest.uf2: start 0x27000" "$TMP/v1" && grep -qF "SP 0x20040000" "$TMP/v1" \
    && grep -qF "work/zb1/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1" && grep -qF "nrf verify: --no-sysbuild .config: CONFIG_FLASH_LOAD_OFFSET=0x27000" "$TMP/v1" \
-   && grep -qF "code partition: reg = < 0x27000 0xc6000 >;" "$TMP/v1" && grep -qF "nrf verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
+   && grep -qF "code partition: reg = < 0x27000 0xc5000 >;" "$TMP/v1" && grep -qF "nrf verify: default build: builds, every zephyr.uf2 at 0x27000" "$TMP/v1" \
    && [[ -z $(ls -A "$TMP/work") ]]'
 runverify "$TMP/v2" FAKE_NET=1
 check "verify: network reachable -> fails before any build" "$TMP/v2" eval '[[ $vrc != 0 ]] && grep -qF "network reachable" "$TMP/v2" && ! grep -qF selftest.uf2 "$TMP/v2"'
@@ -638,15 +644,23 @@ runverify "$TMP/v4" FAKE_NSB_BASE=0x0
 check "verify: --no-sysbuild image at 0x0 -> the wrapper refuses it, verify fails" "$TMP/v4" eval \
   '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v4" && grep -qF "west-ncs build -b xiao_ble --no-sysbuild failed" "$TMP/v4"'
 runverify "$TMP/v5" FAKE_SB_BASE=0x0
-check "verify: default (sysbuild) image at 0x0 -> refused by the wrapper, reported, verify passes" "$TMP/v5" eval \
-  '[[ $vrc == 0 ]] && grep -qF "default build: the wrapper refused a wrong UF2 (exit 3) – use --no-sysbuild" "$TMP/v5"'
+check "verify: default (sysbuild) image at 0x0 -> refused by the wrapper, verify FAILS (hard since D-98 d)" "$TMP/v5" eval \
+  '[[ $vrc != 0 ]] && grep -qF "track 2: default (sysbuild) build: the wrapper refused a wrong UF2 (exit 3)" "$TMP/v5"'
 runverify "$TMP/v6" FAKE_SB_RC=1
-check "verify: default build fails -> reported, verify passes" "$TMP/v6" eval '[[ $vrc == 0 ]] && grep -qF "default build: build failed (rc 1)" "$TMP/v6"'
+check "verify: default build fails -> verify FAILS (D-98 d)" "$TMP/v6" eval '[[ $vrc != 0 ]] && grep -qF "default (sysbuild) build: build failed (rc 1)" "$TMP/v6"'
+runverify "$TMP/v6b" FAKE_SB_SIZE=0xC5001
+check "verify: default image 1 byte past 0xEC000 (into NCS settings storage) -> verify fails (D-98 d)" "$TMP/v6b" eval \
+  '[[ $vrc != 0 ]] && grep -qF "beyond 0xEC000" "$TMP/v6b" && grep -qF "track 2: default (sysbuild) build" "$TMP/v6b"'
+runverify "$TMP/v6c" FAKE_NSB_SIZE=0xC5001
+check "verify: --no-sysbuild image 1 byte past 0xEC000 -> the wrapper refuses it (default end 0xEC000), verify fails" "$TMP/v6c" eval \
+  '[[ $vrc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/v6c" && grep -qF "beyond 0xEC000" "$TMP/v6c"'
+runverify "$TMP/v6d" FAKE_SB_SIZE=0xC5000 FAKE_NSB_SIZE=0xC5000
+check "verify: both images exactly up to 0xEC000 -> rc 0" "$TMP/v6d" eval '[[ $vrc == 0 ]]'
 runverify "$TMP/v7" FAKE_SB_BASE=0x0 NRF_UF2_BASE=off
 check "verify: wrapper check off and a wrong default image -> verify fails (its own check)" "$TMP/v7" eval '[[ $vrc != 0 ]] && grep -qF "the wrapper'"'"'s check missed it" "$TMP/v7"'
 runverify "$TMP/v7b" FAKE_SB_NOUF2=1
-check "verify: default build writes no zephyr.uf2 -> the wrapper exits 4, reported, verify passes" "$TMP/v7b" eval \
-  '[[ $vrc == 0 ]] && grep -qF "default build: builds, but no zephyr.uf2 (wrapper exit 4)" "$TMP/v7b"'
+check "verify: default build writes no zephyr.uf2 -> the wrapper exits 4, verify FAILS (D-98 d)" "$TMP/v7b" eval \
+  '[[ $vrc != 0 ]] && grep -qF "default (sysbuild) build: builds, but no zephyr.uf2 (wrapper exit 4)" "$TMP/v7b"'
 runverify "$TMP/v8" FAKE_GIT_REFUSE=1
 check "verify: git refuses the workspace (safe.directory) -> fails" "$TMP/v8" eval '[[ $vrc != 0 ]] && grep -qF "safe.directory" "$TMP/v8"'
 # NRF-4 finding 11: negative cases for verify's own checks

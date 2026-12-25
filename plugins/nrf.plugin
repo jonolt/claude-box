@@ -110,15 +110,24 @@
 #   - 'west-ncs update' (and west init, pip install) needs the network: fails in the box, and the
 #     workspace is read-only anyway. A new module or NCS version = edit here + image rebuild.
 #   - Build outputs go to your project folder in /work; caches to the session home.
-#   - Use 'west-ncs build -b xiao_ble --no-sysbuild <app>' – that is what verify checks hard.
-#     NCS builds with sysbuild by default; whether its default (Partition Manager?) keeps the
-#     0x27000 code partition is NOT known: verify builds it too and prints the result
-#     ("nrf verify: default build: …"); the UF2 check below refuses a wrong base either way.
+#   - Both 'west-ncs build -b xiao_ble --no-sysbuild <app>' and the default (sysbuild) build are
+#     checked hard by verify (NRF-5, finding 4, D-98 d): NCS's xiao_ble ships a pm_static.yml with
+#     app at 0x27000 (facts zephyr/xiao_ble/pm_static.yml:8-10), so the Partition Manager of a
+#     sysbuild build must give the same base; the UF2 check below refuses a wrong base either way.
+#   - Flash map, NCS vs. the project (D-98 d): NCS's xiao_ble app partition is 0x27000 + 0xC5000,
+#     i.e. it ENDS AT 0xEC000; 0xEC000-0xF4000 is Zephyr settings storage, 0xF4000-0x100000 the
+#     UF2 bootloader (facts pm_static.yml:4-18, "Mirror of partitions defined in
+#     nrf52840_partition_uf2_sdv7.dtsi", :1). The project's bare-metal fw/m1 links up to 0xED000
+#     (FLASH 0x27000 + 0xC6000, fw/m1/xiao_nrf52840_s140v7.ld:19-22) – 4 KiB more, into what NCS
+#     uses for settings. So the track-2 UF2 checks end at NCS_APP_END 0xEC000, the track-1 check
+#     at APP_END 0xED000. A bare-metal image that uses that last page and a Zephyr image with
+#     settings must not be mixed on one board without erasing settings first.
 #   UF2 check: after a successful 'west-ncs build', each zephyr.uf2 below the build folder (-d/
 #     --build-dir; else the cwd if it holds CMakeCache.txt; else west's build.dir-fmt if it is a
 #     plain folder; else ./build) must start at NRF_UF2_BASE (default 0x27000), carry family
-#     NRF_UF2_FAMILY (0xADA52840) in every block, end at or below NRF_UF2_END (0xED000, the
-#     bootloader) and hold a vector table (initial SP in RAM, odd reset vector inside the app).
+#     NRF_UF2_FAMILY (0xADA52840) in every block, end at or below NRF_UF2_END (default 0xEC000,
+#     the end of NCS's app partition, see the flash map above) and hold a vector table (initial
+#     SP in RAM, odd reset vector inside the app).
 #     Otherwise the wrapper exits 3: an image at 0x26000 "flashes over UF2 without complaint and
 #     then never runs" (fw/TOOLCHAIN.md:61). Exit 4: no zephyr.uf2 was checked after a successful
 #     build, or (before building) the build folder cannot be told (build.dir-fmt with a
@@ -163,6 +172,8 @@ REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.tx
 REQ_LEFT_OUT='requirements(-(build-test|run-test|extras|compliance|actions))?\.txt'
 BOARD=xiao_ble
 APP_BASE=0x27000 UF2_FAMILY=0xADA52840 APP_END=0xED000 RAM_TOP=0x20040000
+# track 2's end: NCS's xiao_ble app partition 0x27000 + 0xC5000 (facts zephyr/xiao_ble/pm_static.yml:8-10; D-98 d)
+NCS_APP_END=0xEC000
 GUARD_TEXT='west-ncs: WRONG UF2'
 TC_BIN=""                # set by build(): the folder of arm-zephyr-eabi-gcc (on the wrappers' PATH)
 
@@ -297,7 +308,7 @@ if [ -n "$_ncs_off" ]; then echo "west-ncs: UF2 check skipped (NRF_UF2_BASE=off)
 _ncs_n=0
 while IFS= read -r -d '' _ncs_u; do
   _ncs_n=$((_ncs_n + 1))
-  if _ncs_o=$(/usr/bin/python3 -I -c "$_ncs_uf2_src" "$_ncs_u" "${NRF_UF2_BASE:-0x27000}" "${NRF_UF2_FAMILY:-0xADA52840}" "${NRF_UF2_END:-0xED000}"); then
+  if _ncs_o=$(/usr/bin/python3 -I -c "$_ncs_uf2_src" "$_ncs_u" "${NRF_UF2_BASE:-0x27000}" "${NRF_UF2_FAMILY:-0xADA52840}" "${NRF_UF2_END:-0xEC000}"); then
     echo "west-ncs: UF2 ok – $_ncs_o" >&2
   else
     echo "west-ncs: WRONG UF2 – $_ncs_o" >&2
@@ -581,7 +592,7 @@ build() {
   # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after
   ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) \
     || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
-  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" || fail "the build-time selftest's UF2 check failed"
+  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
   rm -rf /tmp/dl/zb
 
   # 7. BUILD-INFO
@@ -618,19 +629,19 @@ build() {
 }
 
 # judge_default RC CHECKS – verify's reading of the default (sysbuild) build: RC its status, CHECKS
-# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Status 1 = the wrapper's check is
-# broken (a wrong image passed, rc 0 with no zephyr.uf2, exit 3/4 against verify's own findings);
-# else 0 with a text.
+# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Hard since NRF-5 (finding 4, D-98 d):
+# status 0 only for rc 0 with at least one zephyr.uf2 and every one "ok"; anything else is status 1
+# with a text that says whether the image or the wrapper's check is wrong.
 judge_default() {
   case $1 in
     0) [[ $2 == *bad* ]] && { echo "rc 0 but a zephyr.uf2 fails the UF2 check – the wrapper's check missed it"; return 1; }
        [[ $2 == *ok* ]] && { echo "builds, every zephyr.uf2 at 0x27000"; return 0; }
        echo "rc 0 but no zephyr.uf2 found – the wrapper should have exited 4"; return 1 ;;
     4) [[ -z $2 ]] || { echo "the wrapper exited 4 (nothing checked) but zephyr.uf2 files exist"; return 1; }
-       echo "builds, but no zephyr.uf2 (wrapper exit 4) – use --no-sysbuild"; return 0 ;;
+       echo "builds, but no zephyr.uf2 (wrapper exit 4)"; return 1 ;;
     3) [[ $2 == *bad* ]] || { echo "the wrapper refused (exit 3) but every zephyr.uf2 passes the UF2 check"; return 1; }
-       echo "the wrapper refused a wrong UF2 (exit 3) – use --no-sysbuild"; return 0 ;;
-    *) echo "build failed (rc $1) – use --no-sysbuild"; return 0 ;;
+       echo "the wrapper refused a wrong UF2 (exit 3) – the sysbuild image is not at 0x27000"; return 1 ;;
+    *) echo "build failed (rc $1)"; return 1 ;;
   esac
 }
 
@@ -659,16 +670,17 @@ verify() {
   cp -r --no-preserve=mode "$P/selftest-zephyr" /work/zs
   ( cd /work && west-ncs list >/dev/null ) || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
   ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs ) || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
-  uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" || fail "track 2: UF2 check failed"
+  uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check failed"
   echo "nrf verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
   echo "nrf verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
   rm -rf /work/zb1
-  # 3. the default build (NCS: sysbuild) – reported, not required; a wrong image must be refused
+  # 3. the default build (NCS: sysbuild, Partition Manager with xiao_ble's pm_static.yml): hard as
+  # well since NRF-5 (finding 4, D-98 d) – it must build and every zephyr.uf2 must pass
   rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
   while IFS= read -r -d '' u; do
-    if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$APP_END"; then checks+=" ok"; else checks+=" bad"; fi
+    if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END"; then checks+=" ok"; else checks+=" bad"; fi
   done < <(find /work/zb2 -name zephyr.uf2 -type f -print0 2>/dev/null)
-  out=$(judge_default "$rc" "$checks") || fail "default build: $out"
+  out=$(judge_default "$rc" "$checks") || fail "track 2: default (sysbuild) build: $out"
   echo "nrf verify: default build: $out"
   rm -rf /work/zs /work/zb2
 }
