@@ -35,6 +35,13 @@
 #  $HOME/.cache exists and is writable, else $ZEPHYR_BASE/.cache – and fails writing there when it is
 #  read-only. The rule itself is [MEMORY] (user_cache.cmake not in the facts bundle); build() and
 #  verify() check the real one on the host.
+#  Modelled from host build 4 (D-147, 2026-12-26-ubuntu-ncs3-4-build-4.log :4933): the selftest's west run
+#  writes the workspace's .west/config (fakewcfg). WHICH key, and whether only once, is [MEMORY] (west's
+#  source is not in the facts bundle): FAKE_WCFG=once (default) appends a [zephyr] base = zephyr section
+#  the first time only; every: rewrites the file on every 'build'; sibling: once, plus another file
+#  below .west; none: no write. A refused write prints a 'Permission denied' line naming the file and
+#  the fake carries on (rc 0) – the quiet case verify must still catch; the host shows 'Read-only file
+#  system' instead. FAKE_WCFG can be set in the environment of the whole run (negative controls).
 #  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
 #  zephyr/scripts/requirements-west.txt.
 # =============================================================================
@@ -514,6 +521,22 @@ if ! { mkdir -p "$d/ToolchainCapabilityDatabase" && echo x >>"$d/ToolchainCapabi
 fi
 EOF
 chmod 755 "$F/fakezc"
+# fake west writing its local config (D-147, host build 4 :4933), the workspace found by ZEPHYR_BASE;
+# called by both fake wests' 'build'. FAKE_WCFG: once (default) | every | sibling | none (see header)
+cat >"$F/fakewcfg" <<'EOF'
+#!/bin/bash
+m=${FAKE_WCFG:-once} c=${ZEPHYR_BASE%/*}/.west/config
+[ "$m" = none ] && exit 0
+has=0; grep -qxF '[zephyr]' "$c" 2>/dev/null && has=1
+[ "$has" = 1 ] && [ "$m" != every ] && exit 0
+new=$(cat "$c" 2>/dev/null); [ "$has" = 1 ] || new=$(printf '%s\n[zephyr]\nbase = zephyr' "$new")
+if ! { printf '%s\n' "$new" >"$c"; } 2>/dev/null; then
+  echo "FATAL ERROR: [Errno 13] Permission denied: '$c' (fake west writing its local config)" >&2
+fi
+[ "$m" = sibling ] && { echo x >"${c%/*}/config.fake-bak"; } 2>/dev/null
+exit 0
+EOF
+chmod 755 "$F/fakewcfg"
 cat >"$B/venv-west" <<EOF
 #!/bin/bash
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
@@ -582,6 +605,7 @@ case \$1 in
   # other write into the workspace); FAKE_STB_GIT=1: touches ZEPHYR_BASE/.git/index (git's index refresh)
   build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
          "$F/fakezc" || exit 1
+         "$F/fakewcfg"
          [ -n "\${FAKE_STB_WRITE-}" ] && { mkdir -p "\$ZEPHYR_BASE/scripts/__pycache__"; echo x >"\$ZEPHYR_BASE/scripts/__pycache__/fake.pyc"; }
          [ -n "\${FAKE_STB_GIT-}" ] && echo x >"\$ZEPHYR_BASE/.git/index"
          d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
@@ -898,6 +922,31 @@ check "build (D-143): the selftest writes another file below \$P (a .pyc) -> bui
 runbuild "$TMP/b10x" "" FAKE_STB_GIT=1
 check "build (D-143): a selftest write below a .git folder (git's index refresh) is listed, not refused -> rc 0" "$TMP/b10x" eval \
   '[[ $brc == 0 && -s $O/BUILD-INFO ]] && grep -qF "ncs3-4: the build-time selftest wrote below .git (allowed, git'"'"'s index refresh): " "$TMP/b10x" && grep -qF "$O/ncs/zephyr/.git/index" "$TMP/b10x"'
+# D-147 (host build 4 :4933): the selftest's west writes $P/ncs/.west/config. build() logs the diff
+# always, exempts exactly that file and ships it as written; verify (section 5) is the proof
+check "build (D-147): FAKE_WCFG=once (default, b1) – the .west/config diff is logged (sha256 before/after, +[zephyr], +base = zephyr), the file is the only exempt path, shipped as written, rc 0" "$TMP/b1" eval \
+  '[[ $brc_b1 == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b1" && grep -qE "^  sha256 before [0-9a-f]{64}, after [0-9a-f]{64}$" "$TMP/b1" \
+   && grep -qxF "  +[zephyr]" "$TMP/b1" && grep -qxF "  +base = zephyr" "$TMP/b1" && grep -qxF "  --- before $OV1/ncs/.west/config" "$TMP/b1" \
+   && grep -qxF "ncs3-4: $OV1/ncs/.west/config was written by the selftest – the ONLY path exempt from the no-write check (D-147); shipped as written; verify'"'"'s read-only builds must show that a session'"'"'s west does not write it again" "$TMP/b1" \
+   && grep -qxF "[zephyr]" "$OV1/ncs/.west/config" && grep -qxF "path = nrf" "$OV1/ncs/.west/config" \
+   && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b1" | cut -d: -f1) -gt $(grep -n "^ncs3-4: build-time selftest: Zephyr user cache" "$TMP/b1" | cut -d: -f1) ]] \
+   && [[ ! -e $TMP/dl/west-config.before ]]'
+runbuild "$TMP/b12n" "" FAKE_WCFG=none
+check "build (D-147): FAKE_WCFG=none – the header and '(no change: identical)' are still logged, no exemption line, rc 0" "$TMP/b12n" eval \
+  '[[ $brc == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b12n" && grep -qxF "  (no change: identical)" "$TMP/b12n" && ! grep -qF "ONLY path exempt" "$TMP/b12n"'
+runbuild "$TMP/b12e" "" FAKE_WCFG=every
+check "build (D-147): FAKE_WCFG=every – build() cannot tell it from once: accepted, exempt, rc 0 (verify must reject the image, section 5)" "$TMP/b12e" eval \
+  '[[ $brc == 0 && -s $O/BUILD-INFO ]] && grep -qF "ONLY path exempt from the no-write check (D-147)" "$TMP/b12e" && grep -qxF "  +[zephyr]" "$TMP/b12e"'
+runbuild "$TMP/b12s" "" FAKE_WCFG=sibling
+check "build (D-147): the selftest also writes another file below .west -> build fails naming it and the .west folder, the exemption is exactly .west/config, no BUILD-INFO" "$TMP/b12s" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "the build-time selftest wrote below $O, which is read-only at run time" "$TMP/b12s" \
+   && grep -qF "$O/ncs/.west/config.fake-bak" "$TMP/b12s" && grep -qE "(: |, )$O/ncs/\.west(, |$)" "$TMP/b12s" && ! grep -qE "(: |, )$O/ncs/\.west/config(, |$)" "$TMP/b12s"'
+runbuild "$TMP/b12m" "" FAKE_NOWCFG=1
+check "build (D-147): no .west/config after west init -> build fails before the selftest naming it" "$TMP/b12m" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "no $O/ncs/.west/config after west init and west config (west'"'"'s local config; D-147)" "$TMP/b12m" && ! grep -qF "build -b xiao_ble --no-sysbuild -d" "$B/log"'
+runbuild "$TMP/b12d" 'command() { if [ "$1 ${2-}" = "-v diff" ]; then return 1; fi; builtin command "$@"; }'
+check "build (D-147): diff missing from the image -> both files printed in full (before '<', after '>'), rc 0" "$TMP/b12d" eval \
+  '[[ $brc == 0 ]] && grep -qxF "  (diff not in the image) before:" "$TMP/b12d" && grep -qxF "  < path = nrf" "$TMP/b12d" && grep -qxF "  > [zephyr]" "$TMP/b12d" && ! grep -qxF "  < [zephyr]" "$TMP/b12d"'
 runbuild "$TMP/b10f" "" FAKE_STB_BASE=0x0
 check "build: the build-time selftest's UF2 at 0x0 -> build fails (wrapper exit 3)" "$TMP/b10f" eval \
   '[[ $brc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/b10f" && grep -qF "build-time selftest" "$TMP/b10f"'
@@ -1015,7 +1064,9 @@ for a in "\$@"; do case \$a in -h|--help)
   echo "  -t TARGET, --target TARGET"
   [ "\${FAKE_HELP-}" = old ] || echo "  --cmake-only          just run cmake; don't build"
   exit 0 ;; esac; done
-# cmake configure: Zephyr's user cache (D-143) – in the read-only image's fallback it fails like host build 3
+# west's local config (D-147, fakewcfg), then cmake configure: Zephyr's user cache (D-143) – in the
+# read-only image's fallback it fails like host build 3
+"$F/fakewcfg"
 "$F/fakezc" || exit 1
 d="" sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
@@ -1098,6 +1149,32 @@ check "verify (D-143, NRF-17 TOP 1): only west-ncs lacks the step (ncs-env intac
 VCACHE=1 runverify "$TMP/v1p"
 check "verify (D-143): a home that already holds .cache -> verify FAILS before the first wrapper run (the check would prove nothing)" "$TMP/v1p" eval \
   '[[ $vrc != 0 ]] && grep -qF "verify: $TMP/vhome/.cache exists before the first wrapper run" "$TMP/v1p" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v1p"'
+# D-147 (host build 4 :4933): the image ships the post-selftest .west/config (FAKE_WCFG=once wrote
+# [zephyr] base = zephyr into it); a session's west must not write it again
+check "verify (D-147): the shipped .west/config holds the selftest's key; sha256 logged before and after step 2, equal, around zb1 and 2b" "$TMP/v1" eval \
+  'grep -qxF "[zephyr]" "$OV/ncs/.west/config" && h=$(sha256sum <"$OV/ncs/.west/config" | cut -d" " -f1) \
+   && grep -qxF "ncs3-4 verify: .west/config sha256 before step 2: $h" "$TMP/v1" && grep -qxF "ncs3-4 verify: .west/config sha256 after step 2: $h" "$TMP/v1" \
+   && [[ $(grep -n "^ncs3-4 verify: .west/config sha256 before" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: step 2 zb1" "$TMP/v1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^ncs3-4 verify: step 2b nd incremental" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: .west/config sha256 after" "$TMP/v1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^ncs3-4 verify: .west/config sha256 after" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: step 3 zb2" "$TMP/v1" | cut -d: -f1) ]] \
+   && ! grep -qF "Permission denied" "$TMP/v1"'
+runverify "$TMP/v12e" FAKE_WCFG=every
+check "verify (D-147): a west that writes .west/config on EVERY run -> its refused write on the read-only image -> verify FAILS loudly at zb1 naming the file, the image unchanged" "$TMP/v12e" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: '"'"'west-ncs build -b xiao_ble --no-sysbuild'"'"' tried to write below $OV/ncs/.west (west'"'"'s local config), read-only in every session" "$TMP/v12e" \
+   && grep -qF "(D-147): FATAL ERROR: [Errno 13] Permission denied: '"'"'$OV/ncs/.west/config'"'"'" "$TMP/v12e" && ! grep -qF "ncs3-4 verify: step 2b nd" "$TMP/v12e" && [[ ! -w $OV/ncs/.west/config ]]'
+# an image that ships the pre-selftest file (no key): a write-once west then writes in the first session
+chmod u+w "$OV/ncs/.west/config"; cp "$OV/ncs/.west/config" "$TMP/wcfg.keep"; printf '[manifest]\npath = nrf\nfile = west.yml\n' >"$OV/ncs/.west/config"; chmod a-w "$OV/ncs/.west/config"
+runverify "$TMP/v12k"
+check "verify (D-147): an image whose .west/config lacks the key (write-once west, first session run) -> verify FAILS loudly naming the file" "$TMP/v12k" eval \
+  '[[ $vrc != 0 ]] && grep -qF "tried to write below $OV/ncs/.west (west'"'"'s local config)" "$TMP/v12k" && grep -qF "Permission denied: '"'"'$OV/ncs/.west/config'"'"'" "$TMP/v12k"'
+# the same with the file writable (the write succeeds, no error text): only the sha256 check sees it
+chmod u+w "$OV/ncs/.west/config"
+runverify "$TMP/v12w"
+check "verify (D-147): .west/config written during step 2 without an error (writable file) -> verify FAILS on the sha256 change" "$TMP/v12w" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: $OV/ncs/.west/config changed during step 2 (" "$TMP/v12w" && grep -qF "a session'"'"'s west writes it (D-147)" "$TMP/v12w" && ! grep -qF "Permission denied" "$TMP/v12w"'
+cp "$TMP/wcfg.keep" "$OV/ncs/.west/config"; chmod a-w "$OV/ncs/.west/config"
+runverify "$TMP/v12r"
+check "verify (D-147): the image restored (post-selftest .west/config, read-only) -> rc 0" "$TMP/v12r" eval '[[ $vrc == 0 ]] && cmp -s "$TMP/wcfg.keep" "$OV/ncs/.west/config" && [[ ! -w $OV/ncs/.west/config ]]'
 runverify "$TMP/v1l" FAKE_ZC=elsewhere
 check "verify (D-143): Zephyr's cache elsewhere in the home (the recalled rule wrong) -> verify FAILS after step 2 naming \$HOME/.cache/zephyr" "$TMP/v1l" eval \
   '[[ $vrc != 0 ]] && grep -qF "verify: after step 2 no Zephyr user cache in $TMP/vhome/.cache/zephyr (D-143; the rule is from memory) – below $TMP/vhome/.cache: other" "$TMP/v1l" \
