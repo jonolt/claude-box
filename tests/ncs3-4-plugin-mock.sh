@@ -36,11 +36,17 @@
 #  read-only. The rule itself is [MEMORY] (user_cache.cmake not in the facts bundle); build() and
 #  verify() check the real one on the host.
 #  Modelled from host build 4 (D-147, 2026-12-26-ubuntu-ncs3-4-build-4.log :4933): the selftest's west run
-#  writes the workspace's .west/config (fakewcfg). WHICH key, and whether only once, is [MEMORY] (west's
-#  source is not in the facts bundle): FAKE_WCFG=once (default) appends a [zephyr] base = zephyr section
-#  the first time only; every: rewrites the file on every 'build'; sibling: once, plus another file
-#  below .west; none: no write. A refused write prints a 'Permission denied' line naming the file and
-#  the fake carries on (rc 0) – the quiet case verify must still catch; the host shows 'Read-only file
+#  writes the workspace's .west/config (fakewcfg). The key is MEASURED since host build 5b (D-147,
+#  2026-12-26-ubuntu-ncs3-4-build-5b.log :5018-5029: '+[zephyr]', '+base = zephyr'); whether west
+#  writes it only while it is unset is [MEMORY] (west's source is not in the facts bundle). The fakes
+#  read and write .west/config with Python's configparser (fakecfg), whose write() format reproduces
+#  both sha256s of build 5b's diff (NRF-20). 'west config zephyr.base VALUE' (build()'s pre-set,
+#  NRF-20 item 1) and 'west config manifest.project-filter -- VALUE' write it there too.
+#  FAKE_WCFG=once (default): [zephyr] base = zephyr, only while unset; every: rewritten on every
+#  'build'; otherkey: a [fake] key = 1 section while unset (a west writing a key the pre-set does not
+#  cover); sibling: another file below .west on every 'build'; none: no write. A refused write prints
+#  a 'Permission denied' line naming the file (FAKE_WMSG=split: the path on the next line) and the
+#  fake carries on (rc 0) – the quiet case verify must still catch; the host shows 'Read-only file
 #  system' instead. FAKE_WCFG can be set in the environment of the whole run (negative controls).
 #  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
 #  zephyr/scripts/requirements-west.txt.
@@ -142,7 +148,7 @@ pins_ok() {
     && grep -qE '^NCS_COMMIT="([0-9a-f]{40})?"( |$)' "$1" && grep -qE '^SDK_SUM_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
     && grep -qE '^ZEPHYR_COMMIT="([0-9a-f]{40})?"( |$)' "$1" \
     && [[ $(grep -c "^NCS_FREEZE_SHA256=" "$1") == 1 ]] && grep -qE '^NCS_FREEZE_SHA256="([0-9a-f]{64})?"( |$)' "$1" \
-    && ! sed -e '/^pip_constraints() {$/,/^}$/d' -e '/^west_lock() {$/,/^}$/d' "$1" | grep -vE '^(SDK_SUM_SHA256|NCS_FREEZE_SHA256|WEST_LOCK_SHA256)=' | grep -qE '[0-9a-f]{64}'
+    && ! sed -e '/^pip_constraints() {$/,/^}$/d' -e '/^west_lock() {$/,/^}$/d' "$1" | grep -vE '^(SDK_SUM_SHA256|NCS_FREEZE_SHA256|WEST_LOCK_SHA256|WEST_CFG_5B_SHA256)=' | grep -qE '[0-9a-f]{64}'
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
@@ -521,19 +527,43 @@ if ! { mkdir -p "$d/ToolchainCapabilityDatabase" && echo x >>"$d/ToolchainCapabi
 fi
 EOF
 chmod 755 "$F/fakezc"
-# fake west writing its local config (D-147, host build 4 :4933), the workspace found by ZEPHYR_BASE;
-# called by both fake wests' 'build'. FAKE_WCFG: once (default) | every | sibling | none (see header)
+# fakecfg FILE get SECTION KEY | FILE set SECTION KEY VALUE – west's local config through Python's
+# configparser (that west uses it is [MEMORY]; its write() format reproduces both sha256s of host build
+# 5b's .west/config diff, D-147, NRF-20). get: the value, rc 1 if unset; set: the new text on stdout
+cat >"$F/fakecfg" <<'EOF'
+#!/usr/bin/python3 -I
+import configparser, sys
+f, op, sec, key = sys.argv[1:5]
+c = configparser.ConfigParser()
+c.read(f)
+if op == "get":
+    v = c.get(sec, key, fallback=None)
+    if v is None:
+        sys.exit(1)
+    print(v)
+    sys.exit(0)
+if not c.has_section(sec):
+    c.add_section(sec)
+c.set(sec, key, sys.argv[5])
+c.write(sys.stdout)
+EOF
+chmod 755 "$F/fakecfg"
+# fake west writing its local config (D-147, host build 4 :4933, key as host build 5b :5018-5029), the
+# workspace found by ZEPHYR_BASE; called by both fake wests' 'build'. FAKE_WCFG: once (default) |
+# every | otherkey | sibling | none; FAKE_WMSG=split (see header)
 cat >"$F/fakewcfg" <<'EOF'
 #!/bin/bash
-m=${FAKE_WCFG:-once} c=${ZEPHYR_BASE%/*}/.west/config
+m=${FAKE_WCFG:-once} c=${ZEPHYR_BASE%/*}/.west/config cfg=${0%/*}/fakecfg
 [ "$m" = none ] && exit 0
-has=0; grep -qxF '[zephyr]' "$c" 2>/dev/null && has=1
-[ "$has" = 1 ] && [ "$m" != every ] && exit 0
-new=$(cat "$c" 2>/dev/null); [ "$has" = 1 ] || new=$(printf '%s\n[zephyr]\nbase = zephyr' "$new")
-if ! { printf '%s\n' "$new" >"$c"; } 2>/dev/null; then
-  echo "FATAL ERROR: [Errno 13] Permission denied: '$c' (fake west writing its local config)" >&2
-fi
 [ "$m" = sibling ] && { echo x >"${c%/*}/config.fake-bak"; } 2>/dev/null
+sec=zephyr key=base val=zephyr; [ "$m" = otherkey ] && sec=fake key=key val=1
+has=0; "$cfg" "$c" get "$sec" "$key" >/dev/null 2>&1 && has=1
+[ "$has" = 1 ] && [ "$m" != every ] && exit 0
+new=$("$cfg" "$c" set "$sec" "$key" "$val"; echo x); new=${new%x}
+if ! { printf '%s' "$new" >"$c"; } 2>/dev/null; then
+  if [ "${FAKE_WMSG-}" = split ]; then printf "FATAL ERROR: [Errno 13] Permission denied:\n  '%s'\n" "$c" >&2
+  else echo "FATAL ERROR: [Errno 13] Permission denied: '$c' (fake west writing its local config)" >&2; fi
+fi
 exit 0
 EOF
 chmod 755 "$F/fakewcfg"
@@ -544,7 +574,7 @@ case \$1 in
   --version) echo "West version: v\${FAKE_WESTV:-1.4.0}"; exit 0 ;;
   init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"
         # west's local config (contents faked; FAKE_NOWCFG: none written)
-        [ -n "\${FAKE_NOWCFG-}" ] || printf '[manifest]\npath = nrf\nfile = west.yml\n' >"\$d/.west/config"
+        [ -n "\${FAKE_NOWCFG-}" ] || printf '[manifest]\npath = nrf\nfile = west.yml\n\n' >"\$d/.west/config"
         printf -- '-r requirements-base.txt\n-r requirements-build.txt\n' >"\$d/nrf/scripts/requirements.txt"
         # nrf's build-only files (not in the facts bundle); FAKE_NRF_INC: an extra line in requirements-build.txt
         echo "nrf-base" >"\$d/nrf/scripts/requirements-base.txt"
@@ -612,11 +642,20 @@ case \$1 in
          mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_STB_BASE:-0x27000}"; exit 0 ;;
   # active projects; FAKE_MATTER=list: matter still listed
   list) [ "\${2-}" = -f ] && { echo "nrf nrf"; echo "zephyr zephyr"; echo "hal_nordic modules/hal/nordic"; [ "\${FAKE_MATTER-}" = list ] && echo "matter modules/lib/matter"; } ; exit 0 ;;
-  # config: 'config manifest.project-filter -- VALUE' stores VALUE in the workspace (.west/, as west's
-  # local config); 'config manifest.project-filter' reads it back (FAKE_PF, even empty, overrides)
+  # config: 'config manifest.project-filter -- VALUE' stores VALUE in the workspace (.west/fake-project-filter,
+  # and in .west/config if it exists, as west's local config); 'config manifest.project-filter' reads it
+  # back (FAKE_PF, even empty, overrides). 'config zephyr.base VALUE' sets it in .west/config (NRF-20 item 1;
+  # FAKE_ZBSET_RC: its status instead), 'config zephyr.base' reads it back (FAKE_ZB_RB overrides)
   config) if [ "\$#" = 4 ] && [ "\$2" = manifest.project-filter ] && [ "\$3" = -- ]; then mkdir -p .west; printf '%s\n' "\$4" >.west/fake-project-filter
+            if [ -f .west/config ]; then n=\$("$F/fakecfg" .west/config set manifest project-filter "\$4"; echo x); printf '%s' "\${n%x}" >.west/config; fi
           elif [ "\$#" = 2 ] && [ "\$2" = manifest.project-filter ]; then
             if [ -n "\${FAKE_PF+x}" ]; then echo "\$FAKE_PF"; else cat .west/fake-project-filter 2>/dev/null || true; fi
+          elif [ "\$#" = 3 ] && [ "\$2" = zephyr.base ]; then
+            [ -n "\${FAKE_ZBSET_RC-}" ] && exit "\$FAKE_ZBSET_RC"
+            n=\$("$F/fakecfg" .west/config set zephyr base "\$3"; echo x); printf '%s' "\${n%x}" >.west/config
+          elif [ "\$#" = 2 ] && [ "\$2" = zephyr.base ]; then
+            [ -n "\${FAKE_ZB_RB+x}" ] && { echo "\$FAKE_ZB_RB"; exit 0; }
+            exec "$F/fakecfg" .west/config get zephyr base
           fi; exit 0 ;;
 esac
 EOF
@@ -922,31 +961,50 @@ check "build (D-143): the selftest writes another file below \$P (a .pyc) -> bui
 runbuild "$TMP/b10x" "" FAKE_STB_GIT=1
 check "build (D-143): a selftest write below a .git folder (git's index refresh) is listed, not refused -> rc 0" "$TMP/b10x" eval \
   '[[ $brc == 0 && -s $O/BUILD-INFO ]] && grep -qF "ncs3-4: the build-time selftest wrote below .git (allowed, git'"'"'s index refresh): " "$TMP/b10x" && grep -qF "$O/ncs/zephyr/.git/index" "$TMP/b10x"'
-# D-147 (host build 4 :4933): the selftest's west writes $P/ncs/.west/config. build() logs the diff
-# always, exempts exactly that file and ships it as written; verify (section 5) is the proof
-check "build (D-147): FAKE_WCFG=once (default, b1) – the .west/config diff is logged (sha256 before/after, +[zephyr], +base = zephyr), the file is the only exempt path, shipped as written, rc 0" "$TMP/b1" eval \
-  '[[ $brc_b1 == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b1" && grep -qE "^  sha256 before [0-9a-f]{64}, after [0-9a-f]{64}$" "$TMP/b1" \
-   && grep -qxF "  +[zephyr]" "$TMP/b1" && grep -qxF "  +base = zephyr" "$TMP/b1" && grep -qxF "  --- before $OV1/ncs/.west/config" "$TMP/b1" \
-   && grep -qxF "ncs3-4: $OV1/ncs/.west/config was written by the selftest – the ONLY path exempt from the no-write check (D-147); shipped as written; verify'"'"'s read-only builds must show that a session'"'"'s west does not write it again" "$TMP/b1" \
-   && grep -qxF "[zephyr]" "$OV1/ncs/.west/config" && grep -qxF "path = nrf" "$OV1/ncs/.west/config" \
+# D-147 (host build 4 :4933; key MEASURED on host build 5b :5018-5029): build() pre-sets zephyr.base with
+# 'west config' before the stamp (NRF-20 item 1), logs the selftest's .west/config diff always, and a
+# selftest write to .west/config fails the build (no exemption any more)
+check "build (D-147, NRF-20 item 1): 'west config zephyr.base zephyr' in the workspace after west update and before the selftest; reads back zephyr; the file logged with its sha256 = host build 5b's post-selftest file (the fakes write configparser's format)" "$TMP/b1" eval \
+  '[[ $brc_b1 == 0 ]] && grep -qxF "west config zephyr.base zephyr (cwd $OV1/ncs)" "$TMP/b1.log" && grep -qxF "west config zephyr.base (cwd $OV1/ncs)" "$TMP/b1.log" \
+   && [[ $(grep -n "^west update" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west config zephyr.base zephyr" "$TMP/b1.log" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^west config zephyr.base zephyr" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west build -b xiao_ble" "$TMP/b1.log" | cut -d: -f1) ]] \
+   && grep -qxF "ncs3-4: $OV1/ncs/.west/config after '"'"'west config zephyr.base zephyr'"'"' (D-147): sha256 $WEST_CFG_5B_SHA256, identical to host build 5b'"'"'s post-selftest file:" "$TMP/b1" \
+   && grep -qxF "  | [zephyr]" "$TMP/b1" && grep -qxF "  | base = zephyr" "$TMP/b1" && grep -qxF "  | project-filter = -matter" "$TMP/b1" \
+   && [[ $(sha256sum <"$OV1/ncs/.west/config" | cut -d" " -f1) == "$WEST_CFG_5B_SHA256" ]] && grep -qxF "WEST_CFG_5B_SHA256=\"79a3a552e12b02b816d966caf0c9689708dfde1d812271e599c76ef467b33943\"" "$PLUGIN"'
+check "build (D-147, NRF-20 item 1): FAKE_WCFG=once (default, b1) – the selftest writes nothing: header and '(no change: identical)' logged after the cache line, no exemption, rc 0" "$TMP/b1" eval \
+  '[[ $brc_b1 == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b1" && grep -qE "^  sha256 before ([0-9a-f]{64}), after \1$" "$TMP/b1" \
+   && grep -qxF "  (no change: identical)" "$TMP/b1" && ! grep -qF "exempt" "$TMP/b1" && ! grep -qF "ONLY path" "$PLUGIN" \
    && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b1" | cut -d: -f1) -gt $(grep -n "^ncs3-4: build-time selftest: Zephyr user cache" "$TMP/b1" | cut -d: -f1) ]] \
    && [[ ! -e $TMP/dl/west-config.before ]]'
 runbuild "$TMP/b12n" "" FAKE_WCFG=none
-check "build (D-147): FAKE_WCFG=none – the header and '(no change: identical)' are still logged, no exemption line, rc 0" "$TMP/b12n" eval \
-  '[[ $brc == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b12n" && grep -qxF "  (no change: identical)" "$TMP/b12n" && ! grep -qF "ONLY path exempt" "$TMP/b12n"'
+check "build (D-147): FAKE_WCFG=none – the header and '(no change: identical)' are still logged, rc 0" "$TMP/b12n" eval \
+  '[[ $brc == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b12n" && grep -qxF "  (no change: identical)" "$TMP/b12n"'
 runbuild "$TMP/b12e" "" FAKE_WCFG=every
-check "build (D-147): FAKE_WCFG=every – build() cannot tell it from once: accepted, exempt, rc 0 (verify must reject the image, section 5)" "$TMP/b12e" eval \
-  '[[ $brc == 0 && -s $O/BUILD-INFO ]] && grep -qF "ONLY path exempt from the no-write check (D-147)" "$TMP/b12e" && grep -qxF "  +[zephyr]" "$TMP/b12e"'
+check "build (D-147, NRF-20 item 1): FAKE_WCFG=every (west rewrites the file on every run) -> build FAILS naming .west/config and the pre-set, no BUILD-INFO" "$TMP/b12e" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "the build-time selftest wrote $O/ncs/.west/config although zephyr.base was pre-set" "$TMP/b12e" && grep -qxF "  (no change: identical)" "$TMP/b12e"'
+runbuild "$TMP/b12o" "" FAKE_WCFG=otherkey
+check "build (D-147, NRF-20 item 1): the selftest writes another key ([fake] key = 1) -> the diff is logged (+[fake], +key = 1), build FAILS naming .west/config, no BUILD-INFO" "$TMP/b12o" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qxF "  +[fake]" "$TMP/b12o" && grep -qxF "  +key = 1" "$TMP/b12o" && grep -qxF "  --- before $O/ncs/.west/config" "$TMP/b12o" \
+   && grep -qF "wrote $O/ncs/.west/config although zephyr.base was pre-set" "$TMP/b12o"'
 runbuild "$TMP/b12s" "" FAKE_WCFG=sibling
-check "build (D-147): the selftest also writes another file below .west -> build fails naming it and the .west folder, the exemption is exactly .west/config, no BUILD-INFO" "$TMP/b12s" eval \
+check "build (D-147): the selftest writes another file below .west -> build fails naming it and the .west folder, not .west/config, no BUILD-INFO" "$TMP/b12s" eval \
   '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "the build-time selftest wrote below $O, which is read-only at run time" "$TMP/b12s" \
    && grep -qF "$O/ncs/.west/config.fake-bak" "$TMP/b12s" && grep -qE "(: |, )$O/ncs/\.west(, |$)" "$TMP/b12s" && ! grep -qE "(: |, )$O/ncs/\.west/config(, |$)" "$TMP/b12s"'
 runbuild "$TMP/b12m" "" FAKE_NOWCFG=1
-check "build (D-147): no .west/config after west init -> build fails before the selftest naming it" "$TMP/b12m" eval \
-  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "no $O/ncs/.west/config after west init and west config (west'"'"'s local config; D-147)" "$TMP/b12m" && ! grep -qF "build -b xiao_ble --no-sysbuild -d" "$B/log"'
-runbuild "$TMP/b12d" 'command() { if [ "$1 ${2-}" = "-v diff" ]; then return 1; fi; builtin command "$@"; }'
-check "build (D-147): diff missing from the image -> both files printed in full (before '<', after '>'), rc 0" "$TMP/b12d" eval \
-  '[[ $brc == 0 ]] && grep -qxF "  (diff not in the image) before:" "$TMP/b12d" && grep -qxF "  < path = nrf" "$TMP/b12d" && grep -qxF "  > [zephyr]" "$TMP/b12d" && ! grep -qxF "  < [zephyr]" "$TMP/b12d"'
+check "build (D-147): no .west/config after west init -> build fails before the pre-set and the selftest naming it" "$TMP/b12m" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "no $O/ncs/.west/config after west init and west config (west'"'"'s local config; D-147)" "$TMP/b12m" && ! grep -qF "build -b xiao_ble --no-sysbuild -d" "$B/log" && ! grep -qF "config zephyr.base" "$B/log"'
+runbuild "$TMP/b12z" "" FAKE_ZB_RB=zephyrx
+check "build (D-147, NRF-20 item 1): zephyr.base does not read back as zephyr -> fails before the selftest" "$TMP/b12z" eval \
+  '[[ $brc != 0 ]] && grep -qF "zephyr.base reads back as '"'"'zephyrx'"'"', not zephyr (D-147)" "$TMP/b12z" && ! grep -qF "build -b xiao_ble --no-sysbuild -d" "$B/log"'
+runbuild "$TMP/b12y" "" FAKE_ZBSET_RC=2
+check "build (D-147, NRF-20 item 1): 'west config zephyr.base zephyr' fails -> build fails naming it, before the selftest" "$TMP/b12y" eval \
+  '[[ $brc != 0 ]] && grep -qF "west config zephyr.base zephyr in $O/ncs failed (D-147)" "$TMP/b12y" && ! grep -qF "build -b xiao_ble --no-sysbuild -d" "$B/log"'
+runbuild "$TMP/b12x" "WEST_CFG_5B_SHA256=$H64"
+check "build (D-147, NRF-20 item 1): a pre-set file other than build 5b's -> logged as NOT identical (informational), rc 0" "$TMP/b12x" eval \
+  '[[ $brc == 0 ]] && grep -qF "NOT identical to host build 5b'"'"'s post-selftest file (sha256 $H64) – informational" "$TMP/b12x"'
+runbuild "$TMP/b12d" 'command() { if [ "$1 ${2-}" = "-v diff" ]; then return 1; fi; builtin command "$@"; }' FAKE_WCFG=otherkey
+check "build (D-147): diff missing from the image -> both files printed in full (before '<', after '>') before the build fails" "$TMP/b12d" eval \
+  '[[ $brc != 0 ]] && grep -qxF "  (diff not in the image) before:" "$TMP/b12d" && grep -qxF "  < path = nrf" "$TMP/b12d" && grep -qxF "  > [fake]" "$TMP/b12d" && ! grep -qxF "  < [fake]" "$TMP/b12d"'
 runbuild "$TMP/b10f" "" FAKE_STB_BASE=0x0
 check "build: the build-time selftest's UF2 at 0x0 -> build fails (wrapper exit 3)" "$TMP/b10f" eval \
   '[[ $brc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/b10f" && grep -qF "build-time selftest" "$TMP/b10f"'
@@ -1149,9 +1207,9 @@ check "verify (D-143, NRF-17 TOP 1): only west-ncs lacks the step (ncs-env intac
 VCACHE=1 runverify "$TMP/v1p"
 check "verify (D-143): a home that already holds .cache -> verify FAILS before the first wrapper run (the check would prove nothing)" "$TMP/v1p" eval \
   '[[ $vrc != 0 ]] && grep -qF "verify: $TMP/vhome/.cache exists before the first wrapper run" "$TMP/v1p" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v1p"'
-# D-147 (host build 4 :4933): the image ships the post-selftest .west/config (FAKE_WCFG=once wrote
-# [zephyr] base = zephyr into it); a session's west must not write it again
-check "verify (D-147): the shipped .west/config holds the selftest's key; sha256 logged before and after step 2, equal, around zb1 and 2b" "$TMP/v1" eval \
+# D-147 (host build 4 :4933): the image ships .west/config with zephyr.base pre-set by build() (NRF-20
+# item 1); a session's west must not write it
+check "verify (D-147): the shipped .west/config holds the pre-set key; sha256 logged before and after step 2, equal, around zb1 and 2b" "$TMP/v1" eval \
   'grep -qxF "[zephyr]" "$OV/ncs/.west/config" && h=$(sha256sum <"$OV/ncs/.west/config" | cut -d" " -f1) \
    && grep -qxF "ncs3-4 verify: .west/config sha256 before step 2: $h" "$TMP/v1" && grep -qxF "ncs3-4 verify: .west/config sha256 after step 2: $h" "$TMP/v1" \
    && [[ $(grep -n "^ncs3-4 verify: .west/config sha256 before" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: step 2 zb1" "$TMP/v1" | cut -d: -f1) ]] \

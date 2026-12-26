@@ -302,6 +302,9 @@ SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
 # sha256 of 'west manifest --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g; D-136). Empty
 # in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
 NCS_FREEZE_SHA256=""
+# sha256 of $P/ncs/.west/config as host build 5b's selftest left it (MEASURED, 2026-12-26-ubuntu-ncs3-4-build-5b.log
+# :5019, the 'after' value; D-147, NRF-20 item 1). Informational: build() logs whether the pre-set file equals it
+WEST_CFG_5B_SHA256="79a3a552e12b02b816d966caf0c9689708dfde1d812271e599c76ef467b33943"
 # BabbleSim (D-139): the symlinks below ncs/ that west update leaves dangling and build() deletes,
 # 'PATH-in-ncs=TARGET' (exact readlink text). Only these, only while they dangle. Measured on host build 2
 # (2026-12-25-ubuntu-ncs3-4-build-2.log:4998, setup's only image-check complaint): bsim_west's Makefile
@@ -1063,17 +1066,33 @@ build() {
   # D-147 (CONFIRMED DEFECT, host build 4, 2026-12-26-ubuntu-ncs3-4-build-4.log :4933): the selftest's
   # west run changed $P/ncs/.west/config, west's local config, and the check below failed the build.
   # It is the selftest's first west run with ZEPHYR_BASE set and its first Zephyr extension command
-  # (build): every west run above is a built-in without ZEPHYR_BASE ([FILE] this function). WHICH key
-  # it writes is not in the inputs: ASSUMPTION (conf 5, [MEMORY]; west 1.4.0's source is not in the
-  # facts bundle): west persists zephyr.base (the manifest's zephyr project path) into the local config
-  # the first time it resolves ZEPHYR_BASE and finds no zephyr.base there, and never again once it is
-  # set. So build() does NOT pre-set a key with 'west config' (no [FILE] evidence for it, brief NRF-18):
-  # it logs the before/after diff (the next host build names the key as [FILE]), exempts exactly
-  # $P/ncs/.west/config from the no-write check below and ships the post-selftest file. If west
-  # wrote it on EVERY run, sessions would hit the read-only image: verify (step 2) checks that on the
-  # read-only image with all four Zephyr builds – it, not this exemption, is the proof (D-147)
+  # (build): every west run above is a built-in without ZEPHYR_BASE ([FILE] this function). The key
+  # is MEASURED since host build 5b (2026-12-26-ubuntu-ncs3-4-build-5b.log :5018-5029, da5864f): the
+  # selftest's diff was exactly '+[zephyr]', '+base = zephyr', '+' (an empty line) appended after the
+  # [manifest] section, sha256 8cecba3b…a108 -> 79a3a552…3943. Both files are Python configparser's
+  # write() format byte for byte: '[manifest]\npath = nrf\nfile = west.yml\nproject-filter =
+  # -matter\n\n' hashes to 8cecba3b…a108 and the same plus '[zephyr]\nbase = zephyr\n\n' to 79a3a552…3943
+  # (recomputed in the box, NRF-20; [INFERENCE] from the two MEASURED sha256s), and build 5b's verify
+  # passed on an image that shipped that file. So (Gibbs, NRF-20 item 1) build() PRE-SETS the key with
+  # 'west config zephyr.base zephyr' before the stamp – the same call form as manifest.project-filter
+  # above, which wrote the local file (MEASURED: project-filter is in the 5b before-file) – and the
+  # selftest must then write NOTHING below $P: the D-147 exemption is gone, a selftest write to
+  # .west/config fails the build like any other write. ASSUMPTION (conf 6, [MEMORY]; west 1.4.0's
+  # source is not in the facts bundle): west writes zephyr.base only while the key is unset, and
+  # 'west config' writes the same configparser text as the selftest's write did – build() logs the
+  # pre-set file's sha256 against build 5b's post-selftest file (WEST_CFG_5B_SHA256) and still logs
+  # the selftest's before/after diff, expected '(no change: identical)'; the next host build settles both
   local stamp=/tmp/dl/selftest.stamp gitw zcache w0 w1 wcfg=$P/ncs/.west/config wcb=/tmp/dl/west-config.before
   [ -f "$wcfg" ] || fail "no $wcfg after west init and west config (west's local config; D-147)"
+  [ -d "$P/ncs/zephyr" ] || fail "no $P/ncs/zephyr – cannot pre-set zephyr.base (D-147)"
+  ( cd "$P/ncs" && "$P/venv/bin/west" config zephyr.base zephyr ) || fail "west config zephyr.base zephyr in $P/ncs failed (D-147)"
+  v=$(cd "$P/ncs" && "$P/venv/bin/west" config zephyr.base) || v=""
+  [ "$v" = zephyr ] || fail "zephyr.base reads back as '$v', not zephyr (D-147)"
+  w0=$(sha256sum < "$wcfg" | cut -d' ' -f1)
+  if [ "$w0" = "$WEST_CFG_5B_SHA256" ]; then t="identical to host build 5b's post-selftest file"
+  else t="NOT identical to host build 5b's post-selftest file (sha256 $WEST_CFG_5B_SHA256) – informational, the no-write check below decides"; fi
+  echo "ncs3-4: $wcfg after 'west config zephyr.base zephyr' (D-147): sha256 $w0, $t:"
+  sed 's/^/  | /' "$wcfg"
   cp -- "$wcfg" "$wcb"
   : > "$stamp"
   ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) \
@@ -1095,11 +1114,10 @@ build() {
   elif command -v diff >/dev/null 2>&1; then { diff -u --label "before $wcfg" --label "after $wcfg" -- "$wcb" "$wcfg" || true; } | sed 's/^/  /'
   else echo "  (diff not in the image) before:"; sed 's/^/  < /' "$wcb"; echo "  after:"; sed 's/^/  > /' "$wcfg"; fi
   t=$(find -P "$P" -newer "$stamp" -print) || fail "find $P -newer $stamp failed"
-  # exactly this one path is exempt (D-147), never its folder or anything else below .west
-  if printf '%s\n' "$t" | grep -qxF -- "$wcfg"; then
-    t=$(printf '%s\n' "$t" | grep -vxF -- "$wcfg" || true)
-    echo "ncs3-4: $wcfg was written by the selftest – the ONLY path exempt from the no-write check (D-147); shipped as written; verify's read-only builds must show that a session's west does not write it again"
-  fi
+  # no exemption (NRF-20 item 1): zephyr.base is pre-set, so a write to .west/config means west writes
+  # another key, or writes on every run – a session on the read-only image would hit it (D-147)
+  ! printf '%s\n' "$t" | grep -qxF -- "$wcfg" \
+    || fail "the build-time selftest wrote $wcfg although zephyr.base was pre-set – west writes another key or on every run, a session would hit the read-only image (D-147; see the diff above). Written below $P: ${t//$'\n'/, }"
   gitw=$(printf '%s\n' "$t" | grep -E '/\.git(/|$)' || true)
   t=$(printf '%s\n' "$t" | grep -vE '/\.git(/|$)' | grep . || true)
   [ -z "$gitw" ] || echo "ncs3-4: the build-time selftest wrote below .git (allowed, git's index refresh): ${gitw//$'\n'/, }"
@@ -1234,9 +1252,10 @@ verify() {
   # verify's home is a fresh, empty tmpfs like a new claude-box-home volume (setup:2364)
   [ ! -e "$P/ncs/zephyr/.cache" ] \
     || fail "verify: the image holds $P/ncs/zephyr/.cache – Zephyr's user cache was written into the read-only workspace at build time (D-143)"
-  # D-147 (host build 4 :4933): build()'s selftest wrote $P/ncs/.west/config, which ships as written.
-  # A session's west must not write it again: its sha256 before and after step 2 (and at the end)
-  # must match, and no west output of step 2 may show a refused write below $P/ncs/.west
+  # D-147 (host build 4 :4933): build() pre-sets zephyr.base in $P/ncs/.west/config and its selftest
+  # must not write the file (NRF-20 item 1). A session's west must not write it either: its sha256
+  # before and after step 2 (and at the end) must match, and no west output of step 2 may show a
+  # refused write below $P/ncs/.west
   wcfg=$P/ncs/.west/config
   [ -f "$wcfg" ] || fail "verify: no $wcfg (west's local config) in the image (D-147)"
   w0=$(sha256sum < "$wcfg" | cut -d' ' -f1)
