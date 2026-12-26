@@ -30,6 +30,11 @@
 #  update clones a 'tools/bsim' whose Makefile is a dangling link to components/common/Makefile.
 #  link_audit is checked against setup's lchk lists here, but run on the mock's tree, not on a real
 #  mounted image.
+#  Modelled from host build 3 (D-143, 2026-12-26-ubuntu-ncs3-4-build-3.log :4693, :5024, :5045): the fake
+#  cmake configure (fakezc) picks Zephyr's user cache as recalled – $HOME/.cache/zephyr only if
+#  $HOME/.cache exists and is writable, else $ZEPHYR_BASE/.cache – and fails writing there when it is
+#  read-only. The rule itself is [MEMORY] (user_cache.cmake not in the facts bundle); build() and
+#  verify() check the real one on the host.
 #  Optional: NRF_FACTS=<facts bundle> also checks west_lock() byte for byte against its
 #  zephyr/scripts/requirements-west.txt.
 # =============================================================================
@@ -491,6 +496,24 @@ case $1 in
   freeze) echo "west==${FAKE_WESTV:-1.4.0}" ;;
 esac
 EOF
+# fake cmake configure, the Zephyr user-cache choice as recalled (D-143, host build 3: log :4693,
+# :5024, :5045; Zephyr's user_cache.cmake is not in the facts bundle – the rule is [MEMORY]):
+# $HOME/.cache/zephyr if $HOME/.cache EXISTS and is writable, else $ZEPHYR_BASE/.cache; then a
+# write there as zephyr_check_compiler_flag does it, which fails (rc 1, CMake's message) when it is
+# read-only. Called by both fake wests' 'build'. FAKE_ZC=elsewhere: a Zephyr that puts its cache in
+# $HOME/.cache/other instead (the recalled rule wrong in a way the plugin must catch)
+cat >"$F/fakezc" <<'EOF'
+#!/bin/bash
+if [ -n "${HOME-}" ] && [ -d "$HOME/.cache" ] && [ -w "$HOME/.cache" ]; then
+  d=$HOME/.cache/zephyr; [ "${FAKE_ZC-}" = elsewhere ] && d=$HOME/.cache/other
+else d=${ZEPHYR_BASE-}/.cache; fi
+echo "-- Cache files will be written to: $d"
+if ! { mkdir -p "$d/ToolchainCapabilityDatabase" && echo x >>"$d/ToolchainCapabilityDatabase/log.txt"; } 2>/dev/null; then
+  echo "CMake Error at extensions.cmake (file): file failed to open for writing: $d/ToolchainCapabilityDatabase/log.txt (fake)" >&2
+  exit 1
+fi
+EOF
+chmod 755 "$F/fakezc"
 cat >"$B/venv-west" <<EOF
 #!/bin/bash
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
@@ -505,7 +528,7 @@ case \$1 in
         if [ -n "\${FAKE_NRFV_RAW+x}" ]; then [ -n "\$FAKE_NRFV_RAW" ] && printf '%s\n' "\$FAKE_NRFV_RAW" >"\$d/nrf/VERSION"
         else printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\nVERSION_TWEAK = 0\nEXTRAVERSION =\nVERSION_METADATA = lts\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >"\$d/nrf/VERSION"; fi
         exit 0 ;;
-  update) mkdir -p zephyr/scripts/build; v=\${FAKE_ZV:-4.4.2}
+  update) mkdir -p zephyr/scripts/build zephyr/.git; v=\${FAKE_ZV:-4.4.2}
           printf 'VERSION_MAJOR = %s\nVERSION_MINOR = %s\nPATCHLEVEL = %s\n' "\${v%%.*}" "\$(echo "\$v" | cut -d. -f2)" "\${v##*.}" >zephyr/VERSION
           # zephyr's files as in the facts bundle (zephyr/scripts/requirements*.txt), contents faked
           printf -- '-r requirements-base.txt\n-r requirements-build-test.txt\n-r requirements-run-test.txt\n-r requirements-extras.txt\n-r requirements-compliance.txt\n' >zephyr/scripts/requirements.txt
@@ -551,8 +574,13 @@ case \$1 in
               exit 1
             fi
             echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
-  # build (the build-time selftest through the built west-ncs): a UF2 below -d at FAKE_STB_BASE; FAKE_STB_RC
+  # build (the build-time selftest through the built west-ncs): Zephyr's user cache (fakezc, D-143), a UF2
+  # below -d at FAKE_STB_BASE; FAKE_STB_RC. FAKE_STB_WRITE=1: also writes a .pyc below ZEPHYR_BASE (any
+  # other write into the workspace); FAKE_STB_GIT=1: touches ZEPHYR_BASE/.git/index (git's index refresh)
   build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
+         "$F/fakezc" || exit 1
+         [ -n "\${FAKE_STB_WRITE-}" ] && { mkdir -p "\$ZEPHYR_BASE/scripts/__pycache__"; echo x >"\$ZEPHYR_BASE/scripts/__pycache__/fake.pyc"; }
+         [ -n "\${FAKE_STB_GIT-}" ] && echo x >"\$ZEPHYR_BASE/.git/index"
          d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
          mkdir -p "\$d/zephyr"; "$F/mkuf2" "\$d/zephyr/zephyr.uf2" "\${FAKE_STB_BASE:-0x27000}"; exit 0 ;;
   # active projects; FAKE_MATTER=list: matter still listed
@@ -573,8 +601,11 @@ nb=0
 runbuild() {
   local o=$1 snip=${2-}; shift; shift || true; nb=$((nb + 1)); O=$TMP/opt-b$nb; mkdir -p "$O"; : >"$B/log"
   rm -rf "$TMP/dl"
+  # the build HOME: fresh and empty, like setup's 'mkdir -p /tmp/h && HOME=/tmp/h' (host log :4011);
+  # the plugin file where setup's COPY puts it (log :4010)
+  BH=$TMP/bhome-$nb; rm -rf "$BH"; mkdir -p "$BH"; cp "$PLUGIN" "$O/.plugin"
   snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; $snip"
-  ( env FAKEB="$B" FAKE_REL="$TMP/rel" "$@" PATH="$B:$PATH" bash -c \
+  ( env FAKEB="$B" FAKE_REL="$TMP/rel" HOME="$BH" "$@" PATH="$B:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; eval "$4"; build' sb "$TMP/plugin.sh" "$TMP/build.sh" "$O" "$snip" ) >"$o" 2>&1
   brc=$?
 }
@@ -592,6 +623,22 @@ check "build: SDK unpacked to zephyr-sdk-1.0.1, toolchain_gnu_… (top arm-zephy
 check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-zephyr into the scratch folder, UF2 checked, removed (D-98 c)" "$TMP/b1" eval \
   'grep -qF "west build -b xiao_ble --no-sysbuild -d $TMP/dl/zb $O/selftest-zephyr (cwd $TMP/dl)" "$TMP/b1.log" \
    && grep -qF "west-ncs: UF2 ok – $TMP/dl/zb/zephyr/zephyr.uf2: start 0x27000" "$TMP/b1" && [[ ! -e $TMP/dl/zb ]]'
+BH1=$BH
+check "build (D-143): the selftest's Zephyr user cache is in the fresh build HOME ($BH1/.cache/zephyr), nothing in $O/ncs/zephyr/.cache, reported" "$TMP/b1" eval \
+  'grep -qxF -- "-- Cache files will be written to: $BH1/.cache/zephyr" "$TMP/b1" && [[ -f $BH1/.cache/zephyr/ToolchainCapabilityDatabase/log.txt ]] \
+   && [[ ! -e $O/ncs/zephyr/.cache ]] && grep -qxF "ncs3-4: build-time selftest: Zephyr user cache in $BH1/.cache/zephyr (the discarded build HOME), none below $O" "$TMP/b1" \
+   && ! grep -qF "wrote below .git" "$TMP/b1"'
+check "build (D-143): both wrappers create \$HOME/.cache before west/cmake runs (the env part, ahead of the command)" - eval \
+  '( for w in west-ncs ncs-env; do grep -qF "mkdir -p -- \"\$HOME/.cache\"" "$O/bin/$w" || exit 1
+     [[ $(grep -n "mkdir -p -- \"\$HOME/.cache\"" "$O/bin/$w" | cut -d: -f1) -lt $(grep -n -m1 "exec " "$O/bin/$w" | cut -d: -f1) ]] || exit 1; done )'
+rm -rf "$TMP/nh"; mkdir -p "$TMP/nh" "$TMP/roh"; chmod a-w "$TMP/roh"
+rc=0; env -i PATH=/usr/bin:/bin HOME="$TMP/nh" "$O/bin/ncs-env" true >"$TMP/nh.out" 2>&1 || rc=$?
+rc2=0; env -i PATH=/usr/bin:/bin HOME="$TMP/roh" "$O/bin/ncs-env" true >"$TMP/roh.out" 2>&1 || rc2=$?
+rc3=0; env -i PATH=/usr/bin:/bin "$O/bin/ncs-env" true >"$TMP/noh.out" 2>&1 || rc3=$?
+check "build (D-143): ncs-env with a fresh home makes ~/.cache silently; a read-only home or no HOME -> a loud warning naming D-143, the command still runs" "$TMP/roh.out" eval \
+  '[[ $rc == 0 && -d $TMP/nh/.cache && ! -s $TMP/nh.out ]] && [[ $rc2 == 0 && ! -e $TMP/roh/.cache ]] && grep -qF "no writable \$HOME/.cache (HOME='"'"'$TMP/roh'"'"')" "$TMP/roh.out" \
+   && grep -qF "(D-143)" "$TMP/roh.out" && [[ $rc3 == 0 ]] && grep -qF "no writable \$HOME/.cache (HOME='"''"')" "$TMP/noh.out"'
+chmod u+w "$TMP/roh"
 check "build: west init -m sdk-nrf --mr v3.4.3, update --narrow --fetch-opt=--depth=1 in the workspace" "$TMP/b1.log" eval \
   'grep -qF "west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.4.3 $O/ncs" "$TMP/b1.log" \
    && grep -qF "west update --narrow --fetch-opt=--depth=1 (cwd $O/ncs)" "$TMP/b1.log"'
@@ -833,6 +880,21 @@ mkrel
 runbuild "$TMP/b10e" "" FAKE_STB_RC=1
 check "build: the build-time selftest build fails (cmake cannot find the toolchain) -> build fails naming SDK and toolchain (D-98 c)" "$TMP/b10e" eval \
   '[[ $brc != 0 ]] && grep -qF "build-time selftest" "$TMP/b10e" && grep -qF "toolchain at $O/zephyr-sdk-1.0.1/gnu/arm-zephyr-eabi/bin" "$TMP/b10e" && [[ ! -e $O/BUILD-INFO ]]'
+# D-143 (host build 3): the build-time selftest must leave nothing below $P – a wrapper without
+# ncs_user_cache (f84ba6e) lets the fake fall back to $P/ncs/zephyr/.cache, which build() must refuse
+runbuild "$TMP/b10u" 'ncs_user_cache() { :; }'
+check "build (D-143): wrappers without the \$HOME/.cache step -> Zephyr's fallback \$P/ncs/zephyr/.cache -> build fails naming it, no BUILD-INFO" "$TMP/b10u" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO && -e $O/ncs/zephyr/.cache ]] && grep -qxF -- "-- Cache files will be written to: $O/ncs/zephyr/.cache" "$TMP/b10u" \
+   && grep -qF "the build-time selftest wrote Zephyr'"'"'s user cache into $O/ncs/zephyr/.cache (read-only in the image: every later build fails, D-143)" "$TMP/b10u"'
+runbuild "$TMP/b10v" "" FAKE_ZC=elsewhere
+check "build (D-143): Zephyr's cache somewhere else in the home (the recalled rule wrong) -> build fails naming \$HOME/.cache/zephyr and what is there" "$TMP/b10v" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "no Zephyr user cache in $BH/.cache/zephyr after the build-time selftest (D-143; the cache rule is from memory) – below $BH/.cache: other" "$TMP/b10v"'
+runbuild "$TMP/b10w" "" FAKE_STB_WRITE=1
+check "build (D-143): the selftest writes another file below \$P (a .pyc) -> build fails naming it, no BUILD-INFO" "$TMP/b10w" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qF "the build-time selftest wrote below $O, which is read-only at run time" "$TMP/b10w" && grep -qF "$O/ncs/zephyr/scripts/__pycache__/fake.pyc" "$TMP/b10w"'
+runbuild "$TMP/b10x" "" FAKE_STB_GIT=1
+check "build (D-143): a selftest write below a .git folder (git's index refresh) is listed, not refused -> rc 0" "$TMP/b10x" eval \
+  '[[ $brc == 0 && -s $O/BUILD-INFO ]] && grep -qF "ncs3-4: the build-time selftest wrote below .git (allowed, git'"'"'s index refresh): " "$TMP/b10x" && grep -qF "$O/ncs/zephyr/.git/index" "$TMP/b10x"'
 runbuild "$TMP/b10f" "" FAKE_STB_BASE=0x0
 check "build: the build-time selftest's UF2 at 0x0 -> build fails (wrapper exit 3)" "$TMP/b10f" eval \
   '[[ $brc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/b10f" && grep -qF "build-time selftest" "$TMP/b10f"'
@@ -929,6 +991,8 @@ for a in "\$@"; do case \$a in -h|--help)
   echo "  -t TARGET, --target TARGET"
   [ "\${FAKE_HELP-}" = old ] || echo "  --cmake-only          just run cmake; don't build"
   exit 0 ;; esac; done
+# cmake configure: Zephyr's user cache (D-143) – in the read-only image's fallback it fails like host build 3
+"$F/fakezc" || exit 1
 d="" sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
 if [ -z "\$d" ]; then
@@ -954,7 +1018,8 @@ printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = 
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
 runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper)
-  local o=$1; shift; rm -rf "$TMP/work"; mkdir -p "$TMP/work" "$TMP/vhome"
+  # the home: fresh and empty every run, like setup's verify tmpfs (setup:2364) and a new claude-box-home
+  local o=$1; shift; rm -rf "$TMP/work" "$TMP/vhome"; mkdir -p "$TMP/work" "$TMP/vhome"
   ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
   vrc=$?
@@ -979,6 +1044,35 @@ check "verify: the BLE sample (NRF-14 item 5) – $BLE_SAMPLE from the workspace
    && [[ $(grep -c "zbt/zephyr/zephyr.uf2: start 0x27000" "$TMP/v1") == 2 ]] \
    && grep -qxF "ncs3-4 verify: BLE zephyr/samples/bluetooth/peripheral_hr: builds, UF2 ok, CONFIG_BT=y, CONFIG_BT_LL_SOFTDEVICE=y" "$TMP/v1" \
    && grep -qF "BLE_SAMPLE/CMakeLists.txt" "$PLUGIN" && grep -qF -- "--no-sysbuild -d /work/zbt \"\$P/ncs/\$BLE_SAMPLE\"" "$PLUGIN"'
+check "verify (D-143): no \$P/ncs/zephyr/.cache before step 2; after it Zephyr's user cache is in the fresh home, logged as an 'ncs3-4 verify:' line" "$TMP/v1" eval \
+  'grep -qxF "ncs3-4 verify: Zephyr user cache: $TMP/vhome/.cache/zephyr (1 files), none in $OV/ncs/zephyr/.cache" "$TMP/v1" \
+   && grep -qxF -- "-- Cache files will be written to: $TMP/vhome/.cache/zephyr" "$TMP/v1" && [[ ! -e $OV/ncs/zephyr/.cache ]] \
+   && [[ $(grep -n "^ncs3-4 verify: step 2 zb1" "$TMP/v1" | cut -d: -f1) -lt $(grep -n "^ncs3-4 verify: Zephyr user cache:" "$TMP/v1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^ncs3-4 verify: Zephyr user cache:" "$TMP/v1" | cut -d: -f1) -lt $(grep -n -m1 "^ncs3-4 verify: step 2b nd" "$TMP/v1" | cut -d: -f1) ]]'
+# host build 3 (D-143) replayed: both built wrappers without their $HOME/.cache step (as f84ba6e built
+# them), a fresh home -> the fake cmake falls back to the read-only $OV/ncs/zephyr/.cache and fails;
+# verify fails at step 2
+PC=$TMP/pc; mkdir -p "$PC"
+for w in west-ncs ncs-env; do
+  grep -vF 'mkdir -p -- "$HOME/.cache"' "$OV/bin/$w" | sed '/^  echo "ncs3-4: no writable/,/^fi$/d' >"$PC/$w"; chmod 755 "$PC/$w"
+done
+check "mock: the patched wrappers lack only the 3 lines of the \$HOME/.cache step" - eval \
+  '( for w in west-ncs ncs-env; do [[ $(diff "$OV/bin/$w" "$PC/$w" | grep -c "^<") == 3 && $(diff "$OV/bin/$w" "$PC/$w" | grep -c "^>") == 0 ]] && ! grep -qF ".cache" "$PC/$w" || exit 1; done )'
+VPRE=$PC runverify "$TMP/v1k"
+check "verify (D-143): host build 3 replayed – no \$HOME/.cache step -> Zephyr's fallback into the read-only image fails cmake, verify FAILS at step 2" "$TMP/v1k" eval \
+  '[[ $vrc != 0 ]] && grep -qxF -- "-- Cache files will be written to: $OV/ncs/zephyr/.cache" "$TMP/v1k" && grep -qF "file failed to open for writing: $OV/ncs/zephyr/.cache/" "$TMP/v1k" \
+   && grep -qF "track 2: west-ncs build -b xiao_ble --no-sysbuild failed" "$TMP/v1k" && [[ ! -e $OV/ncs/zephyr/.cache ]]'
+runverify "$TMP/v1l" FAKE_ZC=elsewhere
+check "verify (D-143): Zephyr's cache elsewhere in the home (the recalled rule wrong) -> verify FAILS after step 2 naming \$HOME/.cache/zephyr" "$TMP/v1l" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: after step 2 no Zephyr user cache in $TMP/vhome/.cache/zephyr (D-143; the rule is from memory) – below $TMP/vhome/.cache: other" "$TMP/v1l" \
+   && ! grep -qF "ncs3-4 verify: step 2b nd" "$TMP/v1l"'
+# an image that ships Zephyr's cache (f84ba6e's build() did): made below the read-only image and removed again
+chmod u+w "$OV/ncs/zephyr"; mkdir -p "$OV/ncs/zephyr/.cache/ToolchainCapabilityDatabase"; chmod -R a-w "$OV/ncs/zephyr"
+runverify "$TMP/v1m"
+chmod u+w "$OV/ncs/zephyr" && chmod -R u+w "$OV/ncs/zephyr/.cache" && rm -rf "$OV/ncs/zephyr/.cache"; chmod a-w "$OV/ncs/zephyr"
+check "verify (D-143): an image with \$P/ncs/zephyr/.cache -> verify FAILS before step 2 naming it; the image restored" "$TMP/v1m" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: the image holds $OV/ncs/zephyr/.cache" "$TMP/v1m" && ! grep -qF "ncs3-4 verify: step 2 zb1" "$TMP/v1m" \
+   && [[ ! -e $OV/ncs/zephyr/.cache && ! -w $OV/ncs/zephyr ]]'
 runverify "$TMP/v1f" FAKE_BT_CFG=nosdc
 check "verify: BLE .config without CONFIG_BT_LL_SOFTDEVICE=y (Zephyr's own link layer) -> verify FAILS naming the LL it found" "$TMP/v1f" eval \
   '[[ $vrc != 0 ]] && grep -qF "BLE: zephyr/samples/bluetooth/peripheral_hr'"'"'s .config has no CONFIG_BT_LL_SOFTDEVICE=y – not NCS'"'"'s SoftDevice Controller (CONFIG_BT_LL_SW_SPLIT=y" "$TMP/v1f" \
