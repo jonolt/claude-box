@@ -1702,6 +1702,19 @@ s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7, pins unchanged: 'none' with old pins, both named usable, no fix line" "$BO/out" eval \
   "(( rc == 0 )) && has '$BO/out' '7 · plugin images with old pins: none' && has '$BO/out' 'pins unchanged for: alpha beta – these plugin images stay usable' \
    && ! has '$BO/out' 'fix: sudo' && only_pins_inspects && unchanged"
+# BO-5 item 1 (BO-4 F.1): run A changes the base ('!'), its rebuild is skipped; run B is fully
+# cached (ID unchanged) -> '✓', but only "as far as this run can tell", with the --plugins-only fix
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
+cp -- "$BO/out" "$BO/out-runA"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=$BOIDC BO_BASE_ID=$BOIDC
+check "base-only step 7 (BO-4 F.1): run A changed the base ('!'), run B cached -> '✓' only as far as this run can tell, with the fix" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out-runA' '7 ! pins unchanged for: alpha beta, but this run changed the base image' \
+   && grep -qxF '7 ✓ pins unchanged for: alpha beta – these plugin images stay usable as far as this run can tell:' '$BO/out' \
+   && has '$BO/out' 'but an earlier --base-only run may have changed the' && has '$BO/out' 'base; if unsure' \
+   && grep -qxF '    sudo claude-box-setup --plugins-only' '$BO/out' && only_pins_inspects && unchanged"
+check "base-only: README – the '✓' is only as far as this run can tell, names --plugins-only (BO-4 F.1)" - eval \
+  "[[ \$(grep -cF 'as far as this run can tell' '$HERE/../README.md') -ge 2 ]] \
+   && grep -qF '\`--base-only\` run may have changed the base: \`sudo claude-box-setup --plugins-only\`' '$HERE/../README.md'"
 # BO-3 F.1: pins equal but the base image's ID changed in this run (or cannot be read) -> '!' + rebuild
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
 check "base-only step 7, pins equal, base ID changed: '7 !' with the rebuild, not 'stay usable'" "$BO/out" eval \

@@ -241,7 +241,9 @@ fix, or says `none` (the lists are `project-images` entries: start also needs a 
 the empty template but says to put it back). Equal pins are not
 "up to date": a plugin image is built from the Debian base with the base image's files, and start
 checks only the pins. So setup also compares the base image's ID before and after the go-live:
-unchanged (every layer from the cache), the projects with equal pins are named as still usable;
+unchanged (every layer from the cache), the projects with equal pins are named as still usable
+"as far as this run can tell" (an earlier `--base-only` run may have changed the base – if unsure,
+`sudo claude-box-setup --plugins-only`);
 changed (a new Containerfile, managed settings, `box-entry`, the `--update` package refresh) or
 unreadable, they are listed with `!` – start still runs them, but they keep the previous base's
 files until `sudo claude-box-setup --plugins-only` rebuilds them.
@@ -465,8 +467,9 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   refresh of `--update`) is not detected by start for a project whose rebuild failed or that was not
   rebuilt – it keeps running its last verified image. Under `--base-only` this is the routine path:
   setup flags those projects with `!` when the run changed the base image's ID, but only for this
-  run – a later `--base-only` run that changes nothing names them as usable again (no record holds
-  the base a plugin image was built on).
+  run – a later `--base-only` run that changes nothing names them as usable again, but only
+  "as far as this run can tell" (no record holds the base a plugin image was built on). If an
+  earlier `--base-only` run may have changed the base: `sudo claude-box-setup --plugins-only`.
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.

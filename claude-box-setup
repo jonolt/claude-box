@@ -2465,8 +2465,12 @@ base_only_step7() {
   [[ $prev =~ ^[0-9a-f]{64}$ ]] || prev=""
   if (( ${#ok[@]} )); then
     if [[ -n $base_id && $base_id == "$prev" ]]; then
-      echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable (they do not get this run's other"
-      echo "    base changes – Containerfile, --update packages – until: sudo claude-box-setup --plugins-only)"
+      # only within this run: an earlier --base-only run may have changed the base (its '!' ignored) –
+      # no record holds the base a plugin image was built on
+      echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable as far as this run can tell:"
+      echo "    this run left the base image's ID as it was, but an earlier --base-only run may have changed the"
+      echo "    base; if unsure (and for this run's other base changes – Containerfile, --update packages):"
+      echo "    sudo claude-box-setup --plugins-only"
     else
       if [[ -n $base_id && -n $prev ]]; then
         echo "7 ! pins unchanged for: ${ok[*]}, but this run changed the base image (${prev:0:12} → ${base_id:0:12}):"
