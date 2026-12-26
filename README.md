@@ -81,7 +81,8 @@ Mitigation, enforced by `claude-box-review`:
 
 - `sudo claude-box-setup` (no options) runs every step and builds the proxy, base and plugin
   images (from the podman cache); `--update` rebuilds them without cache, `--plugins-only` builds
-  only the plugin images.
+  only the plugin images, `--base-only` only the proxy and base image (step 7 skipped; see "Image
+  plugins").
 - **Device-only run:** `--usb-dfu …` and/or `--usb-serial …` (also `off`) **alone** – no other
   option, any other option makes it a normal run – run the checks
   and steps 1–6c (user, folders, network settings, the udev rules) and then stop – no proxy, base
@@ -100,10 +101,15 @@ Mitigation, enforced by `claude-box-review`:
   pins (Debian, Claude Code version, installer URL and sha256); the proxy image has no pins label,
   so a proxy built from an older Alpine pin (or an older setup) is not detected, nor a base image
   change without a pin bump (e.g. an edited Containerfile) – a device-only run does not refresh
-  them; plain `sudo claude-box-setup` does. A plugin file is not read in a device-only run. Combined
-  with `--update` or `--plugins-only`, the device options are applied and the images are built as
-  before. There is no single run for "cached full build + device change": `--update` rebuilds
-  without cache and `--plugins-only` skips the proxy and base images, so use two runs – plain
+  them; plain `sudo claude-box-setup` does. Neither a plugin file, the mapping nor
+  `project-images` is read in a device-only run. Combined with `--update`, `--plugins-only` or
+  `--base-only`, the device options are applied (steps 6b/6c) and the images are built as that
+  option says – e.g. `--base-only --usb-serial …` builds the proxy and base image, applies the
+  serial list and skips step 7 (its report as in a plain `--base-only` run); it is not a device-only
+  run, so the installed-box checks above do not apply to it. `--plugins-only` and `--base-only`
+  still exclude each other, also with device options. There is no single run for "cached full
+  build + device change": `--update` rebuilds without cache, `--plugins-only` skips the proxy and
+  base images and `--base-only` skips the plugin images, so use two runs – plain
   `sudo claude-box-setup`, then the device command (or the other way round).
 - **Run log:** every setup run (any options, also an abort or Ctrl-C; exceptions below) writes a copy of its terminal
   output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (the name in UTC, so names sort by time

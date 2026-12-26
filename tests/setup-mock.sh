@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  tests/setup-mock.sh – checks claude-box-setup's run control: the device-only run (item 16:
-#  option detection, the installed-box check, the stop after step 6c) and the run log (item 17:
+#  option detection incl. --base-only with device options (BO-9: a --base-only run, not device-only),
+#  the installed-box check, the stop after step 6c) and the run log (item 17:
 #  folder checks, file mode, first/last line on success, abort, exit code and Ctrl-C, the tee with
 #  a closed terminal pipe, retention, step-7 timestamps). No root, no network, no podman; writes
 #  only to a mktemp directory that is removed at the end.
@@ -49,6 +50,8 @@ slice() {
 missing=()
 extract "$SETUP" abort >"$TMP/abort.sh"; [[ -s $TMP/abort.sh ]] || missing+=("setup:abort")
 extract "$SETUP" devices_only_ok >"$TMP/dook.sh"; [[ -s $TMP/dook.sh ]] || missing+=("setup:devices_only_ok")
+# the pins-label reader devices_only_ok calls (BO-9: one reader, shared with step 7)
+extract "$SETUP" image_pins >>"$TMP/dook.sh"; grep -qF 'image_pins() {' "$TMP/dook.sh" || missing+=("setup:image_pins")
 slice "$SETUP" 'build_flags=()' 'if (( show_updates )); then show_updates; exit 0; fi' >"$TMP/opts.sh"
 grep -qF 'devices_only=1' "$TMP/opts.sh" || missing+=("setup:option parser with devices_only")
 slice "$SETUP" '# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no' >"$TMP/tail.sh"
@@ -81,6 +84,14 @@ dcase 0 --plugins-only
 dcase 0 --update --usb-serial 10c4:ea60:ABC
 dcase 0 --usb-dfu 2886:0045 --plugins-only
 dcase 0 --usb-serial off --update --plugins-only
+# BO-9 combined rule: --base-only is an "other" option – with device options it is a --base-only run
+dcase 0 --base-only
+dcase 0 --base-only --usb-serial 10c4:ea60:ABC
+dcase 0 --usb-dfu off --base-only
+dcase 0 --update --base-only --usb-dfu 2886:0045
+opts --base-only --usb-serial 10c4:ea60:ABC --plugins-only >"$TMP/o" 2>&1
+check "16 options (BO-9): --base-only --plugins-only with a device option still aborts (exclude each other)" "$TMP/o" eval \
+  "has '$TMP/o' '--plugins-only and --base-only exclude each other (nothing changed)' && ! grep -q '^devices_only=' '$TMP/o'"
 # allowlist: a new option (test-only rewrite: a dummy '--foo' branch in the parser) is not a device option
 sed 's/^    --update)    build_flags=(--no-cache) ;;$/    --foo) ;;\n&/' "$TMP/opts.sh" >"$TMP/opts-foo.sh"
 grep -qx '    --foo) ;;' "$TMP/opts-foo.sh" || { echo "FAIL extract: --foo rewrite did not apply"; exit 1; }
@@ -154,17 +165,17 @@ check "16 check: base image built with other pins -> abort before step 1, hint p
    && has '$TMP/d' 'run plain: sudo claude-box-setup   (rebuilds the images with these pins)' && has '$TMP/d' \"pins:  \$PINS\""
 dook BPINS=
 check "16 check: base image without pins label -> abort" "$TMP/d" eval "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins'"
-# the label read and the pins string are step 7's (same text; pins_str set once, before both)
-bp7=$(grep -F 'bpins=$(as_claude podman image inspect' "$SETUP" | sed 's/^ *//' | sort -u | wc -l)
-check "16 check: the pins-label read is the same line as step 7's (--plugins-only)" - eval \
-  "[[ \$(grep -cF 'bpins=\$(as_claude podman image inspect' '$SETUP') == 2 && $bp7 == 1 ]]"
+# the label read and the pins string are step 7's (same reader image_pins; pins_str set once, before both)
+check "16 check: the pins-label read is the same as step 7's (--plugins-only): image_pins, the one reader (BO-9)" - eval \
+  "grep -qxF '  bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$TMP/dook.sh' \
+   && [[ \$(grep -cF '{{index .Labels \"claude-box.pins\"}}' '$SETUP') == 1 ]] && ! grep -qF 'podman image inspect' <(extract '$SETUP' devices_only_ok | grep -F pins)"
 check "16 check: pins_str is set once, before the device-only check and step 7" - eval \
   "[[ \$(grep -c '^ *pins_str=' '$SETUP') == 1 ]] && (( \$(grep -n '^pins_str=' '$SETUP' | cut -d: -f1) < \$(line '$SETUP' 'if (( devices_only )); then devices_only_ok; fi') ))"
 check "16 check: claude_runtime_dir is /run/user/<uid of claude>, as as_claude's" - eval \
   "grep -qxF 'claude_runtime_dir() { echo \"/run/user/\$(id -u \"\$U\")\"; }' '$SETUP' && grep -qF 'XDG_RUNTIME_DIR=\"/run/user/\$uid\"' '$SETUP'"
 
 # ---- 3. the tail of setup (image builds, step 7) with stubs
-# tailrun DEVICES_ONLY PLUGINS_ONLY – stubs: as_claude/inspect_id/in_image log, podman_build logs and
+# tailrun DEVICES_ONLY PLUGINS_ONLY [BASE_ONLY] – stubs: as_claude/inspect_id/in_image log, podman_build logs and
 # exits 99 (the proxy build), stale_build_containers logs and exits 97 (the first call of step 7)
 tailrun() {
   rm -rf "$TMP/conf" "$TMP/tail.log"; mkdir -p "$TMP/conf"
@@ -182,10 +193,11 @@ in_image() { echo "in_image \$*" >>"\$LOG"; }
 base_ok() { return 0; }
 root_policy() { return 0; }
 stale_build_containers() { echo "stale_build_containers" >>"\$LOG"; exit 97; }
+base_inputs_hash() { echo "base_inputs_hash" >>"\$LOG"; echo h; }
 U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy ALPINE_REF=a DEBIAN_REF=d
 NET_SUBNET=10.89.99.0/24 PROXY_IP=10.89.99.2 CONF='$TMP/conf' PROJECT_IMAGES='$TMP/conf/project-images'
 PROJECT_PLUGINS='$TMP/conf/project-plugins' PROJECT_MANIFESTS='$TMP/conf/project-manifests'
-build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_created='2026-12-20 10:11:12 +0000 UTC'
+build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_only=${3:-0} MAPPING_PRESENT=1 base_created='2026-12-20 10:11:12 +0000 UTC'
 declare -A proj_image=() PROJ_PLUGINS=()
 EOF
     cat "$TMP/tail.sh"
@@ -205,6 +217,10 @@ check "16 --plugins-only: no proxy/base build, goes on to step 7 as before" "$TM
   "[[ \$rc == 97 ]] && has '$TMP/t3' '--plugins-only: proxy and base image not built' && ! grep -q podman_build '$TMP/tail.log' \
    && grep -qx stale_build_containers '$TMP/tail.log' && hasnt '$TMP/t3' 'devices only'"
 
+tailrun 0 0 1 >"$TMP/t4" 2>&1; rc=$?
+check "16 --base-only with device options (BO-9): not device-only – goes on to the proxy image build" "$TMP/t4" eval \
+  "[[ \$rc == 99 ]] && [[ \$(head -1 '$TMP/tail.log') == 'podman_build localhost/claude-box-proxy:new' ]] && hasnt '$TMP/t4' 'devices only'"
+
 # ---- 4. wiring (grep level): where the pieces sit in setup
 l_6c=$(line "$SETUP" '  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"')
 l_stop=$(line "$SETUP" 'if (( devices_only )); then')
@@ -214,14 +230,15 @@ l_check=$(line "$SETUP" 'if (( devices_only )); then devices_only_ok; fi')
 l_4e=$(line "$SETUP" 'check_4e')
 l_step1=$(line "$SETUP" '# STEP 1 – dedicated user "claude"')
 l_snap=$(line "$SETUP" '  plugins_snapshot "$snap"')
-l_snapif=$(line "$SETUP" 'if (( ! devices_only )); then')
+l_snapif=$(line "$SETUP" 'if (( base_only || devices_only )); then')
+l_snapelse=$((l_snapif + 2)); [[ -n $l_snapif ]] && s_else=$(sed -n "${l_snapelse}p" "$SETUP") || s_else=""
 echo "     | lines: 6c-end=$l_6c stop=$l_stop build=$l_build proxy=$l_proxy check=$l_check 4e=$l_4e snapif=$l_snapif snap=$l_snap step1=$l_step1"
 check "16 wiring: the device-only stop sits after step 6c's last message and before the image builds" - \
   eval "[[ -n $l_6c && -n $l_stop && -n $l_build && -n $l_proxy ]] && (( l_6c < l_stop && l_stop < l_build && l_build < l_proxy ))"
 check "16 wiring: the installed-box check runs after the up-front checks and before step 1" - \
   eval "[[ -n $l_check && -n $l_4e && -n $l_step1 ]] && (( l_4e < l_check && l_check < l_step1 ))"
-check "16 wiring: the plugin snapshot is skipped in a device-only run" - \
-  eval "[[ -n $l_snap && -n $l_snapif ]] && (( l_check < l_snapif && l_snapif + 2 == l_snap && l_snap < l_step1 ))"
+check "16 wiring: the plugin snapshot is skipped in a device-only run (BO-9: the --base-only/device-only branch, snapshot in its else)" - \
+  eval "[[ -n $l_snap && -n $l_snapif && \$s_else == else ]] && (( l_check < l_snapif && l_snapif + 3 == l_snap && l_snap < l_step1 ))"
 check "16 wiring: devices_only is set only in the option block" - \
   eval "[[ \$(grep -c 'devices_only=' '$SETUP') == 2 ]]"
 

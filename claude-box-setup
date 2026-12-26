@@ -1528,8 +1528,14 @@ pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)"
 ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
 DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
 # The pins as the base image's claude-box.pins label must read (Containerfile LABEL; step 7 and the
-# device-only check compare it)
+# device-only check compare it). A plugin image carries the label of its own build; start (T7b)
+# refuses one whose label differs from the base image's.
 pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
+# image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). The one
+# reader of that label: the device-only check (the base image, compared with pins_str),
+# --plugins-only (the same) and --base-only (the base image, compared with pins_str, and the plugin
+# images, compared with the base image's label as start does).
+image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
 # One setup at a time: two runs would build, tag and write $CONF files over each other
 exec 9> /run/claude-box-setup.lock
 flock -n 9 || abort "✗ ABORT: another claude-box-setup is running (lock /run/claude-box-setup.lock)"
@@ -1642,7 +1648,7 @@ devices_only_ok() {
       || abort "✗ ABORT: device options alone build no images, but $img does not exist (first install?)" \
                "run first: sudo claude-box-setup   (without options; it keeps the stored devices), $again"
   done
-  bpins=$(as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$IMAGE" 2>/dev/null) || bpins=""
+  bpins=$(image_pins "$IMAGE") || bpins=""
   [[ $bpins == "$pins_str" ]] \
     || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built with other pins than this script's" \
              "image: ${bpins@Q}" "pins:  $pins_str" \
@@ -1843,15 +1849,13 @@ exit_hooks+=(on_exit)   # run by the EXIT trap (on_exit_all, set by log_start), 
 # built from them in this run; start checks them itself (T7b), the next run without --base-only
 # checks them here again. (PROJECTS stays empty.)
 # A device-only run has no step 7 either: the mapping, the plugin files and $PROJECT_IMAGES are not
-# read (a broken one cannot block it) and no snapshot folder is made. (--base-only with device
-# options is NOT device-only: it builds proxy and base, so it takes the --base-only branch.)
-if (( devices_only )); then
-  :
-elif (( base_only )); then
-  snap=$(mktemp -d)
-  echo "  plugins: --base-only – $PROJECT_PLUGINS and the plugin files not read (step 7 is skipped)"
+# read (a broken one cannot block it); its snapshot folder stays empty (on_exit removes it). It
+# prints nothing here. (--base-only with device options is NOT device-only: it builds proxy and
+# base, so it is a --base-only run and prints the --base-only line.)
+snap=$(mktemp -d)
+if (( base_only || devices_only )); then
+  (( ! base_only )) || echo "  plugins: --base-only – $PROJECT_PLUGINS and the plugin files not read (step 7 is skipped)"
 else
-  snap=$(mktemp -d)
   plugins_snapshot "$snap"
   (( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
   # $PROJECT_IMAGES as step 7 reads it (read_project_images, same test): a bad one aborts HERE,
@@ -2832,14 +2836,7 @@ read_project_images() {
   done < "$PROJECT_IMAGES"
   return 0
 }
-# The pins of this run: the base image's claude-box.pins label (LABEL in its Containerfile) has this
-# value. A plugin image carries the label of its own build; start (T7b) refuses one whose label
-# differs from the base image's.
-pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
-# image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). Used by
-# --plugins-only (the base image, compared with pins_str) and --base-only (the base image, compared
-# with pins_str, and the plugin images, compared with the base image's label as start does).
-image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
+# (pins_str and image_pins: set/defined before the device-only check, near DEBIAN_REF)
 # stale_images_notice – the untagged plugin images (and other untagged images) in no project's
 # entry and not the base image: listed with the rmi command, never removed automatically (after a
 # kill -9 or power loss the previous run's sys/bodies images stay like this)

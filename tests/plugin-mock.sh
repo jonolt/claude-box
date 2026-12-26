@@ -71,7 +71,8 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              plugin_image_ref plugin_build_ref plugin_sys_ref plugin_bod_ref stale_plugin_ids claude_code_dir_ok
              cleanup_podman manifest_parents unmap_projects plugin_go_live write_project_images in_image
              parents_unknown rmi_refused_hint on_signal stale_build_containers
-             stale_debian_id ours_stale_ctr stale_images_notice inspect_id image_pins)
+             stale_debian_id ours_stale_ctr stale_images_notice inspect_id image_pins
+             step_ts)   # BO-9: SDL's step-7 time-stamp lines (f1ae31e) – step 7 harnesses run them
 : >"$TMP/setup.sh"
 missing=()
 for f in "${SETUP_FUNCS[@]}"; do
@@ -1139,7 +1140,12 @@ check "GF-2: low-disk abort also lists unmapped projects' images with an rmi hin
 
 
 # ---- 9. step 7 wiring and start's command line (grep level: they need podman)
-S7=$TMP/step7; sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP" >"$S7"
+# BO-9: pins_str is set once, before the device-only check (SDL ba9ea48), no longer inside step 7 –
+# the slice gets setup's own pins_str line (exactly one) in front, so the harnesses below that set
+# DEBIAN_REF/CLAUDE_VERSION/INSTALL_SH_* run step 7 with the pins as setup computes them.
+S7=$TMP/step7
+[[ $(grep -c '^pins_str=' "$SETUP") == 1 ]] || { echo "FAIL extract (BO-9): setup's pins_str line not found exactly once"; exit 1; }
+{ grep '^pins_str=' "$SETUP"; sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP"; } >"$S7"
 check "step7: three builds; bodies and final with --pull=never" "$S7" eval \
   "grep -qF -- '-f \"\$pbuild/Containerfile.sys\" -t \"\$psys\"' '$S7' \
    && grep -qF 'podman_build \"\$pbod\" --pull=never' '$S7' && grep -qF 'podman_build \"\$pnew\" --pull=never' '$S7'"
@@ -1164,6 +1170,7 @@ pver() {  # pver RC OUT ERR – podman run's exit code, stdout, stderr; output i
   rm -rf -- "$TMP/pvw"; mkdir -p "$TMP/pvw"
   ( T; set -e; PV_RC=$1 PV_OUT=$2 PV_ERR=$3
     pwork=$TMP/pvw iid=$PVID pnew=localhost/claude-box-p-0123456789abcdef-new:alpha CLAUDE_VERSION=2.1.400 CLAUDE_VERSION_TIMEOUT=60
+    proj=alpha; step_ts() { :; }   # BO-9: the block starts with SDL's step_ts line (run log time stamp)
     as_claude() { printf '%s\n' "$*" >"$TMP/pvw/argv"; [[ -z $PV_OUT ]] || printf '%s\n' "$PV_OUT"; [[ -z $PV_ERR ]] || printf '%s\n' "$PV_ERR" >&2; return "$PV_RC"; }
     source "$TMP/pver.sh"; echo "VERSION-OK $pversion" ) >"$TMP/pver.out" 2>&1
   rc=$?
@@ -1194,8 +1201,9 @@ check "setup (FK): an unreadable build-manifest aborts, a missing one is a first
 check "step7: verify runs /bin/bash by absolute path" "$S7" grep -qF '"$1" /bin/bash "/opt/$2/.plugin" verify' "$S7"
 check "step7: base binary checked before the project loop" "$S7" eval \
   "l1=\$(lineof '$S7' 'bbin=\$(sed -n'); l2=\$(lineof '$S7' 'for proj in \"\${PROJECTS[@]}\"; do'); [[ -n \$l1 && -n \$l2 ]] && (( l1 < l2 ))"
-check "step7: --plugins-only compares the base image's pins label" "$S7" eval \
-  "grep -qF '{{index .Labels \"claude-box.pins\"}}' '$S7' && grep -qF 'run setup without --plugins-only' '$S7'"
+check "step7: --plugins-only compares the base image's pins label (BO-9: through image_pins, defined before the device-only check)" "$S7" eval \
+  "grep -qF 'bpins=\$(image_pins \"\$IMAGE\")' '$S7' && grep -qF 'run setup without --plugins-only' '$S7' \
+   && grep -qF '{{index .Labels \"claude-box.pins\"}}' <(extract '$SETUP' image_pins)"
 # BO-7 item 2: the base-inputs label – computed once from the base context (every mode), passed to the
 # base build and to every plugin final build, read back from both before they go live; --plugins-only
 # compares it with the live base image's label
@@ -1887,7 +1895,9 @@ bo_order() {
   local l0 l1 l2 l3
   l0=$(grep -nF -- '--plugins-only and --base-only exclude each other' "$SETUP" | head -1 | cut -d: -f1)
   l1=$(grep -n '^exec 9> /run/claude-box-setup.lock$' "$SETUP" | cut -d: -f1)
-  l2=$(grep -n '^trap on_exit EXIT$' "$SETUP" | cut -d: -f1)
+  # BO-9: since SDL's run log (f1ae31e) the one EXIT trap is on_exit_all (set by log_start, which
+  # runs before the options so a bad option is logged); the cleanup hook on_exit is registered here
+  l2=$(grep -n '^exit_hooks+=(on_exit) ' "$SETUP" | cut -d: -f1)
   l3=$(grep -n '^# STEP 1 – dedicated user' "$SETUP" | cut -d: -f1)
   [[ -n $l0 && -n $l1 && -n $l2 && -n $l3 ]] && (( l0 < l1 && l1 < l2 && l2 < l3 )) && grep -qF -- 'exclude each other' "$BO/opts.sh"
 }
@@ -1896,9 +1906,9 @@ check "base-only: header usage and Options comment name --base-only" - eval \
   "grep -qF '#    sudo claude-box-setup --base-only ' '$SETUP' && grep -qE '^#   --base-only +build the proxy and base image, skip step 7' '$SETUP'"
 
 # snapshot block: --base-only does not read project-plugins (a broken line); without it, it aborts
-sn() {  # sn BASE_ONLY
+sn() {  # sn BASE_ONLY [DEVICES_ONLY]
   ( T; root_policy() { return 0; }; export TMPDIR=$BO/tmpd
-    CONF=$BO; PROJECT_PLUGINS=$BO/pp-broken; PLUGIN_DIR=$BO/no-plugins; base_only=$1
+    CONF=$BO; PROJECT_PLUGINS=$BO/pp-broken; PLUGIN_DIR=$BO/no-plugins; base_only=$1 devices_only=${2:-0}
     printf 'snapdevice:  two-spaces\n' >"$PROJECT_PLUGINS"
     source "$BO/snap.sh"; echo "SNAP-DONE projects=${#PROJECTS[@]}"; rm -rf -- "$snap" ) >"$BO/out" 2>&1
   rc=$?
@@ -1906,12 +1916,15 @@ sn() {  # sn BASE_ONLY
 sn 1
 check "base-only: a broken project-plugins line does not block --base-only (not read)" "$BO/out" eval \
   "(( rc == 0 )) && grep -qx 'SNAP-DONE projects=0' '$BO/out' && has '$BO/out' 'and the plugin files not read (step 7 is skipped)'"
+sn 0 1
+check "BO-9: a broken project-plugins line does not block a device-only run either (not read, nothing printed)" "$BO/out" eval \
+  "(( rc == 0 )) && [[ \$(cat '$BO/out') == 'SNAP-DONE projects=0' ]]"
 sn 0
 check "base-only control: without --base-only the same line aborts before step 1" "$BO/out" eval \
   "(( rc == 1 )) && has '$BO/out' \"not 'project: plugin …'\" && ! grep -q '^SNAP-DONE' '$BO/out'"
 # BO-7 item 1 (BO-6 F.1): a project-images that step 7 would refuse aborts in preflight (the
 # snapshot block, before step 1), not after the base build; --base-only only reports it in step 7
-sni() {  # sni BASE_ONLY dangling|bad|regular – the snapshot block, no mapping file
+sni() {  # sni BASE_ONLY dangling|bad|regular [DEVICES_ONLY] – the snapshot block, no mapping file
   rm -rf -- "$BO/sni"; mkdir -p "$BO/sni"
   case $2 in
     dangling) ln -s -- "$BO/sni/nonexistent" "$BO/sni/project-images" ;;
@@ -1919,6 +1932,7 @@ sni() {  # sni BASE_ONLY dangling|bad|regular – the snapshot block, no mapping
   esac
   ( T; export TMPDIR=$BO/tmpd; kind=$2
     CONF=$BO/sni PROJECT_PLUGINS=$BO/sni/project-plugins PROJECT_IMAGES=$BO/sni/project-images PLUGIN_DIR=$BO/sni/plugins base_only=$1
+    devices_only=${3:-0}
     # as setup's: no symlink, a regular file; 'bad' = the file is not root's
     root_policy() { [[ ! -L $2 ]] && { [[ $1 == f && -f $2 ]] || [[ $1 == d && -d $2 ]]; } && [[ $kind != bad || $2 != "$PROJECT_IMAGES" ]]; }
     source "$BO/snap.sh"; echo "SNAP-DONE"; rm -rf -- "$snap" ) >"$BO/out" 2>&1
@@ -1932,6 +1946,9 @@ for k in dangling bad; do
 done
 sni 0 regular
 check "BO-7 item 1 control: full run, a good project-images passes preflight" "$BO/out" eval "(( rc == 0 )) && grep -qx SNAP-DONE '$BO/out'"
+sni 0 dangling 1
+check "BO-9: a device-only run does not check project-images in preflight (it has no step 7)" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qx SNAP-DONE '$BO/out' && ! has '$BO/out' 'project-images is not'"
 sni 1 dangling
 check "BO-7 item 1: --base-only does not check project-images in preflight (step 7 reports it)" "$BO/out" eval \
   "(( rc == 0 )) && grep -qx SNAP-DONE '$BO/out' && ! has '$BO/out' 'project-images is not'"
@@ -1955,6 +1972,7 @@ tpl() {  # tpl BASE_ONLY images|manifests|none|mapping – prints 'created' / 'a
   ( set -e; install() { :; }; chown() { :; }
     PLUGIN_DIR=$BO/tc/plugins PROJECT_PLUGINS=$BO/tc/project-plugins PROJECT_IMAGES=$BO/tc/project-images
     PROJECT_MANIFESTS=$BO/tc/project-manifests base_only=$1
+    REVIEWED_ROOT=/srv/claude-reviewed WORK_ROOT=/srv/claude-work   # BO-9: SDL's unquoted template expands them
     source "$BO/tpl.sh"
     if [[ -e $BO/tc/pp-target ]]; then echo through   # written through a dangling symlink
     elif [[ -L $PROJECT_PLUGINS && ! -e $PROJECT_PLUGINS ]]; then echo dangling
@@ -2257,7 +2275,8 @@ fr() {  # fr N – full run N on $BO/fr; output $BO/fr-out.N, podman trace $BO/f
     PROJECT_PLUGINS=$BO/fr/project-plugins PLUGIN_DIR=$BO/fr/plugins IMAGE=localhost/claude-box U=claude
     DEBIAN_REF=${BO_NEW%% *} CLAUDE_VERSION=2.1.400 INSTALL_SH_URL=https://claude.ai/install.sh INSTALL_SH_SHA256=0123
     CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=60 build_flags=() tmp="" pwork=""
-    ctx=$BO/ctx base_only=0 plugins_only=0 base_prev_id=$BOIDB
+    ctx=$BO/ctx base_only=0 plugins_only=0 devices_only=0 base_prev_id=$BOIDB
+    REVIEWED_ROOT=/srv/claude-reviewed WORK_ROOT=/srv/claude-work   # BO-9: SDL's unquoted template expands them
     root_policy() { return 0; }; install() { :; }; chown() { :; }
     getent() { echo "claude:x:1000:1000::$BO/home:/bin/sh"; }; df() { printf 'Avail\n999999999999\n'; }
     as_claude() {
