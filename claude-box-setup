@@ -2355,6 +2355,65 @@ read_project_images() {
   done < "$PROJECT_IMAGES"
   return 0
 }
+# The pins of this run: the base image's claude-box.pins label (LABEL in its Containerfile) has this
+# value. A plugin image carries the label of its own build; start (T7b) refuses one whose label
+# differs from the base image's.
+pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
+# image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). Used by
+# --plugins-only (the base image) and --base-only (the plugin images), each compared with pins_str.
+image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
+# base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
+# removed, nothing is written. It only reads $PROJECT_IMAGES (setup writes only mapped projects into
+# it; start runs exactly those in their plugin image) and compares each image's label with pins_str,
+# as --plugins-only does for the base image: a different (or unreadable) label means start now
+# refuses that project's plugin image until a --plugins-only run rebuilds it. A bad
+# $PROJECT_IMAGES is reported, not an abort: the base image is already in use at this point.
+base_only_step7() {
+  local p ppins
+  local -a stale=() ok=()
+  echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
+       "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
+  if [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES ]]; then
+    echo "7 · plugin images with old pins: none (no $PROJECT_IMAGES – no project runs in a plugin image)"
+    return 0
+  fi
+  if ! root_policy f "$PROJECT_IMAGES"; then
+    echo "7 ! $PROJECT_IMAGES is not a root-owned file nobody else can write – not read, pins not compared"
+    echo "    (start refuses it as well); make it root's (sudo chown root:root, sudo chmod 644), then:"
+    echo "    sudo claude-box-setup --plugins-only"
+    return 0
+  fi
+  read_project_images
+  local -a projs=()
+  (( ${#proj_image[@]} == 0 )) || mapfile -t projs < <(printf '%s\n' "${!proj_image[@]}" | LC_ALL=C sort)
+  for p in "${projs[@]}"; do
+    if ppins=$(image_pins "${proj_image[$p]}") && [[ $ppins == "$pins_str" ]]; then
+      ok+=("$p")
+    elif [[ -n $ppins ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, pins: $ppins)")
+    else
+      stale+=("$p (${proj_image[$p]:0:12}, no pins label readable – image missing?)")
+    fi
+  done
+  if (( ${#stale[@]} )); then
+    echo "7 ! plugin images with old pins (${#stale[@]}) – 'claude-box-start <project>' refuses them (T7b) until rebuilt:"
+    printf '    %s\n' "${stale[@]}"
+    echo "    this run's pins: $pins_str"
+    echo "    fix: sudo claude-box-setup --plugins-only"
+  else
+    echo "7 · plugin images with old pins: none"
+  fi
+  if (( ${#ok[@]} )); then
+    echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable (they do not get this run's other"
+    echo "    base changes – Containerfile, --update packages – until: sudo claude-box-setup --plugins-only)"
+  fi
+  return 0
+}
+if (( base_only )); then
+  base_only_step7
+  echo "Start with: claude-box-start"
+  exit 0
+fi
 write_project_images() {  # only projects that are still mapped; file order = $PROJECT_PLUGINS order
   local p
   rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-images.XXXXXX")
@@ -2547,7 +2606,6 @@ stale_images_notice
 
 store=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers   # claude's podman storage
 [[ -d $store ]] || store=$(getent passwd "$U" | cut -d: -f6)
-pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
 if (( ${#PROJECTS[@]} )); then
   # Before any project is built: the plugin images must get the Claude Code bytes of the base build
   # (trust on first use) – its record must exist for this version …
@@ -2556,7 +2614,7 @@ if (( ${#PROJECTS[@]} )); then
                                          "first: sudo claude-box-setup (without --plugins-only)"
   # … and with --plugins-only the base image must have been built with these pins
   if (( plugins_only )); then
-    bpins=$(as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$IMAGE" 2>/dev/null) || bpins=""
+    bpins=$(image_pins "$IMAGE") || bpins=""
     [[ $bpins == "$pins_str" ]] \
       || abort "7 ✗ ABORT: the base image $IMAGE was built with other pins than this script's" \
                "image: ${bpins@Q}" "pins:  $pins_str" "run setup without --plugins-only"
