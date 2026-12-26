@@ -1443,9 +1443,17 @@ trap on_exit EXIT
 
 # Plugins (step 7): read the mapping and the plugin files ONCE now – a bad file aborts before
 # anything changes, and step 7 builds exactly what was checked here.
+# --base-only skips step 7, the only user of the snapshot: the mapping and the plugin files are not
+# read at all, so a broken plugin file or mapping line does not block a base rebuild. Nothing is
+# built from them in this run; start checks them itself (T7b), the next run without --base-only
+# checks them here again. (PROJECTS stays empty.)
 snap=$(mktemp -d)
-plugins_snapshot "$snap"
-(( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
+if (( base_only )); then
+  echo "  plugins: --base-only – $PROJECT_PLUGINS and the plugin files not read (step 7 is skipped)"
+else
+  plugins_snapshot "$snap"
+  (( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
+fi
 
 # STEP 1 – dedicated user "claude"
 # Why: if Claude breaks out of the container, it is only this user on the host –
