@@ -519,7 +519,10 @@ cat >"$B/venv-west" <<EOF
 echo "west \$* (cwd \$PWD)" >>"\$FAKEB/log"
 case \$1 in
   --version) echo "West version: v\${FAKE_WESTV:-1.4.0}"; exit 0 ;;
-  init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"; printf -- '-r requirements-base.txt\n-r requirements-build.txt\n' >"\$d/nrf/scripts/requirements.txt"
+  init) d=\${!#}; mkdir -p "\$d/.west" "\$d/nrf/scripts"
+        # west's local config (contents faked; FAKE_NOWCFG: none written)
+        [ -n "\${FAKE_NOWCFG-}" ] || printf '[manifest]\npath = nrf\nfile = west.yml\n' >"\$d/.west/config"
+        printf -- '-r requirements-base.txt\n-r requirements-build.txt\n' >"\$d/nrf/scripts/requirements.txt"
         # nrf's build-only files (not in the facts bundle); FAKE_NRF_INC: an extra line in requirements-build.txt
         echo "nrf-base" >"\$d/nrf/scripts/requirements-base.txt"
         printf 'nrf-build\n%s\n' "\${FAKE_NRF_INC-}" >"\$d/nrf/scripts/requirements-build.txt"
