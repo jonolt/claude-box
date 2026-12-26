@@ -391,6 +391,31 @@ export VIRTUAL_ENV=$P/venv
 export PATH=$P/venv/bin${TC_BIN:+:$TC_BIN}:\$PATH
 export PYTHONDONTWRITEBYTECODE=1
 EOF
+  ncs_user_cache
+}
+
+# ncs_user_cache – the wrappers' part (after the env, before west or cmake runs) that gives Zephyr's
+# cmake a writable user cache (D-143, CONFIRMED DEFECT on host build 3). Evidence, host log
+# 2026-12-26-ubuntu-ncs3-4-build-3.log: build()'s selftest (HOME=/tmp/h, made by 'mkdir -p /tmp/h',
+# no .cache in it, :4011) printed "-- Cache files will be written to: /opt/ncs3-4/ncs/zephyr/.cache"
+# (:4693), and so did verify's zb1 (HOME=/home/box, a fresh writable tmpfs, setup:2364) (:5024),
+# which then failed: "file failed to open for writing (Read-only file system):
+# /opt/ncs3-4/ncs/zephyr/.cache/ToolchainCapabilityDatabase/…" (:5045-5048). So a writable but EMPTY
+# home is not taken ([FILE], the log). The rule behind it, ASSUMPTION (conf 6, [MEMORY]; Zephyr's
+# cmake/modules/user_cache.cmake and scripts/build/dir_is_writeable.py are NOT in the facts bundle):
+# user_cache.cmake tries LOCALAPPDATA/.cache, then HOME/.cache, takes the first that EXISTS and is
+# writable (dir_is_writeable.py) and uses <it>/zephyr, else falls back to ${ZEPHYR_BASE}/.cache;
+# a USER_CACHE_DIR already set is kept. XDG_CACHE_HOME is not read (from memory as well), so this
+# creates $HOME/.cache whatever XDG_CACHE_HOME says. If the rule is wrong it FAILS LOUDLY on the
+# host: build() fails after its selftest unless the cache is in $HOME/.cache/zephyr and nothing
+# was written below $P, and verify fails after step 2 unless it is in $HOME/.cache/zephyr.
+# Not covered: a bare cmake run outside both wrappers (no mkdir; a fresh home then fails like D-143).
+ncs_user_cache() {
+  cat <<'EOF'
+if [ -z "${HOME:-}" ] || ! mkdir -p -- "$HOME/.cache" 2>/dev/null || [ ! -w "$HOME/.cache" ]; then
+  echo "ncs3-4: no writable \$HOME/.cache (HOME='${HOME:-}') – Zephyr's cmake falls back to \$ZEPHYR_BASE/.cache, which is read-only in this image, and its configure step fails (D-143); set HOME to a writable folder" >&2
+fi
+EOF
 }
 
 # west_ncs_run – the west-ncs wrapper's part after the env: flash, debug, debugserver, attach, rtt
@@ -1002,11 +1027,31 @@ build() {
   chmod 755 "$P/bin/west-ncs" "$P/bin/ncs-env"
 
   # 6b. one throwaway track-2 build (D-98 c): fails here, not first in verify, if Zephyr's cmake
-  # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after
+  # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after.
+  # D-143: it runs like a session build (the wrapper, a home without .cache: setup's HOME=/tmp/h),
+  # so its writes show what a session build needs to write. The wrapper gives Zephyr's user cache
+  # $HOME/.cache (ncs_user_cache), i.e. the discarded build HOME; nothing may land below $P
+  # (read-only at run time): Zephyr's fallback $P/ncs/zephyr/.cache, or any other file. Writes
+  # below a .git folder are listed but allowed (ASSUMPTION, conf 6, [MEMORY]: git's opportunistic
+  # index refresh, which git skips without error on a read-only tree)
+  local stamp=/tmp/dl/selftest.stamp gitw zcache
+  : > "$stamp"
   ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) \
     || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
   uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
   rm -rf /tmp/dl/zb
+  [ ! -e "$P/ncs/zephyr/.cache" ] \
+    || fail "the build-time selftest wrote Zephyr's user cache into $P/ncs/zephyr/.cache (read-only in the image: every later build fails, D-143) – Zephyr did not take \$HOME/.cache ($HOME/.cache)"
+  zcache=$HOME/.cache/zephyr
+  [ -d "$zcache" ] \
+    || fail "no Zephyr user cache in $zcache after the build-time selftest (D-143; the cache rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"
+  echo "ncs3-4: build-time selftest: Zephyr user cache in $zcache (the discarded build HOME), none below $P"
+  t=$(find -P "$P" -newer "$stamp" -print) || fail "find $P -newer $stamp failed"
+  gitw=$(printf '%s\n' "$t" | grep -E '/\.git(/|$)' || true)
+  t=$(printf '%s\n' "$t" | grep -vE '/\.git(/|$)' | grep . || true)
+  [ -z "$gitw" ] || echo "ncs3-4: the build-time selftest wrote below .git (allowed, git's index refresh): ${gitw//$'\n'/, }"
+  [ -z "$t" ] || fail "the build-time selftest wrote below $P, which is read-only at run time – a session build would fail there (D-143): ${t//$'\n'/, }"
+  rm -f -- "$stamp"
 
   # 6c. symlinks (D-139, NRF-14 item 2): none below $P may dangle (find -xtype l), and none may be
   # what setup's image check rejects (link_audit: dangling, into /tmp, /home, …, > 40 hops) – fails
