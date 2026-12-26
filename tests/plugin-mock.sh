@@ -1416,6 +1416,8 @@ pf_abort() {
     && ! grep -qF "see ls -ld above" "$PIE/out" \
     && ! grep -qF "sudo chown root:root $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "If claude-box-setup is running right now" "$PIE/out" \
+    && [[ $(grep -cxF "    paste into bash (bash syntax – not for fish or sh)" "$PIE/out") == 1 ]] \
+    && (( $(grep -nxF "    paste into bash (bash syntax – not for fish or sh)" "$PIE/out" | cut -d: -f1) < $(grep -nF 'd=$(sudo mktemp -d' "$PIE/out" | head -1 | cut -d: -f1) )) \
     && grep -qF "wait for it to end, then retry" "$PIE/out" \
     && grep -qF "Removed on purpose: delete '$1' from the line 'snapdevice: …' in $PIE/plugins" "$PIE/out" \
     && grep -qF "owner root, writable by nobody else, readable by you (installed with mode 644);" "$PIE/out" \
@@ -1429,10 +1431,12 @@ pf_reinst() {
   pf_abort "$1" && [[ -n $sha ]] \
     && grep -qF "from your REVIEWED copy – in its folder /srv/claude-reviewed/<repo>" "$PIE/out" \
     && grep -qF "never in /srv/claude-work/…, which the sandbox can write" "$PIE/out" \
-    && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/$1.plugin \"\$t\" && echo \"$sha  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $PIE/pd/$1.plugin || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
+    && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && timeout 10 head -c 1048576 \"\$1\" >\"\$2\" && chmod 644 \"\$2\"' sh plugins/$1.plugin \"\$t\" && echo \"$sha  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $PIE/pd/$1.plugin || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "copies the file into a root-only temp file in /root, and moves that copy into" "$PIE/out" \
     && grep -qF "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" "$PIE/out" \
-    && [[ $(grep -c 'sudo install' "$PIE/out") == 1 ]]
+    && [[ $(grep -c 'sudo sh -c' "$PIE/out") == 1 ]] && ! grep -qF 'sudo install' "$PIE/out" \
+    && grep -qF "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" "$PIE/out" \
+    && grep -qxF "    interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo ls -l /root/claude-box-reinstall.*   remove: sudo rm -f /root/claude-box-reinstall.*" "$PIE/out"
 }
 # pf_nosha NAME – no recorded sha256: no install line at all (it could not check), the record is
 # called unusable, a reviewed version and --plugins-only are named
@@ -1522,16 +1526,22 @@ check "T7b: printed mode fix: the plugin folder a symlink -> its target untouche
 # the printed reinstall line, run for real (as you): in a scratch "reviewed copy" folder, sudo runs the
 # command directly, $PIE/pd -> a scratch plugin folder, /root/claude-box-reinstall -> $R/root/… (TEST
 # ONLY: the temp file's folder; RROOT=missing: none, so mktemp fails); it installs only if the sha256
-# OF THE COPY matches. SWAP=install|check: the stub swaps the reviewed file for a bad one right before
+# OF THE COPY matches. SWAP=sh|sha256sum (BO-9: root's copy is 'sudo sh -c …', was 'sudo install'): the stub swaps the reviewed file for a bad one right before
 # the 'install' (the source copy) or the 'sha256sum' (after the copy) – a writer of the cwd (D-opus.6).
 # CALLS: every sudo'd program name, in order.
 rinst() {  # rinst REVIEWED PDIR – runs the printed line in REVIEWED with $PIE/pd -> PDIR; sets ro (output), rrc
   local l=${RL//"$PIE/pd"/"$2"}; l=${l//'" = 0 ]'/'" = '"$EUID"' ]'}
   l=${l//\/root\/claude-box-reinstall/"$R/root/claude-box-reinstall"}
   rm -rf -- "$R/root"; [[ ${RROOT:-} == missing ]] || mkdir -m 700 -- "$R/root"; : >"$R/calls"
-  ro=$( cd "$1" && sudo() { echo "$1" >>"$R/calls"
-                            if [[ ${SWAP:-} == "$1" ]]; then cp -- "$R/bad.plugin" plugins/esp-idf.plugin; fi
-                            [[ $1 == chown ]] || "$@"; } && eval "$l" 2>&1 ); rrc=$?
+  # D10=1 (BO-9, D-opus.10 cases): every sudo'd program under 'timeout 20', files capped at 8 MiB
+  # (ulimit -f: the old line's endless copy from /dev/zero dies there instead of filling the disk),
+  # and the size of every file root removes is logged to $R/rmsizes before the rm
+  : >"$R/rmsizes"
+  ro=$( cd "$1" && { [[ -z ${D10:-} ]] || ulimit -f 8192; } \
+        && sudo() { echo "$1" >>"$R/calls"
+                    if [[ ${SWAP:-} == "$1" ]]; then cp -- "$R/bad.plugin" plugins/esp-idf.plugin; fi
+                    if [[ $1 == rm ]]; then stat -c %s -- "${@: -1}" >>"$R/rmsizes" 2>/dev/null || true; fi
+                    [[ $1 == chown ]] || ${D10:+timeout 20} "$@"; } && eval "$l" 2>&1 ); rrc=$?
 }
 R=$TMP/reinst; mkdir -p "$R/rev/plugins" "$R/pd1" "$R/pd2" "$R/pd3" "$R/ext"
 printf '# @name %s\nbuild: evil\n' esp-idf >"$R/bad.plugin"
@@ -1549,16 +1559,16 @@ sed -i '1s/^!/#/' "$R/rev/plugins/esp-idf.plugin"
 # installs with the old check-the-source line) – here deterministic, right before root's copy, and
 # right after it: the installed file is never the bad one
 cp -- "$R/rev/plugins/esp-idf.plugin" "$R/good.plugin"; mkdir -p "$R/pd7" "$R/pd8"
-SWAP=install rinst "$R/rev" "$R/pd7"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
+SWAP=sh rinst "$R/rev" "$R/pd7"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
 check "T7b: printed reinstall: source swapped right before root's copy -> nothing installed, temp copy removed (D-opus.6)" - eval \
-  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd7") && -z $(ls -A "$R/root") && $ro == *"not installed – the current state:"* ]] && grep -qx install "$R/calls"'
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd7") && -z $(ls -A "$R/root") && $ro == *"not installed – the current state:"* ]] && grep -qx sh "$R/calls"'
 SWAP=sha256sum rinst "$R/rev" "$R/pd8"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
 check "T7b: printed reinstall: source swapped after root's copy -> the checked copy installed (644, the good bytes), temp gone (D-opus.6)" - eval \
   '(( rrc == 0 )) && [[ $(stat -c %a "$R/pd8/esp-idf.plugin") == 644 && -z $(ls -A "$R/root") ]] && cmp -s "$R/good.plugin" "$R/pd8/esp-idf.plugin" \
       && grep -qx sha256sum "$R/calls"'
 mkdir -p "$R/pd9"; RROOT=missing rinst "$R/rev" "$R/pd9"
 check "T7b: printed reinstall: the root temp file cannot be created -> nothing copied or installed" - eval \
-  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd9") && $ro == *"not installed – the current state:"* ]] && ! grep -qxE "install|sha256sum|mv" "$R/calls"'
+  '(( rrc != 0 )) && [[ -z $(ls -A "$R/pd9") && $ro == *"not installed – the current state:"* ]] && ! grep -qxE "sh|install|sha256sum|mv" "$R/calls"'
 mkdir -p "$R/pd10/esp-idf.plugin" "$R/extdir" "$R/pd11"; ln -s "$R/extdir" "$R/pd11/esp-idf.plugin"
 rinst "$R/rev" "$R/pd10"; o10=$ro   # (the line's rc is the final ls's: 0 here, the folder exists)
 rinst "$R/rev" "$R/pd11"
@@ -1574,6 +1584,33 @@ check "T7b: printed reinstall: the target a symlink to an outside file -> outsid
   '(( rrc == 0 )) && [[ $(cat "$R/ext/target") == outside && $(stat -c %a "$R/ext/target") == 600 \
       && -f $R/pd3/esp-idf.plugin && ! -L $R/pd3/esp-idf.plugin && $(stat -c %a "$R/pd3/esp-idf.plugin") == 644 ]] \
       && cmp -s "$R/rev/plugins/esp-idf.plugin" "$R/pd3/esp-idf.plugin"'
+# G5-RT2 D-opus.10 (BO-9): the source a symlink to /dev/zero, a FIFO, a symlink to a good file, or
+# larger than the 1 MiB cap: root copies nothing (or at most 1 MiB), the line fails fast, nothing
+# is installed, no temp copy is left. (The old 'sudo install' line copied /dev/zero without end –
+# here it dies at the 8 MiB ulimit, a removed temp copy > 1 MiB – and hung on a FIFO until the
+# 20 s stub timeout: both FAIL below.)
+d10() {  # d10 KIND PDIR – the reviewed source replaced by KIND; sets ro, rrc, rt (seconds), big (largest removed temp copy)
+  rm -f -- "$R/rev/plugins/esp-idf.plugin"
+  case $1 in
+    zero) ln -s /dev/zero "$R/rev/plugins/esp-idf.plugin" ;;
+    fifo) mkfifo "$R/rev/plugins/esp-idf.plugin" ;;
+    goodlink) ln -s "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin" ;;
+    huge) { cat "$R/good.plugin"; head -c 2097152 /dev/zero; } >"$R/rev/plugins/esp-idf.plugin" ;;
+    none) cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin" ;;
+  esac
+  mkdir -p "$2"; local t0=$SECONDS
+  D10=1 rinst "$R/rev" "$2"; rt=$((SECONDS - t0))
+  big=$(sort -n "$R/rmsizes" | tail -1); big=${big:-0}
+  rm -f -- "$R/rev/plugins/esp-idf.plugin"; cp -- "$R/good.plugin" "$R/rev/plugins/esp-idf.plugin"
+}
+for k in zero fifo goodlink huge; do
+  d10 "$k" "$R/pd-d10-$k"
+  check "T7b (D-opus.10): printed reinstall: source $k -> fails fast (<10 s), nothing installed, no temp copy left, at most 1 MiB copied" - eval \
+    '(( rrc != 124 && rt < 10 && big <= 1048576 )) && [[ -z $(ls -A "$R/pd-d10-'"$k"'") && -z $(ls -A "$R/root") && $ro == *"not installed – the current state:"* ]]'
+done
+d10 none "$R/pd-d10-ctl"
+check "T7b (D-opus.10) control: the same harness with the good regular file -> installed (644, same bytes)" - eval \
+  '(( rrc == 0 )) && [[ $(stat -c %a "$R/pd-d10-ctl/esp-idf.plugin") == 644 && -z $(ls -A "$R/root") ]] && cmp -s "$R/good.plugin" "$R/pd-d10-ctl/esp-idf.plugin"'
 # the folder first (G2 Franks.1/D-sonnet.1 – no loop through root_policy; S-sonnet.3 – a missing folder)
 rinst "$R/rev" "$R/pd4"
 check "T7b: printed reinstall: the plugin folder missing -> created 755, file installed 644" - eval \
@@ -1658,6 +1695,9 @@ check "T7b: record root_policy abort names the guarded mode fix (inspect first, 
 check "T7b: record abort: a symlinked or foreign record/folder is moved aside (mktemp -d in /root), never 'rm -r' (G5 Franks@sonnet.5)" "$PIE/out" eval \
   "grep -qF \"if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:\" '$PIE/out' \
    && grep -qF '  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only' '$PIE/out' && ! grep -qF 'rm -r' '$PIE/out'"
+check "T7b (D-opus.11): record abort: one 'paste into bash' note, before the first printed line" "$PIE/out" eval \
+  "[[ \$(grep -cxF '    paste into bash (bash syntax – not for fish or sh)' '$PIE/out') == 1 ]] \
+   && (( \$(grep -nxF '    paste into bash (bash syntax – not for fish or sh)' '$PIE/out' | cut -d: -f1) < \$(grep -nF 'd=\$(sudo mktemp -d' '$PIE/out' | head -1 | cut -d: -f1) ))"
 # the printed move-aside, run for real (as you; G5 Franks@opus.3/@sonnet.2): /root/claude-box-aside ->
 # $TMP/aside/… (TEST ONLY), <it> -> a scratch file; sudo runs the program and logs its name. A failing
 # mktemp must stop the line before mv (the old "$(mktemp …)/" form became 'mv <it> /'); both aborts

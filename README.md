@@ -305,7 +305,14 @@ removed by mistake – `claude-box-start` aborts and prints this line with the v
 in the same reviewed folder, root copies the file once into a root-only temp file, checks the
 sha256 recorded in `/etc/claude-box/project-manifests/<project>` (`plugin: <name> <version> sha256 <hex>`)
 on **that copy**, and only then moves it into place –
-`t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/<name>.plugin "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
+`t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f "$1" ] && [ ! -L "$1" ] && timeout 10 head -c 1048576 "$1" >"$2" && chmod 644 "$2"' sh plugins/<name>.plugin "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
+Root copies only a regular file that is not a symlink, at most 1 MiB (plugin files are KB-sized;
+a larger one is cut and then fails the sha256), within 10 s: a `plugins/<name>.plugin` that is a
+symlink to `/dev/zero` or a FIFO fails at once instead of filling `/` as root or hanging (G5-RT2
+D-opus.10). If the line is interrupted (Ctrl-C at a sudo prompt), a root-only copy may be left
+in `/root`: `sudo ls -l /root/claude-box-reinstall.*`, remove with `sudo rm -f /root/claude-box-reinstall.*`
+(start prints this too). Start's abort texts mark their printed lines with
+`paste into bash (bash syntax – not for fish or sh)`, as `claude-box-review` does (D-opus.11).
 Checking the source first and then installing it by path would read it twice – a writer of the
 folder could swap it in between (G5 D-opus.6); checking the copy root installs makes a swap fail
 the check or come too late. The line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes

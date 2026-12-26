@@ -275,11 +275,15 @@ project_image_entry() {
     # The mode fix it prints is guarded like the plugin-file one below (D-29/D-34 follow-up: chown
     # and chmod follow symlinks, and this abort also fires for a group/other-writable folder, where
     # $mf may be planted): inspect first; folder fixed before the file is checked; chown -h.
+    # The printed lines are bash (x=$(…), [ ], { }): the abort says so once, before the first one,
+    # as claude-box-review does (G5-RT2 D-opus.11; fish rejects 'x=$(…)' – from memory, host
+    # result pending, so the note is the plain one).
     root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
       || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
                "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
                "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
                "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
+               "paste into bash (bash syntax – not for fish or sh)" \
                "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
                "if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:" \
                "  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
@@ -363,6 +367,19 @@ project_image_entry() {
         #   at all apart from these printed hints). ASSUMPTION: /root on another filesystem than $PLUGIN_DIR (e.g. a btrfs
         #   subvolume) makes the mv a copy as root from the root-only temp file – not atomic (a
         #   start meanwhile sees a partial file and aborts on the sha256), still only checked bytes.
+        #   The copy itself (G5-RT2 D-opus.10, BO-9): root reads the source only if it is a regular
+        #   file and not a symlink ([ -f ] && [ ! -L ] in root's sh), with a time limit, and at most
+        #   1 MiB (head -c 1048576): the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
+        #   BO-9), so 1 MiB is ~20x the largest, and a larger source gives a truncated copy, which
+        #   then fails the sha256. A symlink to /dev/zero or a FIFO in the cwd therefore fails
+        #   before anything is read; one swapped in between the test and head (a racing writer of
+        #   the cwd) writes at most 1 MiB, and a FIFO there ends after 10 s (timeout) – never a full
+        #   root filesystem or an endless hang. (The old 'sudo install' followed the symlink and
+        #   copied the device without end, D-opus.10.) A Ctrl-C at a sudo prompt can leave the
+        #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*.
+        #   ASSUMPTION: sh, test, head -c, timeout and chmod behave as POSIX/GNU in both coreutils
+        #   (box: GNU 9.7, measured by the mock; uutils 0.10.0 on Ubuntu not measured – a failure
+        #   is fail-closed: "not installed").
         #   ASSUMPTION: mv -T exists in both coreutils (GNU: yes, box; uutils 0.10.0: from memory,
         #   VERIFY BEFORE USE on Ubuntu – without it the line fails closed: "not installed").
         if [[ -n ${rsha[i]-} ]]; then
@@ -370,7 +387,9 @@ project_image_entry() {
                   "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
                   "if missing, checks and fixes the folder, copies the file into a root-only temp file in /root, and moves that copy into" \
                   "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
-                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo install -m 644 -- plugins/$p.plugin \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf")
+                  "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" \
+                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && timeout 10 head -c 1048576 \"\$1\" >\"\$2\" && chmod 644 \"\$2\"' sh plugins/$p.plugin \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
+                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo ls -l /root/claude-box-reinstall.*   remove: sudo rm -f /root/claude-box-reinstall.*")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
                   "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \
@@ -383,6 +402,7 @@ project_image_entry() {
               "(setup creates it with mode 755); the file's sha256 as in $mf:" \
               "${rsha[i]:-(none – record truncated or edited?)}" \
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
+              "paste into bash (bash syntax – not for fish or sh)" \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
               "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" \
               "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then reinstall (see 'Removed by mistake'" \
