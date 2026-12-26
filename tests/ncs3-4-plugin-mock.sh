@@ -95,8 +95,10 @@ if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exi
 
 hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" ncs3-4 \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${P_APT[*]} env=${#P_ENV[@]} writes=${#P_WRITES[@]}" ) >"$TMP/hdr" 2>&1; }
-check "header: setup's parse_plugin accepts it: @version 2 (NRF-20), @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=2 path=/opt/ncs3-4/bin git=/opt/ncs3-4/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
+check "header: setup's parse_plugin accepts it: @version 3 (NRF-22), @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=3 path=/opt/ncs3-4/bin git=/opt/ncs3-4/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
+check "header (NRF-22 item 4): the Layout names both v3 checks of ncs/.west/config (sha256, NRF-21 F.3; no printf | grep -q, F.1)" - eval \
+  'grep -qF "v3, in the file'"'"'s sha256 (NRF-21 F.3)" "$PLUGIN" && grep -qF "matched without '"'"'printf | grep -q'"'"' since v3 (NRF-21 F.1)" "$PLUGIN"'
 check "header: no newlib, no nrfutil/J-Link package" - eval '! grep -E "^# @apt:.*(newlib|nrfutil|jlink)" "$PLUGIN"'
 # the rename to ncs3-4 (D-132, NRF-10): name, folder and prefixes; the naming policy in the header
 check "name: P=/opt/ncs3-4, no /opt/nrf, no 'nrf:' / 'nrf verify:' / BUILD-INFO 'nrf ' prefix left; naming policy (D-132) stated" - eval \

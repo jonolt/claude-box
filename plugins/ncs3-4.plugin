@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: ncs3-4
-# @version: 2
+# @version: 3
 # @apt: gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file
 # @path: /opt/ncs3-4/bin
 # @git-safe: /opt/ncs3-4/ncs/*
@@ -200,7 +200,10 @@
 #                      ncs/.west/config (west's local config, D-147): manifest path/file, the
 #                      project-filter -matter, and zephyr.base = zephyr, which build() pre-sets with
 #                      'west config' before its selftest (v2, NRF-20 item 1; the key host build 5b's
-#                      selftest wrote, log :5018-5029) – no west run may write the file after that.
+#                      selftest wrote, log :5018-5029) – no west run may write the file after that:
+#                      build() fails if the selftest's write shows in the mtime (find -newer) or, since
+#                      v3, in the file's sha256 (NRF-21 F.3); verify fails on a refused write in west's
+#                      output, matched without 'printf | grep -q' since v3 (NRF-21 F.1).
 #   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
 #                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
