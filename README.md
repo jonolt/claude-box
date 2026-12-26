@@ -235,9 +235,13 @@ it changes anything). Consequence of `--base-only` with a **pin bump** (Debian b
 installer): every plugin image still carries the old `claude-box.pins` label, and start **refuses**
 it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7 therefore compares
 each `project-images` entry's label with the new pins (the comparison `--plugins-only` uses for the
-base image) and lists the projects with old pins and that fix, or says `none`; projects whose pins
-did not change are named as still usable – they keep their image, without this run's other base
-changes (Containerfile, `--update` packages) until a `--plugins-only` run.
+base image) and lists the projects with old pins and that fix, or says `none`. Equal pins are not
+"up to date": a plugin image is built from the Debian base with the base image's files, and start
+checks only the pins. So setup also compares the base image's ID before and after the go-live:
+unchanged (every layer from the cache), the projects with equal pins are named as still usable;
+changed (a new Containerfile, managed settings, `box-entry`, the `--update` package refresh) or
+unreadable, they are listed with `!` – start still runs them, but they keep the previous base's
+files until `sudo claude-box-setup --plugins-only` rebuilds them.
 
 `sudo claude-box-setup [--plugins-only]` (not `--base-only`) reads the mapping and the files once
 before it changes anything, then builds three images per project:
@@ -455,8 +459,11 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
 - T7b freshness: the `claude-box.pins` label is the only check that a plugin image matches the
   base. A base change without a pin bump (Containerfile, managed settings, `box-entry`, the package
-  refresh of `--update`) is not detected for a project whose rebuild failed or that was not rebuilt
-  (`--base-only`) – it keeps running its last verified image.
+  refresh of `--update`) is not detected by start for a project whose rebuild failed or that was not
+  rebuilt – it keeps running its last verified image. Under `--base-only` this is the routine path:
+  setup flags those projects with `!` when the run changed the base image's ID, but only for this
+  run – a later `--base-only` run that changes nothing names them as usable again (no record holds
+  the base a plugin image was built on).
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.

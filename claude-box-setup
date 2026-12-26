@@ -2329,6 +2329,9 @@ tmp=$(mktemp "$CONF/.build-manifest.XXXXXX")   # the EXIT trap removes it on an 
   sed 's/^/  /' <<< "$deb_list"
 } > "$tmp"
 chmod 644 "$tmp"
+# --base-only (step 7): the base image's ID before the go-live – a different ID after it means the
+# pins-equal plugin images keep the previous base's files (empty: no base image yet, or unreadable)
+base_prev_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_prev_id=""
 # Go live: the checked images get the names 'start' uses; :new is removed.
 as_claude podman tag "$PROXY_IMAGE:new" "$PROXY_IMAGE"
 as_claude podman tag "$IMAGE:new" "$IMAGE"
@@ -2403,9 +2406,29 @@ base_only_step7() {
   else
     echo "7 · plugin images with old pins: none"
   fi
+  # Pins equal is not "up to date": a plugin image is built FROM the Debian base with the base
+  # image's files (Containerfile, managed-settings.json, box-entry), and start checks only the pins.
+  # The ✓ line only if this run left the base image's ID as it was (every layer from the cache);
+  # otherwise – or if either ID cannot be read – the projects are named with the rebuild.
+  base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
+  [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
+  local prev=${base_prev_id-}
+  [[ $prev =~ ^[0-9a-f]{64}$ ]] || prev=""
   if (( ${#ok[@]} )); then
-    echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable (they do not get this run's other"
-    echo "    base changes – Containerfile, --update packages – until: sudo claude-box-setup --plugins-only)"
+    if [[ -n $base_id && $base_id == "$prev" ]]; then
+      echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable (they do not get this run's other"
+      echo "    base changes – Containerfile, --update packages – until: sudo claude-box-setup --plugins-only)"
+    else
+      if [[ -n $base_id && -n $prev ]]; then
+        echo "7 ! pins unchanged for: ${ok[*]}, but this run changed the base image (${prev:0:12} → ${base_id:0:12}):"
+      else
+        local b4=${prev:0:12} af=${base_id:0:12}
+        echo "7 ! pins unchanged for: ${ok[*]}, but the base image's ID before or after this run cannot be read" \
+             "(before: ${b4:-none}, after: ${af:-none}):"
+      fi
+      echo "    start still runs them (it checks only the pins), but they keep the previous base's files"
+      echo "    (managed settings, box-entry, packages) – rebuild: sudo claude-box-setup --plugins-only"
+    fi
   fi
   return 0
 }
