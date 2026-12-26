@@ -1416,8 +1416,8 @@ pf_abort() {
     && ! grep -qF "see ls -ld above" "$PIE/out" \
     && ! grep -qF "sudo chown root:root $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "If claude-box-setup is running right now" "$PIE/out" \
-    && [[ $(grep -cxF "    paste into bash (bash syntax – not for fish or sh)" "$PIE/out") == 1 ]] \
-    && (( $(grep -nxF "    paste into bash (bash syntax – not for fish or sh)" "$PIE/out" | cut -d: -f1) < $(grep -nF 'd=$(sudo mktemp -d' "$PIE/out" | head -1 | cut -d: -f1) )) \
+    && [[ $(grep -cxF "    paste into bash (or zsh) – not fish or sh" "$PIE/out") == 1 ]] \
+    && (( $(grep -nxF "    paste into bash (or zsh) – not fish or sh" "$PIE/out" | cut -d: -f1) < $(grep -nF 'd=$(sudo mktemp -d' "$PIE/out" | head -1 | cut -d: -f1) )) \
     && grep -qF "wait for it to end, then retry" "$PIE/out" \
     && grep -qF "Removed on purpose: delete '$1' from the line 'snapdevice: …' in $PIE/plugins" "$PIE/out" \
     && grep -qF "owner root, writable by nobody else, readable by you (installed with mode 644);" "$PIE/out" \
@@ -1696,8 +1696,8 @@ check "T7b: record abort: a symlinked or foreign record/folder is moved aside (m
   "grep -qF \"if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:\" '$PIE/out' \
    && grep -qF '  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only' '$PIE/out' && ! grep -qF 'rm -r' '$PIE/out'"
 check "T7b (D-opus.11): record abort: one 'paste into bash' note, before the first printed line" "$PIE/out" eval \
-  "[[ \$(grep -cxF '    paste into bash (bash syntax – not for fish or sh)' '$PIE/out') == 1 ]] \
-   && (( \$(grep -nxF '    paste into bash (bash syntax – not for fish or sh)' '$PIE/out' | cut -d: -f1) < \$(grep -nF 'd=\$(sudo mktemp -d' '$PIE/out' | head -1 | cut -d: -f1) ))"
+  "[[ \$(grep -cxF '    paste into bash (or zsh) – not fish or sh' '$PIE/out') == 1 ]] \
+   && (( \$(grep -nxF '    paste into bash (or zsh) – not fish or sh' '$PIE/out' | cut -d: -f1) < \$(grep -nF 'd=\$(sudo mktemp -d' '$PIE/out' | head -1 | cut -d: -f1) ))"
 # the printed move-aside, run for real (as you; G5 Franks@opus.3/@sonnet.2): /root/claude-box-aside ->
 # $TMP/aside/… (TEST ONLY), <it> -> a scratch file; sudo runs the program and logs its name. A failing
 # mktemp must stop the line before mv (the old "$(mktemp …)/" form became 'mv <it> /'); both aborts

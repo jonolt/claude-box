@@ -276,14 +276,15 @@ project_image_entry() {
     # and chmod follow symlinks, and this abort also fires for a group/other-writable folder, where
     # $mf may be planted): inspect first; folder fixed before the file is checked; chown -h.
     # The printed lines are bash (x=$(…), [ ], { }): the abort says so once, before the first one,
-    # as claude-box-review does (G5-RT2 D-opus.11; fish rejects 'x=$(…)' – from memory, host
-    # result pending, so the note is the plain one).
+    # as claude-box-review does (G5-RT2 D-opus.11). Measured (D-183, Ubuntu,
+    # team/host/2026-12-26-ubuntu-A-shell-parse.txt): fish 4.2.1 rejects the 'x=$(…)' lines (rc 127,
+    # nothing runs; the mode-fix line parses), zsh 5.9 and bash 5.3.9 parse and run them. sh untested.
     root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
       || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
                "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
                "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
                "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
-               "paste into bash (bash syntax – not for fish or sh)" \
+               "paste into bash (or zsh) – not fish or sh" \
                "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
                "if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:" \
                "  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
@@ -367,6 +368,9 @@ project_image_entry() {
         #   at all apart from these printed hints). ASSUMPTION: /root on another filesystem than $PLUGIN_DIR (e.g. a btrfs
         #   subvolume) makes the mv a copy as root from the root-only temp file – not atomic (a
         #   start meanwhile sees a partial file and aborts on the sha256), still only checked bytes.
+        #   Measured on Ubuntu (D-183, team/host/2026-12-26-ubuntu-A-rt12.txt): /root and /etc on the
+        #   same ext4 LV (no cross-filesystem mv there); a cross-filesystem mv -T (/root -> tmpfs)
+        #   works. CachyOS (btrfs subvolumes) not measured.
         #   The copy itself (G5-RT2 D-opus.10, BO-9): root reads the source only if it is a regular
         #   file and not a symlink ([ -f ] && [ ! -L ] in root's sh), with a time limit, and at most
         #   1 MiB (head -c 1048576): the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
@@ -377,11 +381,15 @@ project_image_entry() {
         #   root filesystem or an endless hang. (The old 'sudo install' followed the symlink and
         #   copied the device without end, D-opus.10.) A Ctrl-C at a sudo prompt can leave the
         #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*.
-        #   ASSUMPTION: sh, test, head -c, timeout and chmod behave as POSIX/GNU in both coreutils
-        #   (box: GNU 9.7, measured by the mock; uutils 0.10.0 on Ubuntu not measured – a failure
-        #   is fail-closed: "not installed").
-        #   ASSUMPTION: mv -T exists in both coreutils (GNU: yes, box; uutils 0.10.0: from memory,
-        #   VERIFY BEFORE USE on Ubuntu – without it the line fails closed: "not installed").
+        #   ASSUMPTION: sh, test, head -c, timeout and chmod as root behave as POSIX/GNU on the hosts
+        #   (box: GNU 9.7, measured by the mock only; on Ubuntu root's chmod is uutils 0.10.0, head and
+        #   timeout not recorded – this copy form is NOT host-measured; a failure is fail-closed:
+        #   "not installed").
+        #   mv -T: measured on Ubuntu (D-183): root's mv there is GNU coreutils 9.7; mv -T onto a
+        #   folder fails (rc 1, nothing moved into it), onto a symlink replaces the link; sudo-rs
+        #   passes the piped "<hex>  $t" to uutils sha256sum -c also while it prompts (run 2). The
+        #   rest of the line (mktemp, sha256sum, stat, chown, chmod) is uutils 0.10.0 there and ran
+        #   in that test with the OLD copy form (sudo install). CachyOS not measured.
         if [[ -n ${rsha[i]-} ]]; then
           reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
                   "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
@@ -402,7 +410,7 @@ project_image_entry() {
               "(setup creates it with mode 755); the file's sha256 as in $mf:" \
               "${rsha[i]:-(none – record truncated or edited?)}" \
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
-              "paste into bash (bash syntax – not for fish or sh)" \
+              "paste into bash (or zsh) – not fish or sh" \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
               "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" \
               "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then reinstall (see 'Removed by mistake'" \
