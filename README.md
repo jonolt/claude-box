@@ -237,8 +237,8 @@ it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7
 each `project-images` entry's label with the live base image's label – what start compares; a base
 label other than the script's pins is a loud warning – and lists the projects with old pins and that
 fix, or says `none` (the lists are `project-images` entries: start also needs a project's line in
-`project-plugins`; if that file is missing while plugin images exist, `--base-only` does not create
-the empty template but says to put it back). Equal pins are not
+`project-plugins`; if that file is missing while plugin images exist, setup does not create the
+empty template – in no mode – but says to put it back). Equal pins are not
 "up to date": a plugin image is built from the Debian base with the base image's files, and start
 checks only the pins. So setup also compares the base image's ID before and after the go-live:
 unchanged (every layer from the cache), the projects with equal pins are named as still usable
@@ -314,6 +314,10 @@ is archived to `/etc/claude-box/project-manifests/.unmapped/<project>.<UTC time>
 download baseline). If the tag cannot be removed or podman refuses to remove the image, the
 record stays (the image ID is printed) and the next run tries again. A missing
 `/etc/claude-box/project-plugins` unmaps nothing (a notice); to unmap every project, leave it empty.
+Setup writes the empty template of that file only on a first install: while `project-images` or
+`project-manifests/` exists, no run (full, `--plugins-only` or `--base-only`) creates it, so a
+missing file keeps unmapping nothing until you put it back from your reviewed copy – or create
+it on purpose (an empty file unmaps every project in the next run).
 When a project's image is replaced, the previous image and its sys/bodies images go the same way.
 If podman refuses because a container uses the image (also a stopped or leftover build container),
 setup names the container and prints `sudo -u claude podman ps -a --external --filter id=<ctr>` and
@@ -380,9 +384,10 @@ packages are trusted like the base image's.
 - a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
   setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
   the entry once every mapped project builds (setup stops at the first one that fails – fix it or
-  remove its line first). A missing `project-plugins` unmaps nothing: put it back without that
-  project's line. An empty file unmaps every project, and setup then removes all plugin images
-  not in use (mapping them again means full rebuilds);
+  remove its line first). A missing `project-plugins` unmaps nothing (setup does not recreate it
+  while plugin images exist): put it back without that project's line. An empty file unmaps every
+  project, and setup then removes all plugin images not in use (mapping them again means full
+  rebuilds);
 - the project's build record `project-manifests/<p>` (written by setup with the entry) must have a
   valid first `image:` line (as setup reads it), name the same image and list exactly the plugins
   of its mapping line now, in order – else start aborts (the line changed, e.g. a plugin removed,
