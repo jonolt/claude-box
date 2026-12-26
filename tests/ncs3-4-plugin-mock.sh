@@ -565,19 +565,21 @@ EOF
 chmod 755 "$F/fakecfg"
 # fake west writing its local config (D-147, host build 4 :4933, key as host build 5b :5018-5029), the
 # workspace found by ZEPHYR_BASE; called by both fake wests' 'build'. FAKE_WCFG: once (default) |
-# every | otherkey | sibling | none; FAKE_WMSG=split (see header)
+# every | otherkey | sibling | none | stealth (NRF-21 F.3: otherkey, then 'touch -r $FAKE_STAMP' – the
+# file's mtime set back to the build's stamp, so 'find -newer' does not list it); FAKE_WMSG=split (see header)
 cat >"$F/fakewcfg" <<'EOF'
 #!/bin/bash
 m=${FAKE_WCFG:-once} c=${ZEPHYR_BASE%/*}/.west/config cfg=${0%/*}/fakecfg
 [ "$m" = none ] && exit 0
 [ "$m" = sibling ] && { echo x >"${c%/*}/config.fake-bak"; } 2>/dev/null
-sec=zephyr key=base val=zephyr; [ "$m" = otherkey ] && sec=fake key=key val=1
+sec=zephyr key=base val=zephyr; case $m in otherkey|stealth) sec=fake key=key val=1 ;; esac
 has=0; "$cfg" "$c" get "$sec" "$key" >/dev/null 2>&1 && has=1
 [ "$has" = 1 ] && [ "$m" != every ] && exit 0
 new=$("$cfg" "$c" set "$sec" "$key" "$val"; echo x); new=${new%x}
 if ! { printf '%s' "$new" >"$c"; } 2>/dev/null; then
   if [ "${FAKE_WMSG-}" = split ]; then printf "FATAL ERROR: [Errno 13] Permission denied:\n  '%s'\n" "$c" >&2
   else echo "FATAL ERROR: [Errno 13] Permission denied: '$c' (fake west writing its local config)" >&2; fi
+elif [ "$m" = stealth ]; then touch -r "$FAKE_STAMP" -- "$c"
 fi
 exit 0
 EOF
@@ -1069,6 +1071,12 @@ check "build (D-147, NRF-20 item 1): 'west config zephyr.base zephyr' fails -> b
 runbuild "$TMP/b12x" "WEST_CFG_5B_SHA256=$H64"
 check "build (D-147, NRF-20 item 1): a pre-set file other than build 5b's -> logged as NOT identical (informational), rc 0" "$TMP/b12x" eval \
   '[[ $brc == 0 ]] && grep -qF "NOT identical to host build 5b'"'"'s post-selftest file (sha256 $H64) – informational" "$TMP/b12x"'
+# NRF-21 F.3: a write the mtime check cannot see (mtime set back to the stamp) -> the sha256 check fails the build
+runbuild "$TMP/b12t" "" FAKE_WCFG=stealth FAKE_STAMP="$TMP/dl/selftest.stamp"
+check "build (NRF-21 F.3): the selftest rewrites .west/config with another key and sets its mtime back to the stamp (touch -r) -> not listed by find -newer, but the sha256 differs -> the diff (+[fake]) is logged, then the build FAILS naming both sha256s, no BUILD-INFO" "$TMP/b12t" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qxF "  +[fake]" "$TMP/b12t" && grep -qxF "[fake]" "$O/ncs/.west/config" && ! grep -qF "wrote $O/ncs/.west/config although" "$TMP/b12t" \
+   && h=$(sha256sum <"$O/ncs/.west/config" | cut -d" " -f1) && grep -qF "the build-time selftest changed $O/ncs/.west/config although zephyr.base was pre-set (sha256 before $WEST_CFG_5B_SHA256, after $h; not newer than the stamp" "$TMP/b12t" \
+   && [[ $(grep -n "^  +\[fake\]$" "$TMP/b12t" | cut -d: -f1) -lt $(grep -n "^ncs3-4: the build-time selftest changed" "$TMP/b12t" | cut -d: -f1) ]]'
 runbuild "$TMP/b12d" 'command() { if [ "$1 ${2-}" = "-v diff" ]; then return 1; fi; builtin command "$@"; }' FAKE_WCFG=otherkey
 check "build (D-147): diff missing from the image -> both files printed in full (before '<', after '>') before the build fails" "$TMP/b12d" eval \
   '[[ $brc != 0 ]] && grep -qxF "  (diff not in the image) before:" "$TMP/b12d" && grep -qxF "  < path = nrf" "$TMP/b12d" && grep -qxF "  > [fake]" "$TMP/b12d" && ! grep -qxF "  < [fake]" "$TMP/b12d"'

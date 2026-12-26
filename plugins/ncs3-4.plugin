@@ -1263,6 +1263,10 @@ build() {
   # printf die of SIGPIPE on a long list, and the pipeline's non-zero status would read as 'not listed'
   [[ $'\n'$t$'\n' != *$'\n'"$wcfg"$'\n'* ]] \
     || fail "the build-time selftest wrote $wcfg although zephyr.base was pre-set – west writes another key or on every run, a session would hit the read-only image (D-147; see the diff above). Written below $P: ${t//$'\n'/, }"
+  # NRF-21 F.3: the content decides too, not only the mtime – a write in the stamp's timestamp tick, or one
+  # that keeps the old mtime, is not listed by 'find -newer' but changes the sha256 (logged above)
+  [ "$w0" = "$w1" ] \
+    || fail "the build-time selftest changed $wcfg although zephyr.base was pre-set (sha256 before $w0, after $w1; not newer than the stamp, so its mtime was kept or fell in the stamp's tick) – a session would hit the read-only image (D-147, NRF-21 F.3; see the diff above)"
   gitw=$(printf '%s\n' "$t" | grep -E '/\.git(/|$)' || true)
   t=$(printf '%s\n' "$t" | grep -vE '/\.git(/|$)' | grep . || true)
   [ -z "$gitw" ] || echo "ncs3-4: the build-time selftest wrote below .git (allowed, git's index refresh): ${gitw//$'\n'/, }"
