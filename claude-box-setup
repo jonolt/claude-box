@@ -2373,7 +2373,8 @@ read_project_images() {
 # differs from the base image's.
 pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
 # image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). Used by
-# --plugins-only (the base image) and --base-only (the plugin images), each compared with pins_str.
+# --plugins-only (the base image, compared with pins_str) and --base-only (the base image, compared
+# with pins_str, and the plugin images, compared with the base image's label as start does).
 image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
 # stale_images_notice – the untagged plugin images (and other untagged images) in no project's
 # entry and not the base image: listed with the rmi command, never removed automatically (after a
@@ -2390,8 +2391,9 @@ stale_images_notice() {
 }
 # base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
 # removed, nothing is written. It only reads $PROJECT_IMAGES (setup writes only mapped projects into
-# it; start runs exactly those in their plugin image) and compares each image's label with pins_str,
-# as --plugins-only does for the base image: a different (or unreadable) label means start now
+# it; start runs exactly those in their plugin image) and compares each image's label with the live
+# base image's label, as start does (and that one with pins_str, as --plugins-only does): a
+# different (or unreadable) label means start now
 # refuses that project's plugin image until a --plugins-only run rebuilds it. A bad
 # $PROJECT_IMAGES is reported, not an abort: the base image is already in use at this point.
 base_only_step7() {
@@ -2424,8 +2426,22 @@ base_only_step7() {
   read_project_images
   local -a projs=()
   (( ${#proj_image[@]} == 0 )) || mapfile -t projs < <(printf '%s\n' "${!proj_image[@]}" | LC_ALL=C sort)
+  # start (T7b) compares a plugin image's label with the LIVE base image's label, so that is the
+  # reference here; it should equal pins_str (same build args, built and gone live in this run) –
+  # a difference (or no readable label: start then refuses every project) is a loud warning.
+  # '<no value>' counts as missing, as in start.
+  local bpins=""
+  if (( ${#projs[@]} )); then
+    bpins=$(image_pins "$IMAGE") || bpins=""
+    [[ $bpins != '<no value>' ]] || bpins=""
+    if [[ $bpins != "$pins_str" ]]; then
+      echo "7 ! WARNING: the base image $IMAGE carries the pins label ${bpins@Q}, not this run's pins"
+      echo "    ${pins_str@Q} – start compares the plugin images with the base image's label (used below)"
+      [[ -n $bpins ]] || echo "    no readable label: start refuses every project – check: sudo claude-box-setup (a full run)"
+    fi
+  fi
   for p in "${projs[@]}"; do
-    if ppins=$(image_pins "${proj_image[$p]}") && [[ $ppins == "$pins_str" ]]; then
+    if ppins=$(image_pins "${proj_image[$p]}") && [[ -n $bpins && $ppins == "$bpins" ]]; then
       ok+=("$p")
     elif [[ -n $ppins ]]; then
       stale+=("$p (${proj_image[$p]:0:12}, pins: $ppins)")
@@ -2436,7 +2452,7 @@ base_only_step7() {
   if (( ${#stale[@]} )); then
     echo "7 ! plugin images with old pins (${#stale[@]}) – 'claude-box-start <project>' refuses them (T7b) until rebuilt:"
     printf '    %s\n' "${stale[@]}"
-    echo "    this run's pins: $pins_str"
+    echo "    the base image's pins: ${bpins:-(none readable)}"
     echo "    fix: sudo claude-box-setup --plugins-only"
   else
     echo "7 · plugin images with old pins: none"

@@ -234,8 +234,11 @@ without `--base-only` check them as usual). The two options exclude each other (
 it changes anything). Consequence of `--base-only` with a **pin bump** (Debian base, Claude Code,
 installer): every plugin image still carries the old `claude-box.pins` label, and start **refuses**
 it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7 therefore compares
-each `project-images` entry's label with the new pins (the comparison `--plugins-only` uses for the
-base image) and lists the projects with old pins and that fix, or says `none`. Equal pins are not
+each `project-images` entry's label with the live base image's label – what start compares; a base
+label other than the script's pins is a loud warning – and lists the projects with old pins and that
+fix, or says `none` (the lists are `project-images` entries: start also needs a project's line in
+`project-plugins`; if that file is missing while plugin images exist, `--base-only` does not create
+the empty template but says to put it back). Equal pins are not
 "up to date": a plugin image is built from the Debian base with the base image's files, and start
 checks only the pins. So setup also compares the base image's ID before and after the go-live:
 unchanged (every layer from the cache), the projects with equal pins are named as still usable;

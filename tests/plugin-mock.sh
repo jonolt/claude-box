@@ -1649,8 +1649,9 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
     DEBIAN_REF=${BO_NEW%% *} CLAUDE_VERSION=2.1.400 INSTALL_SH_URL=https://claude.ai/install.sh INSTALL_SH_SHA256=0123
     CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=60 build_flags=() tmp="" pwork=""
     ctx=$BO/ctx snap=$BO/snapdir; mkdir -p "$snap/plugins"; cp -- "$HERE/../plugins/hello.plugin" "$snap/plugins/"
-    base_only=$bo plugins_only=0 RP_FAIL="" BO_BASE_ID=$BOIDB base_prev_id=$BOIDB BO_IMAGES=""
+    base_only=$bo plugins_only=0 RP_FAIL="" BO_BASE_ID=$BOIDB base_prev_id=$BOIDB BO_IMAGES="" BO_BASE_PINS=$BO_NEW
     for a in "$@"; do declare "$a"; done
+    [[ $BO_BASE_PINS != __unset__ ]] || unset BO_BASE_PINS
     PROJECTS=(alpha beta); PROJ_PLUGINS=([alpha]=hello [beta]=hello)
     load hello "$snap/plugins/hello.plugin"
     root_policy() { [[ -z $RP_FAIL ]]; }
@@ -1660,6 +1661,7 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
       local v
       printf '%s\n' "$*" >>"$BO/trace"
       if [[ "$1 $2 $3 $4" == 'podman image inspect --format' && $5 == '{{index .Labels "claude-box.pins"}}' ]]; then
+        if [[ $6 == "$IMAGE" ]]; then [[ -v BO_BASE_PINS ]] || return 125; printf '%s\n' "$BO_BASE_PINS"; return 0; fi   # BO-3 F.5
         v=BOP_${6:0:12}; [[ -v $v ]] || return 125; printf '%s\n' "${!v}"; return 0
       fi
       # the base image's ID after the go-live: BO_BASE_ID (unset = inspect fails)
@@ -1679,10 +1681,11 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
 only_pins_inspects() {
   ! grep -vxF -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID1" \
               -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID2" \
+              -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} localhost/claude-box" \
               -e "podman image inspect --format {{.Id}} localhost/claude-box" \
               -e "timeout --kill-after=5 30 podman images --no-trunc --format {{.ID}} {{.Repository}}" "$BO/trace" | grep -q .
 }
-npins() { grep -cF 'podman image inspect --format {{index .Labels "claude-box.pins"}} ' "$BO/trace"; }
+npins() { grep -cE "^podman image inspect --format \{\{index .Labels \"claude-box.pins\"\}\} ($BOID1|$BOID2)\$" "$BO/trace"; }   # plugin images only
 unchanged() { cmp -s "$BO/conf.before" "$BO/conf.after" && [[ -s $BO/conf.before ]]; }
 s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7, pins changed: skipped line, exit 0, ends with the start hint" "$BO/out" eval \
@@ -1722,6 +1725,25 @@ check "base-only: the base image's ID is read before the go-live (outside step 7
    l1=\$(grep -nxF 'as_claude podman tag \"\$IMAGE:new\" \"\$IMAGE\"' '$SETUP' | cut -d: -f1); \
    l2=\$(grep -n '^# STEP 7 – plugin images' '$SETUP' | cut -d: -f1); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 )) && grep -qF '[[ -n \$base_id && \$base_id == \"\$prev\" ]]' '$S7'"
+# BO-3 F.5: the plugin images are compared with the live base image's label (what start compares);
+# a base label other than pins_str is a loud warning
+s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW" "BO_BASE_PINS=$BO_OLD"
+check "base-only step 7 (F.5): base label != pins_str -> WARNING; lists follow the base label (as start)" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"7 ! WARNING: the base image localhost/claude-box carries the pins label '$BO_OLD', not this run's pins\" \
+   && has '$BO/out' 'plugin images with old pins (1)' && grep -qxF \"    beta (${BOID2:0:12}, pins: $BO_NEW)\" '$BO/out' \
+   && grep -qxF \"    the base image's pins: $BO_OLD\" '$BO/out' && has '$BO/out' 'pins unchanged for: alpha – these plugin images stay usable'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_PINS=__unset__
+check "base-only step 7 (F.5): base label unreadable -> WARNING, every project listed (start refuses all)" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"carries the pins label '', not this run's pins\" \
+   && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins (2)' \
+   && grep -qxF \"    the base image's pins: (none readable)\" '$BO/out' && ! has '$BO/out' 'pins unchanged for'"
+s7 1 "BOP_${BOID1:0:12}=<no value>" "BOP_${BOID2:0:12}=$BO_NEW" "BO_BASE_PINS=<no value>"
+check "base-only step 7 (F.5): base label '<no value>' counts as missing – no match with a '<no value>' plugin" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins (2)'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7 (F.5) control: base label == pins_str -> no WARNING" "$BO/out" eval \
+  "(( rc == 0 )) && ! has '$BO/out' 'WARNING' && has '$BO/out' 'pins unchanged for: alpha beta'"
+
 # BO-3 F.4: the lists are entries of project-images; start also needs the mapping line
 s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7 (F.4): the lists are named as project-images entries, start also needs the mapping line" "$BO/out" eval \
@@ -1788,12 +1810,16 @@ check "base-only step 7 (BO-3 F.2): no project-images -> stale_images_notice sti
 s7 0 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only control: without --base-only the harness reaches step 7's podman calls (incl. a build)" "$BO/trace" eval \
   "! has '$BO/out' 'step 7 skipped' && grep -qF 'podman ps -a --external' '$BO/trace' && grep -qF ' podman build ' '$BO/trace' && ! only_pins_inspects"
-check "base-only: --plugins-only and --base-only share one pins reader (image_pins), compared with pins_str" "$S7" eval \
+check "base-only: --plugins-only and --base-only share one pins reader (image_pins); --base-only compares with the base label and pins_str" "$S7" eval \
   "[[ \$(grep -c '{{index .Labels \"claude-box.pins\"}}' '$SETUP') == 1 ]] && grep -qF 'bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' \
-   && grep -qF 'if ppins=\$(image_pins \"\${proj_image[\$p]}\") && [[ \$ppins == \"\$pins_str\" ]]; then' '$S7' \
+   && grep -qF 'if ppins=\$(image_pins \"\${proj_image[\$p]}\") && [[ -n \$bpins && \$ppins == \"\$bpins\" ]]; then' '$S7' \
+   && grep -qF '    bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' && grep -qF '    if [[ \$bpins != \"\$pins_str\" ]]; then' '$S7' \
    && grep -qF '[[ \$bpins == \"\$pins_str\" ]]' '$S7'"
 check "base-only: README documents --base-only and the stale-pins fix" - eval \
   "grep -qF 'sudo claude-box-setup --base-only' '$HERE/../README.md' && grep -qF 'until \`sudo claude-box-setup --plugins-only\` rebuilds it' '$HERE/../README.md'"
+check "base-only: README – compared with the base image's label (F.5), lists are project-images entries (F.4), no template (F.3)" - eval \
+  "grep -qF 'label with the live base image'\''s label – what start compares' '$HERE/../README.md' \
+   && grep -qF 'the lists are \`project-images\` entries' '$HERE/../README.md' && grep -qF 'does not create' '$HERE/../README.md'"
 check "base-only: README – equal pins with a changed base ID are flagged; T7b freshness names --base-only as routine" - eval \
   "grep -qF 'compares the base image'\''s ID before and after the go-live' '$HERE/../README.md' \
    && grep -qF 'Under \`--base-only\` this is the routine path' '$HERE/../README.md'"
