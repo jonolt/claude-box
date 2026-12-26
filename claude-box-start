@@ -380,7 +380,10 @@ project_image_entry() {
         #   the cwd) writes at most 1 MiB, and a FIFO there ends after 10 s (timeout) – never a full
         #   root filesystem or an endless hang. (The old 'sudo install' followed the symlink and
         #   copied the device without end, D-opus.10.) A Ctrl-C at a sudo prompt can leave the
-        #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*.
+        #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*, inside
+        #   'sudo sh -c' so ROOT's sh expands the glob (BO-10 F.1: your shell cannot list /root, so
+        #   'sudo ls -l /root/…*' got the literal name in bash – "No such file", rm -f removed
+        #   nothing – and stopped with "no matches found" in zsh).
         #   ASSUMPTION: sh, test, head -c, timeout and chmod as root behave as POSIX/GNU on the hosts
         #   (box: GNU 9.7, measured by the mock only; on Ubuntu root's chmod is uutils 0.10.0, head and
         #   timeout not recorded – this copy form is NOT host-measured; a failure is fail-closed:
@@ -397,7 +400,7 @@ project_image_entry() {
                   "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
                   "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" \
                   "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && timeout 10 head -c 1048576 \"\$1\" >\"\$2\" && chmod 644 \"\$2\"' sh plugins/$p.plugin \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
-                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo ls -l /root/claude-box-reinstall.*   remove: sudo rm -f /root/claude-box-reinstall.*")
+                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
                   "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \

@@ -310,8 +310,9 @@ Root copies only a regular file that is not a symlink, at most 1 MiB (plugin fil
 a larger one is cut and then fails the sha256), within 10 s: a `plugins/<name>.plugin` that is a
 symlink to `/dev/zero` or a FIFO fails at once instead of filling `/` as root or hanging (G5-RT2
 D-opus.10). If the line is interrupted (Ctrl-C at a sudo prompt), a root-only copy may be left
-in `/root`: `sudo ls -l /root/claude-box-reinstall.*`, remove with `sudo rm -f /root/claude-box-reinstall.*`
-(start prints this too). Start's abort texts mark their printed lines with
+in `/root`: `sudo sh -c 'ls -l /root/claude-box-reinstall.*'`, remove with
+`sudo sh -c 'rm -f /root/claude-box-reinstall.*'` (start prints this too; the quotes let root's
+shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/…*` removes nothing). Start's abort texts mark their printed lines with
 `paste into bash (or zsh) – not fish or sh`, as `claude-box-review` does (D-opus.11; fish 4.2.1
 refuses the `x=$(…)` lines, zsh 5.9 runs them – measured on Ubuntu, D-183).
 Checking the source first and then installing it by path would read it twice – a writer of the

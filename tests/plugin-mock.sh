@@ -1434,9 +1434,9 @@ pf_reinst() {
     && grep -qxF "    { [ -e $PIE/pd ] || [ -L $PIE/pd ] || sudo mkdir -m 755 -- $PIE/pd; } && [ -d $PIE/pd ] && [ ! -L $PIE/pd ] && [ \"\$(stat -c %u -- $PIE/pd)\" = 0 ] && sudo chmod 755 $PIE/pd && sudo chown -h root:root $PIE/pd && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && timeout 10 head -c 1048576 \"\$1\" >\"\$2\" && chmod 644 \"\$2\"' sh plugins/$1.plugin \"\$t\" && echo \"$sha  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $PIE/pd/$1.plugin || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PIE/pd $PIE/pd/$1.plugin" "$PIE/out" \
     && grep -qF "copies the file into a root-only temp file in /root, and moves that copy into" "$PIE/out" \
     && grep -qF "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" "$PIE/out" \
-    && [[ $(grep -c 'sudo sh -c' "$PIE/out") == 1 ]] && ! grep -qF 'sudo install' "$PIE/out" \
+    && [[ $(grep -cF "sudo sh -c '[ -f" "$PIE/out") == 1 ]] && ! grep -qF 'sudo install' "$PIE/out" \
     && grep -qF "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" "$PIE/out" \
-    && grep -qxF "    interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo ls -l /root/claude-box-reinstall.*   remove: sudo rm -f /root/claude-box-reinstall.*" "$PIE/out"
+    && grep -qxF "    interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'" "$PIE/out"
 }
 # pf_nosha NAME – no recorded sha256: no install line at all (it could not check), the record is
 # called unusable, a reviewed version and --plugins-only are named
@@ -1478,6 +1478,7 @@ rec snapdevice "$ID1" esp-idf; echo '# edited' >>"$PIE/pd/esp-idf.plugin"
 pie snapdevice
 check "T7b: a plugin file edited since the build -> abort" "$PIE/out" pf_reinst esp-idf
 RL=$(grep -m1 -F 'sha256sum -c -' "$PIE/out" | sed 's/^    //')   # the printed reinstall line, run below
+CLL=$(grep -m1 -F 'a root-only copy may be left: ' "$PIE/out")   # the printed cleanup line, run below (BO-10 F.1)
 rm -f "$PIE/pd/esp-idf.plugin"; rec snapdevice "$ID1" esp-idf; RP_BAD=$PIE/pd/esp-idf.plugin
 pie snapdevice
 check "T7b: a plugin file failing root_policy -> abort" "$PIE/out" pf_reinst esp-idf
@@ -1611,6 +1612,29 @@ done
 d10 none "$R/pd-d10-ctl"
 check "T7b (D-opus.10) control: the same harness with the good regular file -> installed (644, same bytes)" - eval \
   '(( rrc == 0 )) && [[ $(stat -c %a "$R/pd-d10-ctl/esp-idf.plugin") == 644 && -z $(ls -A "$R/root") ]] && cmp -s "$R/good.plugin" "$R/pd-d10-ctl/esp-idf.plugin"'
+# BO-10 F.1: the printed cleanup line, run for real (as you, in a fresh bash as pasted). /root ->
+# $CR (TEST ONLY), mode 000 while YOUR shell runs (you cannot list /root) and 700 only while the
+# 'sudo' stub runs its command (root can). A glob your shell expands finds nothing there, so the
+# old 'sudo ls -l /root/…*' / 'sudo rm -f /root/…*' got the literal name: ls "No such file", rm -f
+# removed nothing. The printed form must let ROOT expand it ('sudo sh -c …'). The second check runs
+# the old form in the same harness: it must remove nothing (the harness can tell them apart).
+CR=$TMP/croot/root; mkdir -p "$CR"
+crun() {  # crun CMD – runs CMD (/root -> $CR) in a fresh bash with $CR unreadable; sets co, crc, cleft (files left)
+  local l=${1//\/root\/claude-box-reinstall/"$CR/claude-box-reinstall"}
+  chmod 700 "$CR"; rm -f -- "$CR"/*; : >"$CR/claude-box-reinstall.Ab12Cd"; chmod 600 "$CR/claude-box-reinstall.Ab12Cd"; chmod 000 "$CR"
+  co=$( CR=$CR bash --norc --noprofile -c 'sudo() { chmod 700 "$CR"; "$@"; local r=$?; chmod 000 "$CR"; return $r; }; eval "$1"' _ "$l" 2>&1 ); crc=$?
+  chmod 700 "$CR"; cleft=$(ls -A "$CR" | wc -l)
+}
+cl_ls=${CLL#*a root-only copy may be left: }; cl_ls=${cl_ls%%   remove: *}; cl_rm=${CLL##*   remove: }
+( chmod 000 "$CR"; ls -- "$CR" >/dev/null 2>&1 ); cr_unreadable=$?; chmod 700 "$CR"
+crun "$cl_ls"; cls_o=$co cls_rc=$crc
+crun "$cl_rm"
+check "T7b (BO-10 F.1): printed cleanup line, /root unreadable to you: its ls lists the root-only copy, its rm removes it" - eval \
+  '(( cr_unreadable != 0 && cls_rc == 0 && crc == 0 && cleft == 0 )) && [[ $cls_o == *"$CR/claude-box-reinstall.Ab12Cd"* && $cl_ls == "sudo "* && $cl_rm == "sudo "* ]]'
+crun 'sudo rm -f /root/claude-box-reinstall.*'; old_left=$cleft
+crun 'sudo ls -l /root/claude-box-reinstall.*'
+check "T7b (BO-10 F.1) harness: the old form (glob expanded by your shell) lists and removes nothing here" - eval \
+  '(( old_left == 1 && crc != 0 )) && [[ $co != *"claude-box-reinstall.Ab12Cd"* ]]'
 # the folder first (G2 Franks.1/D-sonnet.1 – no loop through root_policy; S-sonnet.3 – a missing folder)
 rinst "$R/rev" "$R/pd4"
 check "T7b: printed reinstall: the plugin folder missing -> created 755, file installed 644" - eval \
