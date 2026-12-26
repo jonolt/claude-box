@@ -925,6 +925,27 @@ check "unmap (FE): no mapping file -> notice, nothing untagged/removed, records 
 run "$TMP/unm1" unm 1
 check "unmap (FE): an existing (empty) mapping -> unmapped: entry dropped, image removed, record archived" "$TMP/unm1" eval \
   "[[ \$rc == 0 ]] && grep -qxF 'podman rmi $I5' '$TMP/unm1' && ! grep -qx gone '$TMP/unm1' && ! grep -q '^gone: ' '$TMP/unm1'"
+# BO-5 item 3: a dangling project-images symlink counts as present – in unmap_projects (the notice)
+# and in read_project_images (root_policy, cut out of setup, refuses it: abort)
+unmd() {
+  stub; PROJECT_MANIFESTS=$TMP/pm-none PROJECT_IMAGES=$TMP/pi-dangling PROJECT_PLUGINS=$TMP/nonexistent CONF=$TMP
+  rm -f -- "$PROJECT_IMAGES"; ln -s -- "$TMP/pi-target-none" "$PROJECT_IMAGES"
+  PROJ_PLUGINS=() PROJECTS=() proj_image=() base_id=$IB tmp=""; AS_LAYERS=("${LAYERS[@]}"); MAPPING_PRESENT=0
+  unmap_projects; echo "--"; cat "$TMP/aslog"
+}
+run "$TMP/unmd" unmd
+check "unmap (BO-5 item 3): no mapping file, project-images a dangling symlink -> the notice, nothing removed" "$TMP/unmd" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/unmd' 'does not exist – not created, plugin images exist' && ! grep -q '^podman' '$TMP/unmd' \
+   && [[ -L '$TMP/pi-dangling' && ! -e '$TMP/pi-target-none' ]]"
+extract "$SETUP" root_policy >"$TMP/root_policy.sh"
+rpid() {
+  T; source "$TMP/root_policy.sh"; PROJECT_IMAGES=$TMP/pi-dangling2; rm -f -- "$PROJECT_IMAGES"
+  ln -s -- "$TMP/pi-target-none2" "$PROJECT_IMAGES"; proj_image=()
+  read_project_images; echo "READ-DONE ${#proj_image[@]}"
+}
+run "$TMP/rpid" rpid
+check "read_project_images (BO-5 item 3): a dangling project-images symlink -> abort (root_policy), not 'no file'" "$TMP/rpid" eval \
+  "[[ \$rc != 0 ]] && has '$TMP/rpid' 'is not a root-owned file nobody else can write (or a symlink)' && ! grep -q '^READ-DONE' '$TMP/rpid'"
 S7A=$(sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP")
 check "unmap (FE): called once, after the project loop; not before it" - eval \
   "l1=\$(grep -nx '  plugin_go_live' <<< \"\$S7A\" | cut -d: -f1); l2=\$(grep -nx 'unmap_projects' <<< \"\$S7A\" | cut -d: -f1); \
@@ -1609,12 +1630,15 @@ tpl() {  # tpl BASE_ONLY images|manifests|none|mapping – prints 'created' / 'a
     images) printf 'alpha: %s\n' "$(printf '1%.0s' {1..64})" >"$BO/tc/project-images" ;;
     manifests) mkdir "$BO/tc/project-manifests" ;;
     mapping) printf 'alpha: hello\n' >"$BO/tc/project-plugins"; printf 'alpha: %s\n' "$(printf '1%.0s' {1..64})" >"$BO/tc/project-images" ;;
+    dangling) ln -s -- "$BO/tc/pp-target" "$BO/tc/project-plugins" ;;   # BO-5 item 3, no plugin images
   esac
   ( set -e; install() { :; }; chown() { :; }
     PLUGIN_DIR=$BO/tc/plugins PROJECT_PLUGINS=$BO/tc/project-plugins PROJECT_IMAGES=$BO/tc/project-images
     PROJECT_MANIFESTS=$BO/tc/project-manifests base_only=$1
     source "$BO/tpl.sh"
-    if [[ ! -e $PROJECT_PLUGINS ]]; then echo absent
+    if [[ -e $BO/tc/pp-target ]]; then echo through   # written through a dangling symlink
+    elif [[ -L $PROJECT_PLUGINS && ! -e $PROJECT_PLUGINS ]]; then echo dangling
+    elif [[ ! -e $PROJECT_PLUGINS ]]; then echo absent
     elif grep -qx 'alpha: hello' "$PROJECT_PLUGINS"; then echo kept
     elif grep -qF '# Image plugins per project (claude-box-setup step 7)' "$PROJECT_PLUGINS"; then echo created
     else echo other; fi ) 2>&1
@@ -1625,6 +1649,8 @@ check "base-only (F.3) control: no plugin images -> the template is created as b
 check "full run (BO-5 item 2): project-images present, project-plugins missing -> no template (every mode)" - eval "[[ \$(tpl 0 images) == absent ]]"
 check "full run (BO-5 item 2): project-manifests/ present, project-plugins missing -> no template (every mode)" - eval "[[ \$(tpl 0 manifests) == absent ]]"
 check "full run (BO-5 item 2) control: first install (no project-images, no project-manifests/) -> the template is created" - eval "[[ \$(tpl 0 none) == created ]]"
+check "BO-5 item 3: a dangling project-plugins symlink counts as present – no template written through it (both modes)" - eval \
+  "[[ \$(tpl 1 dangling) == dangling && \$(tpl 0 dangling) == dangling ]]"
 check "base-only (F.3) control: an existing project-plugins is kept (both modes)" - eval "[[ \$(tpl 1 mapping) == kept && \$(tpl 0 mapping) == kept ]]"
 
 # step 7: a stub as_claude answers the pins label per image ID from BOP_<12-hex prefix> (unset =
@@ -1642,6 +1668,7 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
   printf 'image: %s (x)\n' "$BOID2" >"$BO/conf/project-manifests/beta"
   printf 'alpha: hello\nbeta: hello\n' >"$BO/conf/project-plugins"
   [[ " $* " != *" BO_RM_PP=1 "* ]] || rm -f -- "$BO/conf/project-plugins"   # BO-3 F.3
+  [[ " $* " != *" BO_DANGLE_PP=1 "* ]] || { rm -f -- "$BO/conf/project-plugins"; ln -s -- "$BO/pp-target" "$BO/conf/project-plugins"; }   # BO-5 item 3
   printf 'claude binary: 2.1.400 sha256 %s\n' "$(printf 'f%.0s' {1..64})" >"$BO/conf/build-manifest"
   cp -- "$TMP/Containerfile.base" "$BO/ctx/Containerfile"; echo '{}' >"$BO/ctx/managed-settings.json"
   ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.before"
@@ -1775,6 +1802,9 @@ check "base-only step 7 (F.3): project-plugins missing, plugin images exist -> o
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7 (F.3) control: project-plugins present -> no such notice" "$BO/out" eval \
   "(( rc == 0 )) && ! has '$BO/out' 'does not exist'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_DANGLE_PP=1
+check "base-only step 7 (BO-5 item 3): a dangling project-plugins symlink counts as present -> no 'does not exist' notice" "$BO/out" eval \
+  "(( rc == 0 )) && ! has '$BO/out' 'does not exist' && [[ -L '$BO/conf/project-plugins' && ! -e '$BO/pp-target' ]]"
 
 # BO-3 F.2: the read-only stale_images_notice runs under --base-only (the base image and the
 # project-images entries are kept out of it); stale_build_containers (podman ps, rm) does not

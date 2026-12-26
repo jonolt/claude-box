@@ -1781,8 +1781,9 @@ install -d -m 755 -o root -g root "$PLUGIN_DIR"
 # Only on a first install: in no mode is the template created when plugin images exist
 # ($PROJECT_IMAGES or $PROJECT_MANIFESTS/) – an EMPTY mapping unmaps every project in the next
 # full or --plugins-only run. Step 7 prints the notice instead (unmap_projects, base_only_step7).
+# (a dangling symlink counts as present, as in plugins_snapshot: never written through)
 plugins_template=0
-if [[ ! -e $PROJECT_PLUGINS ]]; then
+if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]]; then
   plugins_template=1
   if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
     plugins_template=0
@@ -2360,8 +2361,9 @@ fi   # plugins_only
 # not built yet keep their last verified image.
 read_project_images() {
   local line
-  [[ -e $PROJECT_IMAGES ]] || return 0
-  root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write"
+  # a dangling symlink counts as present (as in plugins_snapshot) – root_policy then refuses it
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink)"
   # '|| [[ -n $line ]]': a last line without a newline counts too
   while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]]; then proj_image[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
@@ -2402,7 +2404,7 @@ base_only_step7() {
   echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
        "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
   # the missing mapping that step 6 did not replace with the empty template (plugins_template)
-  if [[ ! -e $PROJECT_PLUGINS ]] && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+  if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]] && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
     echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
     echo "    or $PROJECT_MANIFESTS/); no project is unmapped. Put it back from your reviewed copy (until then"
     echo "    no run unmaps or creates anything) – or create it on purpose: an EMPTY file unmaps every project"
@@ -2619,7 +2621,7 @@ cleanup_unmapped() {
 unmap_projects() {
   local p
   if (( ! MAPPING_PRESENT )); then
-    if [[ -e $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
       echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
       echo "    or $PROJECT_MANIFESTS/); no project is unmapped (images and records kept). Put it back from your"
       echo "    reviewed copy (until then no run unmaps or creates anything; to unmap one project, remove just its"
@@ -2629,7 +2631,7 @@ unmap_projects() {
     return 0
   fi
   for p in "${!proj_image[@]}"; do [[ -n ${PROJ_PLUGINS[$p]-} ]] || unset "proj_image[$p]"; done
-  [[ ! -e $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
+  [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
   cleanup_unmapped
 }
 # plugin_go_live – the verified image of project $proj goes live (step 7; globals: proj iid ptag pnew
