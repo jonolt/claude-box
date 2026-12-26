@@ -299,8 +299,10 @@ ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
 ZEPHYR_REV=ncs-v3.4.3
 ZEPHYR_URL=https://github.com/nrfconnect/sdk-zephyr
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
-# sha256 of 'west manifest --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; findings 3, D-98 g; D-136). Empty
-# in v1: recorded, not compared. Set after the first host build: a moved tag in the manifest fails
+# sha256 of the NORMALISED 'west manifest --freeze --active-only' (freeze_norm: the group-filter items
+# sorted; D-155, NRF-20 item 3; BUILD-INFO 'west-freeze normalised sha256'; findings 3, D-98 g; D-136).
+# Empty: recorded, not compared. Pinned only after two host builds give the same normalised value
+# (D-155); then a moved tag in the manifest fails
 NCS_FREEZE_SHA256=""
 # sha256 of $P/ncs/.west/config as host build 5b's selftest left it (MEASURED, 2026-12-26-ubuntu-ncs3-4-build-5b.log
 # :5019, the 'after' value; D-147, NRF-20 item 1). Informational: build() logs whether the pre-set file equals it
@@ -589,6 +591,37 @@ zephyr_version() {
 }
 
 fail() { echo "ncs3-4: $*" >&2; exit 1; }
+
+# freeze_norm – stdin: 'west manifest --freeze --active-only' output; stdout: the same text with the
+# items of the top-level 'group-filter:' list (lines '  - …' right below '  group-filter:') sorted
+# bytewise, every other line unchanged and in place (D-155, NRF-20 item 3). Why: host builds 4 and 5b
+# froze the same revisions (Gibbs: the 148 revision lines sorted are identical) but the raw sha256
+# differs (build-4 log :4484 6c229c10…1c32, build-5b log :4569 fc3b3477…e634). Build 5b's freeze
+# (BUILD-INFO-5b :25-304, [FILE]; raw sha256 recomputed from it = fc3b3477…e634) lists the group-filter
+# as -nrf-802154, -find-my, -dragoon, -bsec, -babblesim, -libmodem, -doc-internal, while NCS's west.yml
+# has -nrf-802154, -dragoon, -find-my, -babblesim, -libmodem, -bsec, -doc-internal, +optional, +testing
+# (facts ncs-west.yml:44-53): a permutation, the '+' items dropped. SUSPECTED cause (conf 7,
+# [INFERENCE]; west's source is not in the facts bundle, its internals [MEMORY]): west 1.4.0 builds the
+# frozen group-filter from a Python set of disabled groups, whose iteration order for str items depends
+# on the per-process hash seed (PYTHONHASHSEED random by default) – in the box, Python 3.13.5 iterates
+# a set of these 7 names in 387 different orders over 401 seeds (NRF-20, [MEASURED]). The list is a
+# set of distinct '-group' items, so its order carries no meaning here. Nothing else is normalised:
+# per-project 'groups:' lists (4-space indent), project order, urls, revisions, userdata stay as west
+# prints them – if they differ too, the normalised sha256 differs and the next build log (which prints
+# the whole freeze, D-155) shows where
+freeze_norm() {
+  LC_ALL=C awk '
+    function flush(  i, j, t) {
+      for (i = 2; i <= n; i++) { t = g[i]; for (j = i - 1; j >= 1 && g[j] > t; j--) g[j + 1] = g[j]; g[j + 1] = t }
+      for (i = 1; i <= n; i++) print g[i]
+      n = 0
+    }
+    gf && /^  - / { g[++n] = $0; next }
+    gf { flush(); gf = 0 }
+    { print }
+    $0 == "  group-filter:" { gf = 1 }
+    END { if (gf) flush() }'
+}
 
 # link_audit DIR LIST – prints "<dangling|out|loop|unreadable> LINK -> TARGET" for every symlink below
 # DIR that claude-box-setup's final image check would reject (D-139, NRF-14 item 2), so build() fails
@@ -894,7 +927,7 @@ EOF
 
 build() {
   export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha t
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha fnsha t
   # the plugin's hash in the build log (NRF-15 TOP 2): setup COPYs it to $P/.plugin (host log :4010),
   # so a log of a rejected image still names the plugin version that built it
   if [ -f "$P/.plugin" ]; then echo "ncs3-4: plugin $P/.plugin sha256 $(sha256sum < "$P/.plugin" | cut -d' ' -f1)"
@@ -1012,12 +1045,19 @@ build() {
   # --freeze while manifest.project-filter is set; the active projects are the ones west update fetched
   freeze=$(cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze --active-only) || fail "west manifest --freeze --active-only in $P/ncs failed"
   fsha=$(printf '%s\n' "$freeze" | sha256sum | cut -d' ' -f1)
+  fnsha=$(printf '%s\n' "$freeze" | freeze_norm | sha256sum | cut -d' ' -f1)
   # in the build log too (NRF-15 TOP 2), before the pin is compared: BUILD-INFO is lost with a rejected
-  # image, so NCS_FREEZE_SHA256 is taken from this line. The project count counts '- name:' lines
-  # (ASSUMPTION, conf 5, [MEMORY]: west's freeze lists each project as '- name: …'; informational only)
+  # image, so NCS_FREEZE_SHA256 is taken from the normalised line. The whole frozen manifest goes into
+  # the log between marker lines (D-155): two builds' logs can then be diffed. The project count counts
+  # '- name:' lines (ASSUMPTION, conf 5, [MEMORY]: west's freeze lists each project as '- name: …';
+  # informational only; build 5b's freeze has 51 such lines and 51 'revision:' lines, [FILE])
+  echo "ncs3-4: --- west manifest --freeze --active-only (begin, D-155)"
+  printf '%s\n' "$freeze"
+  echo "ncs3-4: --- west manifest --freeze --active-only (end)"
   echo "ncs3-4: west-freeze sha256 $fsha, $(printf '%s\n' "$freeze" | grep -c '^ *- name:' || true) projects"
-  [ -z "$NCS_FREEZE_SHA256" ] || [ "$fsha" = "$NCS_FREEZE_SHA256" ] \
-    || fail "the frozen manifest's sha256 is $fsha, not NCS_FREEZE_SHA256 $NCS_FREEZE_SHA256 (a manifest project's tag moved?)"
+  echo "ncs3-4: west-freeze normalised sha256 $fnsha (group-filter items sorted, freeze_norm, D-155)"
+  [ -z "$NCS_FREEZE_SHA256" ] || [ "$fnsha" = "$NCS_FREEZE_SHA256" ] \
+    || fail "the frozen manifest's normalised sha256 is $fnsha, not NCS_FREEZE_SHA256 $NCS_FREEZE_SHA256 (a manifest project's tag moved? the whole freeze is in the log above, D-155)"
   zc=$(git -C "$P/ncs/zephyr" rev-parse HEAD) || fail "git rev-parse in $P/ncs/zephyr failed"
   [ -z "$ZEPHYR_COMMIT" ] || [ "$zc" = "$ZEPHYR_COMMIT" ] \
     || fail "ncs/zephyr is at $zc, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (sdk-zephyr's ncs-v3.4.3 moved?)"
@@ -1154,8 +1194,9 @@ build() {
     echo "python $pyv"
     echo "pip requirements: $(printf '%s' "$reqs" | sort -u | sed "s#^$P/ncs/##" | tr '\n' ' ')"
     echo "built $built"
-    if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze sha256 $fsha (= NCS_FREEZE_SHA256)"
-    else echo "west-freeze sha256 $fsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
+    echo "west-freeze sha256 $fsha (raw)"
+    if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze normalised sha256 $fnsha (= NCS_FREEZE_SHA256)"
+    else echo "west-freeze normalised sha256 $fnsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
     echo "pip constraints: $pcinfo"
     echo "bsim dangling symlinks removed (D-139): ${#bsim_rm[@]}"
     for w in "${bsim_rm[@]}"; do echo "  removed ncs/$w"; done

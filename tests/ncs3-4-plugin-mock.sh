@@ -82,7 +82,7 @@ for v in PLUGIN_NAME_RE WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB; do var "$
 # 'set -euo pipefail' (its heredocs hold lines that are a bare '}', so the awk extractor above
 # would cut functions short); each function under test must exist (declare -F)
 sed -e '/^case "\${1-}" in$/,$d' -e '/^set -euo pipefail$/d' "$PLUGIN" >"$TMP/plugin.sh"
-for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail link_audit pip_constraints west_lock req_tree selftest_files judge_default build verify; do
+for f in uf2_py uf2_check ncs_env west_ncs_run sum_pick zephyr_version fail freeze_norm link_audit pip_constraints west_lock req_tree selftest_files judge_default build verify; do
   ( source "$TMP/plugin.sh"; declare -F "$f" >/dev/null ) || missing+=("plugin:$f")
 done
 for v in P NCS_TAG NCS_COMMIT WEST_VERSION WEST_LOCK_SHA256 ZEPHYR_COMMIT ZEPHYR_REV ZEPHYR_URL NCS_FREEZE_SHA256 BSIM_KNOWN_DANGLING BLE_SAMPLE NCS_URL ZEPHYR_EXPECT SDK_VERSION SDK_URL SDK_SUM_SHA256 SDK_DIR REQ_FILES BOARD APP_BASE NCS_APP_END GUARD_TEXT TC_BIN; do
@@ -629,7 +629,12 @@ case \$1 in
               echo 'FATAL ERROR: "west manifest --freeze" is not (yet) supported when the manifest.project-filter option is set. Add --active-only to freeze only the projects currently active in the workspace. Alternatively, please clear the project-filter configuration option and re-run this command, or contact the west developers if you have a use case for resolving the manifest while projects are made inactive by the project filter.' >&2
               exit 1
             fi
-            echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
+            # FAKE_GF="ITEM …": a multi-line freeze whose top-level group-filter lists the items in that
+            # order (D-155: west's order varies between runs), with a project 'groups:' list (zz, aa)
+            if [ -n "\${FAKE_GF-}" ]; then
+              printf 'manifest:\n  group-filter:\n'; for g in \$FAKE_GF; do printf '  - %s\n' "\$g"; done
+              printf '  projects:\n  - name: fake%s\n    revision: 1111111111111111111111111111111111111111\n    groups:\n    - zz\n    - aa\n  self:\n    path: nrf\n' "\${FAKE_FREEZE_X-}"
+            else echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}"; fi ;;
   # build (the build-time selftest through the built west-ncs): west's local config first (fakewcfg, D-147),
   # then Zephyr's user cache (fakezc, D-143) – the same order as verify's fake (NRF-19 TOP 1) –, a UF2
   # below -d at FAKE_STB_BASE; FAKE_STB_RC. FAKE_STB_WRITE=1: also writes a .pyc below ZEPHYR_BASE (any
@@ -732,7 +737,22 @@ check "build: BUILD-INFO records west's version (pip freeze and west --version),
    && grep -qE "^python Python 3\.[0-9]+" "$O/BUILD-INFO"'
 FZ=$(printf '%s\n' "manifest: {projects: [fake]}" | sha256sum | cut -d' ' -f1)
 check "build: BUILD-INFO records the frozen manifest and its sha256 (not pinned in v1)" "$O/BUILD-INFO" eval \
-  'grep -qxF "west-freeze sha256 $FZ (not pinned: NCS_FREEZE_SHA256 empty)" "$O/BUILD-INFO" && grep -qxF "manifest: {projects: [fake]}" "$O/BUILD-INFO"'
+  'grep -qxF "west-freeze sha256 $FZ (raw)" "$O/BUILD-INFO" && grep -qxF "west-freeze normalised sha256 $FZ (not pinned: NCS_FREEZE_SHA256 empty)" "$O/BUILD-INFO" \
+   && grep -qxF "manifest: {projects: [fake]}" "$O/BUILD-INFO"'
+check "build log (D-155, NRF-20 item 3): the whole frozen manifest between marker lines, then the raw and the normalised sha256 (equal here: no group-filter)" "$TMP/b1" eval \
+  'b=$(grep -nxF "ncs3-4: --- west manifest --freeze --active-only (begin, D-155)" "$TMP/b1" | cut -d: -f1) && e=$(grep -nxF "ncs3-4: --- west manifest --freeze --active-only (end)" "$TMP/b1" | cut -d: -f1) \
+   && [[ -n $b && -n $e && $(sed -n "$((b + 1)),$((e - 1))p" "$TMP/b1") == "manifest: {projects: [fake]}" ]] \
+   && [[ $(sed -n "$((e + 1))p" "$TMP/b1") == "ncs3-4: west-freeze sha256 $FZ, 0 projects" ]] \
+   && [[ $(sed -n "$((e + 2))p" "$TMP/b1") == "ncs3-4: west-freeze normalised sha256 $FZ (group-filter items sorted, freeze_norm, D-155)" ]]'
+# freeze_norm on its own (D-155): only the top-level group-filter items are sorted
+GFA=$'manifest:\n  group-filter:\n  - -nrf-802154\n  - -find-my\n  - -dragoon\n  - -bsec\n  projects:\n  - name: coremark\n    groups:\n    - zz\n    - aa\n  self:\n    path: nrf'
+GFB=$'manifest:\n  group-filter:\n  - -bsec\n  - -dragoon\n  - -nrf-802154\n  - -find-my\n  projects:\n  - name: coremark\n    groups:\n    - zz\n    - aa\n  self:\n    path: nrf'
+GFS=$'manifest:\n  group-filter:\n  - -bsec\n  - -dragoon\n  - -find-my\n  - -nrf-802154\n  projects:\n  - name: coremark\n    groups:\n    - zz\n    - aa\n  self:\n    path: nrf'
+check "freeze_norm (D-155): two group-filter orders give the same text (items sorted, in place); a project's 'groups:' list, project lines and the rest unchanged; raw texts differ" - eval \
+  '[[ $(printf "%s\n" "$GFA" | freeze_norm) == "$GFS" && $(printf "%s\n" "$GFB" | freeze_norm) == "$GFS" && "$GFA" != "$GFB" ]] \
+   && [[ $(printf "%s\n" "$GFS" | freeze_norm) == "$GFS" && $(printf "%s\n" "manifest: {projects: [fake]}" | freeze_norm) == "manifest: {projects: [fake]}" ]] \
+   && [[ $(printf "%s\n" "manifest:" "  group-filter:" "  - -b" "  - -a" | freeze_norm) == $(printf "%s\n" "manifest:" "  group-filter:" "  - -a" "  - -b") ]] \
+   && [[ $(printf "%s\n" "$GFA" | sed "s/coremark/other/" | freeze_norm) != "$GFS" ]]'
 check "build: the hashed west install, then the three build-only requirements files in one call with -c (finding 12, D-98 f)" "$TMP/b1.log" eval \
   'grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b1.log" && grep -qxF "pip install -c $O/pip-constraints.txt -r $O/ncs/zephyr/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-base.txt -r $O/ncs/nrf/scripts/requirements-build.txt" "$TMP/b1.log" \
    && [[ $(grep -c "^pip install" "$TMP/b1.log") == 2 ]] && ! grep -qE "requirements(-(build-test|run-test|extras|compliance|actions))?\.txt" "$TMP/b1.log"'
@@ -881,7 +901,16 @@ check "build: NCS_FREEZE_SHA256 set and the frozen manifest differs -> fails nam
   '[[ $brc != 0 ]] && grep -qF "not NCS_FREEZE_SHA256 $FZ" "$TMP/b7f" && grep -qF "frozen manifest" "$TMP/b7f"'
 runbuild "$TMP/b7g" "NCS_FREEZE_SHA256=$FZ"
 check "build: NCS_FREEZE_SHA256 set and equal -> rc 0, BUILD-INFO says pinned" "$TMP/b7g" eval \
-  '[[ $brc == 0 ]] && grep -qxF "west-freeze sha256 $FZ (= NCS_FREEZE_SHA256)" "$O/BUILD-INFO"'
+  '[[ $brc == 0 ]] && grep -qxF "west-freeze normalised sha256 $FZ (= NCS_FREEZE_SHA256)" "$O/BUILD-INFO"'
+runbuild "$TMP/b7p" "" "FAKE_GF=-nrf-802154 -find-my -dragoon"
+FZN=$(sed -n "s/^ncs3-4: west-freeze normalised sha256 \([0-9a-f]\{64\}\) .*/\1/p" "$TMP/b7p") FZR=$(sed -n "s/^ncs3-4: west-freeze sha256 \([0-9a-f]\{64\}\), .*/\1/p" "$TMP/b7p")
+runbuild "$TMP/b7q" "NCS_FREEZE_SHA256=$FZN" "FAKE_GF=-dragoon -nrf-802154 -find-my"
+check "build (D-155): NCS_FREEZE_SHA256 = the normalised sha256 of one run; another run whose group-filter order differs -> raw sha256 differs, normalised equal, rc 0" "$TMP/b7q" eval \
+  '[[ $brc == 0 && -n $FZN && -n $FZR ]] && grep -qxF "west-freeze normalised sha256 $FZN (= NCS_FREEZE_SHA256)" "$O/BUILD-INFO" && ! grep -qxF "west-freeze sha256 $FZR (raw)" "$O/BUILD-INFO" \
+   && grep -qE "^west-freeze sha256 [0-9a-f]{64} \(raw\)$" "$O/BUILD-INFO" && grep -qxF "  - -dragoon" "$TMP/b7q"'
+runbuild "$TMP/b7r" "NCS_FREEZE_SHA256=$FZN" "FAKE_GF=-dragoon -nrf-802154 -find-my" FAKE_FREEZE_X=-moved
+check "build (D-155): same group-filter set, a project changed -> normalised sha256 differs -> fails, the freeze is in the log" "$TMP/b7r" eval \
+  '[[ $brc != 0 ]] && grep -qF "normalised sha256 is" "$TMP/b7r" && grep -qF "not NCS_FREEZE_SHA256 $FZN" "$TMP/b7r" && grep -qxF "  - name: fake-moved" "$TMP/b7r"'
 runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
 check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze --active-only in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
