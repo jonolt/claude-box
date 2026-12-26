@@ -1259,7 +1259,9 @@ build() {
   t=$(find -P "$P" -newer "$stamp" -print) || fail "find $P -newer $stamp failed"
   # no exemption (NRF-20 item 1): zephyr.base is pre-set, so a write to .west/config means west writes
   # another key, or writes on every run – a session on the read-only image would hit it (D-147)
-  ! printf '%s\n' "$t" | grep -qxF -- "$wcfg" \
+  # no 'printf | grep -q' here (NRF-21 F.1): under pipefail a grep that matches early and exits makes
+  # printf die of SIGPIPE on a long list, and the pipeline's non-zero status would read as 'not listed'
+  [[ $'\n'$t$'\n' != *$'\n'"$wcfg"$'\n'* ]] \
     || fail "the build-time selftest wrote $wcfg although zephyr.base was pre-set – west writes another key or on every run, a session would hit the read-only image (D-147; see the diff above). Written below $P: ${t//$'\n'/, }"
   gitw=$(printf '%s\n' "$t" | grep -E '/\.git(/|$)' || true)
   t=$(printf '%s\n' "$t" | grep -vE '/\.git(/|$)' | grep . || true)
@@ -1359,10 +1361,13 @@ judge_default() {
 # write never changes the file and verify's sha256 before/after check cannot trip there – that check
 # is the mock's and a writable image's backstop, not the host's (NRF-19 TOP 3). A west that swallowed
 # the error silently is seen by neither, but then its write did no harm either
+# NRF-21 F.1: both tests are bash pattern matches, not 'printf | grep -q' – under pipefail, a grep -q that
+# matches early (a refused write at west's start) and exits makes printf die of SIGPIPE once the output
+# exceeds the pipe buffer, and '|| return 0' would then skip the check: a silent false pass
 west_cfg_write_seen() {
-  local hit
-  printf '%s\n' "$1" | grep -qF -- "$P/ncs/.west/" || return 0
-  printf '%s\n' "$1" | grep -qE 'Errno 30|Errno 13|Read-only file system|Permission denied' || return 0
+  local hit re='Errno 30|Errno 13|Read-only file system|Permission denied'
+  [[ $1 == *"$P/ncs/.west/"* ]] || return 0
+  [[ $1 =~ $re ]] || return 0
   # the lines with the path or the error text, in output order
   hit=$(printf '%s\n' "$1" | awk -v p="$P/ncs/.west/" 'index($0, p) || /Errno 30|Errno 13|Read-only file system|Permission denied/')
   fail "verify: $2 tried to write below $P/ncs/.west (west's local config), read-only in every session – each session's west would try the same (D-147): ${hit//$'\n'/; }"

@@ -1186,7 +1186,8 @@ chmod u+w "$OV/venv/bin"; chmod u+w "$OV/venv/bin/west" 2>/dev/null
 # FAKE_CFG_RC (config's status), FAKE_HELP=old ('build -h' without --cmake-only)
 # FAKE_VER_WMSG (NRF-19 TOP 3): '--version' also prints a refused write of .west/config with the path
 # on the NEXT line (split13: Errno 13 / Permission denied; split30: Errno 30 / Read-only file system),
-# or names the path with no error (pathonly), rc 0. FAKE_SLEEP=N (NRF-19 TOP 2): a build prints a
+# or names the path with no error (pathonly), rc 0; bigfill (NRF-21 F.1): the refused write first
+# (Errno 13, one line), then 3000 filler lines (about 230 KiB, far above a 64 KiB pipe buffer), rc 0. FAKE_SLEEP=N (NRF-19 TOP 2): a build prints a
 # cmake and a ninja line, then sleeps N s and exits 1 (a hung build that setup's timeout kills)
 cat >"$OV/venv/bin/west" <<EOF
 #!/bin/bash
@@ -1196,6 +1197,8 @@ case \$1 in
                split13) printf "FATAL ERROR: [Errno 13] Permission denied:\\n  '%s'\\n" "$OV/ncs/.west/config" >&2 ;;
                split30) printf "OSError: [Errno 30] Read-only file system:\\n  '%s'\\n" "$OV/ncs/.west/config" >&2 ;;
                pathonly) echo "west: local config $OV/ncs/.west/config" >&2 ;;
+               bigfill) echo "FATAL ERROR: [Errno 13] Permission denied: '$OV/ncs/.west/config'" >&2
+                        for i in \$(seq 3000); do printf 'west: filler line %05d – nothing to see here, just a long and chatty west output\n' "\$i"; done ;;
              esac
              exit 0 ;;
   list) exit 0 ;;
@@ -1333,6 +1336,17 @@ for m in split13 split30; do
   check "verify (NRF-19 TOP 3): the first west run 'west-ncs --version' reports a refused .west write ($m, path on the next line, rc 0) -> verify FAILS before step 1" "$TMP/v12v-$m" eval \
     '[[ $vrc != 0 ]] && grep -qF "verify: '"'"'west-ncs --version'"'"' tried to write below $OV/ncs/.west (west'"'"'s local config)" "$TMP/v12v-$m" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v12v-$m"'
 done
+# NRF-21 F.1: an early refused write followed by more output than a pipe buffer holds – a 'printf | grep -q'
+# under pipefail would end in SIGPIPE (rc 141) and skip the check; the bash pattern match does not
+runverify "$TMP/v12f" FAKE_VER_WMSG=bigfill
+check "verify (NRF-21 F.1): 'west-ncs --version' prints a refused .west write FIRST, then about 230 KiB of output, rc 0 -> verify FAILS before step 1, naming the line" "$TMP/v12f" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: '"'"'west-ncs --version'"'"' tried to write below $OV/ncs/.west (west'"'"'s local config)" "$TMP/v12f" \
+   && grep -qF "(D-147): FATAL ERROR: [Errno 13] Permission denied: '"'"'$OV/ncs/.west/config'"'"'" "$TMP/v12f" && grep -qxF "west: filler line 03000 – nothing to see here, just a long and chatty west output" "$TMP/v12f" \
+   && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v12f" && [[ $(stat -c %s "$TMP/v12f") -gt 102400 ]]'
+sed -n '/^west_cfg_write_seen() {$/,/^}$/p' "$PLUGIN" >"$TMP/wcws"
+check "plugin (NRF-21 F.1): no 'printf … | grep -q' in west_cfg_write_seen (two bash [[ ]] tests instead) or in build()'s D-147 .west/config check" "$TMP/wcws" eval \
+  '[[ -s $TMP/wcws ]] && ! grep -qE "\| *grep -q" "$TMP/wcws" && [[ $(grep -c "^  \[\[ " "$TMP/wcws") == 2 ]] \
+   && ! grep -qF "| grep -qxF -- \"\$wcfg\"" "$PLUGIN" && grep -qF "!= *\$'"'"'\\n'"'"'\"\$wcfg\"\$'"'"'\\n'"'"'* ]]" "$PLUGIN"'
 runverify "$TMP/v12p" FAKE_VER_WMSG=pathonly
 check "verify (NRF-19 TOP 3): output that names .west/config with no error text -> no alarm, rc 0" "$TMP/v12p" eval '[[ $vrc == 0 ]] && grep -qF "west: local config $OV/ncs/.west/config" "$TMP/v12p"'
 # NRF-19 TOP 2: zb1 streams – a build that hangs until the timeout still leaves its output in the log
