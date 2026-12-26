@@ -72,6 +72,9 @@
 #    sudo claude-box-setup --update    # the same, but build images without cache (current packages)
 #    sudo claude-box-setup --show-updates   # read-only: upstream values for the pins (see PINS below)
 #    sudo claude-box-setup --plugins-only   # only the plugin images (step 7, IMAGE PLUGINS below)
+#    sudo claude-box-setup --base-only      # steps 1–6 + proxy and base image, WITHOUT step 7 (plugin
+#                                     images stay as they are; after a pin bump start refuses them
+#                                     until: sudo claude-box-setup --plugins-only)
 #    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
 #    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
 #    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable USB serial port(s) (step 6c);
@@ -1122,6 +1125,9 @@ done
 #   --update            build images without cache (current apk/apt packages; pins unchanged)
 #   --show-updates      read-only: print the upstream values for the PINS, change nothing
 #   --plugins-only      build only the plugin images (step 7); proxy and base image stay as they are
+#   --base-only         build the proxy and base image, skip step 7: no plugin image is built,
+#                       verified or removed, project-images and project-manifests/ stay as they are,
+#                       project-plugins and the plugin files are not read. Not with --plugins-only.
 #   --usb-dfu VID:PID   the ONE USB device for 'claude-box-start --usb' (step 6b) –
 #                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
 #   --usb-dfu off       remove the USB enablement
@@ -1142,13 +1148,15 @@ usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise V
 serial_args=()   # --usb-serial values: empty = keep existing enablement; (off) = remove; otherwise the new list
 show_updates=0
 plugins_only=0   # --plugins-only: skip the proxy and base image, build only the plugin images (step 7)
-allowed="allowed: [--update] [--plugins-only] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]... | --show-updates"
+base_only=0      # --base-only: build the proxy and base image, skip step 7 (the plugin images)
+allowed="allowed: [--update] [--plugins-only | --base-only] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]... | --show-updates"
 if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
 [[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --update)    build_flags=(--no-cache) ;;
     --plugins-only) plugins_only=1 ;;
+    --base-only)    base_only=1 ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
@@ -1160,6 +1168,8 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+(( ! (plugins_only && base_only) )) \
+  || abort "--plugins-only and --base-only exclude each other (nothing changed) – $allowed"
 if (( show_updates )); then show_updates; exit 0; fi
 pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)" \
                  "get the values: sudo $self_path --show-updates" \
