@@ -23,7 +23,10 @@
 #  links and /tmp/h/ text below @writes, missing @path, old records without parents, parents' rmi
 #  refused, 'image not known' = gone), start's choice of a project's image (T7b: project_image_entry
 #  with a root_policy stub, plugin_image_use with a stub as_claude answering 'podman image inspect'), and (grep
-#  level) that step 7 wires it together and start ends its podman run in /usr/local/bin/claude. The
+#  level) that step 7 wires it together and start ends its podman run in /usr/local/bin/claude, and
+#  --base-only (BO-1: setup's option block, snapshot block and step 7 cut out by marker lines and run
+#  with stubs – parsing, the --plugins-only conflict, no snapshot, no plugin podman call, files
+#  unchanged, the stale-pins notice). The
 #  facts script runs under dash and bash when installed. NOT covered: anything podman does – build,
 #  diff output format, image mount/unshare, verify run, tag/untag/rmi semantics, 'podman images'
 #  output, df; and the order of the step-7 calls (grep only).
@@ -1529,6 +1532,171 @@ check "T7b: the pins-label comment in setup's Containerfile names --plugins-only
 check "T7b: setup and start read the same files" - eval \
   "grep -qx 'PROJECT_IMAGES=\$CONF/project-images.*' '$START' && grep -q '^PROJECT_IMAGES=\$CONF/project-images' '$SETUP' \
    && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$START' && grep -q '^PROJECT_PLUGINS=\$CONF/project-plugins' '$SETUP'"
+
+# ---- 11. --base-only (BO-1): option parsing, no plugin snapshot, step 7 skipped + stale-pins notice.
+# The pieces run as committed, cut out of setup by marker lines: the option block (from
+# 'build_flags=()' to the --show-updates dispatch), the snapshot block (from 'snap=$(mktemp -d)' to
+# the STEP 1 comment) and step 7 (from its header to the end), with stubs for root and podman.
+BO=$TMP/bo; mkdir -p "$BO" "$BO/tmpd"
+# the blocks' mktemp (snap, pwork) go below $TMP, removed with it
+awk '/^build_flags=\(\)$/ { on = 1 } /^if \(\( show_updates \)\); then show_updates; exit 0; fi$/ { exit } on { print }' \
+  "$SETUP" >"$BO/opts.sh"
+awk '/^snap=\$\(mktemp -d\)$/ { on = 1 } /^# STEP 1 – dedicated user/ { exit } on { print }' "$SETUP" >"$BO/snap.sh"
+cp -- "$S7" "$BO/step7.sh"
+for f in opts snap step7; do
+  check "base-only: setup block '$f' cut out" - test -s "$BO/$f.sh"
+done
+# opts ARG… – the option block with these arguments; prints the resulting flags or the abort text
+opts() {
+  ( abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+    source "$BO/opts.sh" "$@"
+    echo "plugins_only=$plugins_only base_only=$base_only flags=${build_flags[*]}" ) >"$BO/out" 2>&1
+  rc=$?
+}
+opts --base-only
+check "base-only: --base-only parsed" "$BO/out" eval "(( rc == 0 )) && grep -qx 'plugins_only=0 base_only=1 flags=' '$BO/out'"
+opts --update --base-only
+check "base-only: --update --base-only parsed" "$BO/out" eval "(( rc == 0 )) && grep -qx 'plugins_only=0 base_only=1 flags=--no-cache' '$BO/out'"
+opts --plugins-only
+check "base-only: --plugins-only alone unchanged" "$BO/out" eval "(( rc == 0 )) && grep -qx 'plugins_only=1 base_only=0 flags=' '$BO/out'"
+for order in "--base-only --plugins-only" "--plugins-only --update --base-only"; do
+  read -ra oa <<< "$order"
+  opts "${oa[@]}"
+  check "base-only: '$order' aborts (exclude each other)" "$BO/out" eval \
+    "(( rc == 1 )) && grep -qF -- '--plugins-only and --base-only exclude each other (nothing changed)' '$BO/out' && ! grep -q '^plugins_only=' '$BO/out'"
+done
+opts --bogus
+check "base-only: unknown option lists --base-only" "$BO/out" eval \
+  "(( rc == 1 )) && grep -qF \"Unknown option '--bogus'\" '$BO/out' && grep -qF '[--plugins-only | --base-only]' '$BO/out'"
+# "no change": the combination check is in the option block, before the first write (the lock),
+# the EXIT trap and step 1
+bo_order() {
+  local l0 l1 l2 l3
+  l0=$(grep -nF -- '--plugins-only and --base-only exclude each other' "$SETUP" | head -1 | cut -d: -f1)
+  l1=$(grep -n '^exec 9> /run/claude-box-setup.lock$' "$SETUP" | cut -d: -f1)
+  l2=$(grep -n '^trap on_exit EXIT$' "$SETUP" | cut -d: -f1)
+  l3=$(grep -n '^# STEP 1 – dedicated user' "$SETUP" | cut -d: -f1)
+  [[ -n $l0 && -n $l1 && -n $l2 && -n $l3 ]] && (( l0 < l1 && l1 < l2 && l2 < l3 )) && grep -qF -- 'exclude each other' "$BO/opts.sh"
+}
+check "base-only: the combination aborts before the lock, the EXIT trap and step 1" - bo_order
+check "base-only: header usage and Options comment name --base-only" - eval \
+  "grep -qF '#    sudo claude-box-setup --base-only ' '$SETUP' && grep -qE '^#   --base-only +build the proxy and base image, skip step 7' '$SETUP'"
+
+# snapshot block: --base-only does not read project-plugins (a broken line); without it, it aborts
+sn() {  # sn BASE_ONLY
+  ( T; root_policy() { return 0; }; export TMPDIR=$BO/tmpd
+    CONF=$BO; PROJECT_PLUGINS=$BO/pp-broken; PLUGIN_DIR=$BO/no-plugins; base_only=$1
+    printf 'snapdevice:  two-spaces\n' >"$PROJECT_PLUGINS"
+    source "$BO/snap.sh"; echo "SNAP-DONE projects=${#PROJECTS[@]}"; rm -rf -- "$snap" ) >"$BO/out" 2>&1
+  rc=$?
+}
+sn 1
+check "base-only: a broken project-plugins line does not block --base-only (not read)" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qx 'SNAP-DONE projects=0' '$BO/out' && has '$BO/out' 'and the plugin files not read (step 7 is skipped)'"
+sn 0
+check "base-only control: without --base-only the same line aborts before step 1" "$BO/out" eval \
+  "(( rc == 1 )) && has '$BO/out' \"not 'project: plugin …'\" && ! grep -q '^SNAP-DONE' '$BO/out'"
+
+# step 7: a stub as_claude answers the pins label per image ID from BOP_<12-hex prefix> (unset =
+# inspect fails) and logs every call; root_policy, install, getent and df are stubbed.
+# BOID1/BOID2 = images of the mapped projects alpha and beta.
+BOID1=$(printf '1%.0s' {1..64}) BOID2=$(printf '2%.0s' {1..64})
+BO_NEW='docker.io/library/debian@sha256:new 2.1.400 https://claude.ai/install.sh 0123'
+BO_OLD='docker.io/library/debian@sha256:old 2.1.332 https://claude.ai/install.sh 0123'
+s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out, trace in $BO/trace
+  local bo=$1; shift
+  rm -rf -- "$BO/conf"; mkdir -p "$BO/conf/project-manifests" "$BO/ctx"
+  printf '# Generated by claude-box-setup\nalpha: %s\nbeta: %s\n' "$BOID1" "$BOID2" >"$BO/conf/project-images"
+  printf 'image: %s (x)\n' "$BOID1" >"$BO/conf/project-manifests/alpha"
+  printf 'image: %s (x)\n' "$BOID2" >"$BO/conf/project-manifests/beta"
+  printf 'alpha: hello\nbeta: hello\n' >"$BO/conf/project-plugins"
+  printf 'claude binary: 2.1.400 sha256 %s\n' "$(printf 'f%.0s' {1..64})" >"$BO/conf/build-manifest"
+  cp -- "$TMP/Containerfile.base" "$BO/ctx/Containerfile"; echo '{}' >"$BO/ctx/managed-settings.json"
+  ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.before"
+  : >"$BO/trace"
+  ( T; set -e; export TMPDIR=$BO/tmpd
+    CONF=$BO/conf PROJECT_IMAGES=$BO/conf/project-images PROJECT_MANIFESTS=$BO/conf/project-manifests
+    PROJECT_PLUGINS=$BO/conf/project-plugins IMAGE=localhost/claude-box U=claude
+    DEBIAN_REF=${BO_NEW%% *} CLAUDE_VERSION=2.1.400 INSTALL_SH_URL=https://claude.ai/install.sh INSTALL_SH_SHA256=0123
+    CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=60 build_flags=() tmp="" pwork=""
+    ctx=$BO/ctx snap=$BO/snapdir; mkdir -p "$snap/plugins"; cp -- "$HERE/../plugins/hello.plugin" "$snap/plugins/"
+    base_only=$bo plugins_only=0 RP_FAIL=""
+    for a in "$@"; do declare "$a"; done
+    PROJECTS=(alpha beta); PROJ_PLUGINS=([alpha]=hello [beta]=hello)
+    load hello "$snap/plugins/hello.plugin"
+    root_policy() { [[ -z $RP_FAIL ]]; }
+    install() { :; }; getent() { echo "claude:x:1000:1000::$BO/home:/bin/sh"; }
+    df() { printf 'Avail\n999999999999\n'; }
+    as_claude() {
+      local v
+      printf '%s\n' "$*" >>"$BO/trace"
+      if [[ "$1 $2 $3 $4" == 'podman image inspect --format' && $5 == '{{index .Labels "claude-box.pins"}}' ]]; then
+        v=BOP_${6:0:12}; [[ -v $v ]] || return 125; printf '%s\n' "${!v}"; return 0
+      fi
+      return 0
+    }
+    source "$BO/step7.sh" ) >"$BO/out" 2>&1
+  rc=$?
+  ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.after"
+}
+# only 'podman image inspect' of the pins label – no build, tag, untag, rmi, ps, diff, run, mount
+only_pins_inspects() {
+  ! grep -vxF -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID1" \
+              -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID2" "$BO/trace" | grep -q .
+}
+unchanged() { cmp -s "$BO/conf.before" "$BO/conf.after" && [[ -s $BO/conf.before ]]; }
+s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7, pins changed: skipped line, exit 0, ends with the start hint" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' '7 · --base-only: step 7 skipped – no plugin image built, verified or removed;' \
+   && [[ \$(tail -1 '$BO/out') == 'Start with: claude-box-start' ]]"
+check "base-only step 7, pins changed: no plugin build/verify/remove call in the trace" "$BO/trace" eval \
+  "only_pins_inspects && [[ \$(wc -l < '$BO/trace') == 2 ]]"
+check "base-only step 7, pins changed: project-images, project-manifests, project-plugins unchanged" "$BO/conf.after" unchanged
+check "base-only step 7, pins changed: the old-pins project listed with the fix, the other usable" "$BO/out" eval \
+  "has '$BO/out' 'plugin images with old pins (1)' && grep -qxF \"    alpha (${BOID1:0:12}, pins: $BO_OLD)\" '$BO/out' \
+   && grep -qxF '    fix: sudo claude-box-setup --plugins-only' '$BO/out' && has '$BO/out' 'pins unchanged for: beta – these plugin images stay usable' \
+   && ! grep -qF \"    beta (\" '$BO/out'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7, pins unchanged: 'none' with old pins, both named usable, no fix line" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' '7 · plugin images with old pins: none' && has '$BO/out' 'pins unchanged for: alpha beta – these plugin images stay usable' \
+   && ! has '$BO/out' 'fix: sudo' && only_pins_inspects && unchanged"
+s7 1 "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7: an image whose label cannot be read counts as old pins" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qxF \"    alpha (${BOID1:0:12}, no pins label readable – image missing?)\" '$BO/out' \
+   && has '$BO/out' 'plugin images with old pins (1)' && only_pins_inspects && unchanged"
+s7 1 "BOP_${BOID1:0:12}=" "BOP_${BOID2:0:12}=<no value>"
+check "base-only step 7: an empty or '<no value>' label counts as old pins (as in start)" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins (2)' && ! has '$BO/out' 'pins unchanged for' && unchanged"
+s7 1 RP_FAIL=1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7: a project-images failing root_policy is reported, not read, no abort" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'is not a root-owned file nobody else can write – not read, pins not compared' \
+   && [[ ! -s '$BO/trace' ]] && unchanged"
+s7nf() {  # step 7 without a project-images file
+  s7 1 "BOP_${BOID1:0:12}=$BO_NEW"   # (fills conf; then rerun with the file removed)
+  rm -f -- "$BO/conf/project-images"
+  ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.before"
+  : >"$BO/trace"
+  ( T; set -e; export TMPDIR=$BO/tmpd
+    CONF=$BO/conf PROJECT_IMAGES=$BO/conf/project-images PROJECT_MANIFESTS=$BO/conf/project-manifests
+    DEBIAN_REF=x CLAUDE_VERSION=1 INSTALL_SH_URL=u INSTALL_SH_SHA256=s base_only=1 plugins_only=0
+    root_policy() { return 0; }; as_claude() { printf '%s\n' "$*" >>"$BO/trace"; return 0; }
+    source "$BO/step7.sh" ) >"$BO/out" 2>&1
+  rc=$?
+  ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.after"
+}
+s7nf
+check "base-only step 7: no project-images -> 'none', no podman call, nothing written" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins: none (no ' && [[ ! -s '$BO/trace' && ! -e '$BO/conf/project-images' ]] && unchanged"
+# control: the same harness without --base-only runs step 7 (podman calls beyond the pins label)
+s7 0 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only control: without --base-only the harness reaches step 7's podman calls (incl. a build)" "$BO/trace" eval \
+  "! has '$BO/out' 'step 7 skipped' && grep -qF 'podman ps -a --external' '$BO/trace' && grep -qF ' podman build ' '$BO/trace' && ! only_pins_inspects"
+check "base-only: --plugins-only and --base-only share one pins reader (image_pins), compared with pins_str" "$S7" eval \
+  "[[ \$(grep -c '{{index .Labels \"claude-box.pins\"}}' '$SETUP') == 1 ]] && grep -qF 'bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' \
+   && grep -qF 'if ppins=\$(image_pins \"\${proj_image[\$p]}\") && [[ \$ppins == \"\$pins_str\" ]]; then' '$S7' \
+   && grep -qF '[[ \$bpins == \"\$pins_str\" ]]' '$S7'"
+check "base-only: README documents --base-only and the stale-pins fix" - eval \
+  "grep -qF 'sudo claude-box-setup --base-only' '$HERE/../README.md' && grep -qF 'until \`sudo claude-box-setup --plugins-only\` rebuilds it' '$HERE/../README.md'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
