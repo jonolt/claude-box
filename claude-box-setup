@@ -2876,8 +2876,17 @@ for proj in "${PROJECTS[@]}"; do
     mapfile -t off < "$pwork/problems"
     abort "7 ✗ ABORT: project '$proj': $pnew fails the image checks – not used" "${off[@]}"
   fi
-  # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited
-  pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version) || pversion=""
+  # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited.
+  # A failed run (podman's or claude's exit code, podman's message) is reported as such; the
+  # version message only for a run that worked and printed another version.
+  prc=0
+  pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version 2>"$pwork/version.err") || prc=$?
+  if (( prc )); then
+    perr=$(cat -- "$pwork/version.err" 2>/dev/null) || perr=""
+    abort "7 ✗ ABORT: $pnew: 'claude --version' in the new image failed (exit code $prc of podman run) – not used" \
+          "podman's message: $(podman_err_line "$perr")" \
+          "(podman run returns its own error as 125, a command it could not run or find as 126/127, else the command's code)"
+  fi
   [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \

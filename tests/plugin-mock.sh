@@ -1089,7 +1089,36 @@ check "step7: mounted-image checks via podman unshare, validated by image_facts_
    && grep -qF 'image_facts_ok \"\${plist[@]}\"' '$S7' && grep -qF 'FACT_CPATHS=(\"\${BODIES_C_PATHS[@]}\")' '$S7'"
 check "step7: in_image only for claude --version (no in_image_root left)" - eval \
   "! grep -q 'in_image_root' '$SETUP' && [[ \$(grep -c 'in_image .*\"\$iid\"' '$S7') == 1 ]] \
-   && grep -qF 'pversion=\$(in_image --timeout \"\$CLAUDE_VERSION_TIMEOUT\" \"\$iid\" /usr/local/bin/claude --version) || pversion=\"\"' '$S7'"
+   && grep -qF 'pversion=\$(in_image --timeout \"\$CLAUDE_VERSION_TIMEOUT\" \"\$iid\" /usr/local/bin/claude --version 2>\"\$pwork/version.err\") || prc=\$?' '$S7'"
+# BO-7 item 3 (D-150): the version check of a plugin image, cut out of step 7 as committed (from its
+# comment to the verify loop) and run with a stub as_claude: a failing podman run is reported with
+# its exit code and podman's message, not as "has Claude Code ''"
+awk '/^  # The first command run in the image/ { on = 1 } on && /^  for n in "\$\{plist\[@\]\}"; do$/ { exit } on { print }' "$SETUP" >"$TMP/pver.sh"
+check "BO-7 item 3: the version-check block cut out" "$TMP/pver.sh" eval "grep -qF 'in_image --timeout' '$TMP/pver.sh' && grep -qF 'the pin is' '$TMP/pver.sh'"
+PVID=$(printf 'a%.0s' {1..64})
+pver() {  # pver RC OUT ERR – podman run's exit code, stdout, stderr; output in $TMP/pver.out
+  rm -rf -- "$TMP/pvw"; mkdir -p "$TMP/pvw"
+  ( T; set -e; PV_RC=$1 PV_OUT=$2 PV_ERR=$3
+    pwork=$TMP/pvw iid=$PVID pnew=localhost/claude-box-p-0123456789abcdef-new:alpha CLAUDE_VERSION=2.1.400 CLAUDE_VERSION_TIMEOUT=60
+    as_claude() { printf '%s\n' "$*" >"$TMP/pvw/argv"; [[ -z $PV_OUT ]] || printf '%s\n' "$PV_OUT"; [[ -z $PV_ERR ]] || printf '%s\n' "$PV_ERR" >&2; return "$PV_RC"; }
+    source "$TMP/pver.sh"; echo "VERSION-OK $pversion" ) >"$TMP/pver.out" 2>&1
+  rc=$?
+}
+pver 125 "" $'time="x" level=warning msg="y"\nError: crun: cannot exec: permission denied'
+check "BO-7 item 3: podman run fails (125) -> its exit code and podman's message, not \"has Claude Code ''\"" "$TMP/pver.out" eval \
+  "(( rc == 1 )) && has '$TMP/pver.out' \"'claude --version' in the new image failed (exit code 125 of podman run) – not used\" \
+   && has '$TMP/pver.out' \"podman's message: Error: crun: cannot exec: permission denied\" && ! has '$TMP/pver.out' 'has Claude Code' \
+   && ! grep -q '^VERSION-OK' '$TMP/pver.out'"
+pver 1 "" ""
+check "BO-7 item 3: the command fails without a message -> exit code, '(no message)'" "$TMP/pver.out" eval \
+  "(( rc == 1 )) && has '$TMP/pver.out' '(exit code 1 of podman run)' && has '$TMP/pver.out' \"podman's message: (no message)\" && ! has '$TMP/pver.out' 'has Claude Code'"
+pver 0 "2.1.399 (Claude Code)" ""
+check "BO-7 item 3 control: a run that works with another version -> the version message" "$TMP/pver.out" eval \
+  "(( rc == 1 )) && has '$TMP/pver.out' \"has Claude Code '2.1.399 (Claude Code)', the pin is 2.1.400 – not used\" && ! has '$TMP/pver.out' 'failed (exit code'"
+pver 0 "2.1.400 (Claude Code)" "a warning on stderr"
+check "BO-7 item 3 control: the pinned version -> passes (stderr alone is no failure); argv unchanged" "$TMP/pver.out" eval \
+  "(( rc == 0 )) && grep -qx 'VERSION-OK 2.1.400 (Claude Code)' '$TMP/pver.out' \
+   && [[ \$(cat '$TMP/pvw/argv') == 'podman run --rm --pull=never --network none --timeout 60 --entrypoint /usr/local/bin/claude $PVID --version' ]]"
 check "step7 (FK): claude --version runs only after the mounted-image checks passed" "$S7" eval \
   "l1=\$(lineof '$S7' 'if ! image_facts_ok \"\${plist[@]}\"'); l2=\$(lineof '$S7' 'pversion=\$(in_image --timeout'); \
    l3=\$(lineof '$S7' 'plugin_verify \"\$iid\" \"\$n\"'); [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 < l3 ))"
