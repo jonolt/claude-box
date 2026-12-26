@@ -403,12 +403,20 @@ EOF
 # (:4693), and so did verify's zb1 (HOME=/home/box, a fresh writable tmpfs, setup:2364) (:5024),
 # which then failed: "file failed to open for writing (Read-only file system):
 # /opt/ncs3-4/ncs/zephyr/.cache/ToolchainCapabilityDatabase/…" (:5045-5048). So a writable but EMPTY
-# home is not taken ([FILE], the log). The rule behind it, ASSUMPTION (conf 6, [MEMORY]; Zephyr's
-# cmake/modules/user_cache.cmake and scripts/build/dir_is_writeable.py are NOT in the facts bundle):
-# user_cache.cmake tries LOCALAPPDATA/.cache, then HOME/.cache, takes the first that EXISTS and is
-# writable (dir_is_writeable.py) and uses <it>/zephyr, else falls back to ${ZEPHYR_BASE}/.cache;
-# a USER_CACHE_DIR already set is kept. XDG_CACHE_HOME is not read (from memory as well), so this
-# creates $HOME/.cache whatever XDG_CACHE_HOME says. If the rule is wrong it FAILS LOUDLY on the
+# home is not taken ([FILE], the log). MEASURED since host build 4 (2026-12-26-ubuntu-ncs3-4-build-4.log,
+# ebdaf75, plugin sha256 e75401f5…3d07a4 at :4012): with this step in the wrapper, i.e. $HOME/.cache
+# existing in the same fresh /tmp/h, the selftest printed "-- Cache files will be written to:
+# /tmp/h/.cache/zephyr" (:4695) and build() found the cache there (:4932) – so the "must EXIST" part
+# and the <dir>/zephyr name are [MEASURED] (build 3 :4693/:5024 without it vs build 4 :4695 with it).
+# The rest of the rule stays ASSUMPTION (conf 6, [MEMORY]; Zephyr's cmake/modules/user_cache.cmake
+# and scripts/build/dir_is_writeable.py are NOT in the facts bundle): user_cache.cmake tries
+# LOCALAPPDATA/.cache, then HOME/.cache, takes the first that exists and is writable
+# (dir_is_writeable.py), else falls back to ${ZEPHYR_BASE}/.cache; a USER_CACHE_DIR already set is
+# kept. DISPUTED, [MEMORY] on both sides (NRF-17 TOP 2): "XDG_CACHE_HOME is not read" (McGee, conf 6)
+# vs "the Linux branch checks XDG_CACHE_HOME first" (Franks, conf 4). Either way harmless here: setup
+# forbids XDG_* in a plugin's env (setup:405), and a writable XDG_CACHE_HOME would only move the
+# cache there; this step creates $HOME/.cache whatever XDG_CACHE_HOME says. Settle it from
+# user_cache.cmake in the facts bundle. If the rule is wrong it FAILS LOUDLY on the
 # host: build() fails after its selftest unless the cache is in $HOME/.cache/zephyr and nothing
 # was written below $P, and verify fails after step 2 unless it is in $HOME/.cache/zephyr.
 # Not covered: a bare cmake run outside both wrappers (no mkdir; a fresh home then fails like D-143).
@@ -1047,7 +1055,8 @@ build() {
   # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after.
   # D-143: it runs like a session build (the wrapper, a home without .cache: setup's HOME=/tmp/h),
   # so its writes show what a session build needs to write. The wrapper gives Zephyr's user cache
-  # $HOME/.cache (ncs_user_cache), i.e. the discarded build HOME; nothing may land below $P
+  # $HOME/.cache (ncs_user_cache), i.e. the discarded build HOME (MEASURED, host build 4 :4695,
+  # :4932: /tmp/h/.cache/zephyr); nothing may land below $P
   # (read-only at run time): Zephyr's fallback $P/ncs/zephyr/.cache, or any other file. Writes
   # below a .git folder are listed but allowed (ASSUMPTION, conf 6, [MEMORY]: git's opportunistic
   # index refresh, which git skips without error on a read-only tree)
@@ -1199,8 +1208,16 @@ verify() {
   cmake --version | head -1
   ninja --version
   dtc --version
-  west-ncs --version
+  # D-143 (NRF-17 TOP 1): each wrapper must make $HOME/.cache itself in a fresh home – ncs-env first
+  # (the first wrapper run here), then west-ncs after the empty folder is removed again, so neither
+  # check passes because the other wrapper made it
+  [ -n "${HOME:-}" ] || fail "verify: HOME is not set"
+  [ ! -e "$HOME/.cache" ] || fail "verify: $HOME/.cache exists before the first wrapper run – the home is not fresh, the D-143 check below would prove nothing"
   ncs-env arm-zephyr-eabi-gcc --version | head -1
+  [ -d "$HOME/.cache" ] || fail "verify: ncs-env did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
+  rmdir -- "$HOME/.cache" || fail "verify: $HOME/.cache is not empty after 'ncs-env arm-zephyr-eabi-gcc --version'"
+  west-ncs --version
+  [ -d "$HOME/.cache" ] || fail "verify: west-ncs did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
   if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
   [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
   [[ $(head -1 "$P/BUILD-INFO") == "ncs3-4 $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
@@ -1217,7 +1234,6 @@ verify() {
   # verify's home is a fresh, empty tmpfs like a new claude-box-home volume (setup:2364)
   [ ! -e "$P/ncs/zephyr/.cache" ] \
     || fail "verify: the image holds $P/ncs/zephyr/.cache – Zephyr's user cache was written into the read-only workspace at build time (D-143)"
-  [ -n "${HOME:-}" ] || fail "verify: HOME is not set"
   # D-147 (host build 4 :4933): build()'s selftest wrote $P/ncs/.west/config, which ships as written.
   # A session's west must not write it again: its sha256 before and after step 2 (and at the end)
   # must match, and no west output of step 2 may show a refused write below $P/ncs/.west
@@ -1237,7 +1253,8 @@ verify() {
   west_cfg_write_seen "$out" "'west-ncs build -b $BOARD --no-sysbuild'"
   [ "$rc" = 0 ] || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
   uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check failed"
-  # the cache rule is from memory (ncs_user_cache): it must be $HOME/.cache/zephyr, non-empty
+  # it must be $HOME/.cache/zephyr, non-empty: MEASURED for build()'s selftest on host build 4 (:4695,
+  # :4932); the rest of the cache rule is from memory (ncs_user_cache), and this is a session's home
   u=$HOME/.cache/zephyr
   [ -d "$u" ] && [ -n "$(ls -A "$u")" ] \
     || fail "verify: after step 2 no Zephyr user cache in $u (D-143; the rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"

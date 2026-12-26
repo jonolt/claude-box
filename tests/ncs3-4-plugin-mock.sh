@@ -1041,9 +1041,10 @@ fi
 printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc5000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
-runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper)
+runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper); VCACHE=1: a home with .cache
   # the home: fresh and empty every run, like setup's verify tmpfs (setup:2364) and a new claude-box-home
   local o=$1; shift; rm -rf "$TMP/work" "$TMP/vhome"; mkdir -p "$TMP/work" "$TMP/vhome"
+  [ -z "${VCACHE-}" ] || mkdir "$TMP/vhome/.cache"
   ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
   vrc=$?
@@ -1083,9 +1084,20 @@ done
 check "mock: the patched wrappers lack only the 3 lines of the \$HOME/.cache step" - eval \
   '( for w in west-ncs ncs-env; do [[ $(diff "$OV/bin/$w" "$PC/$w" | grep -c "^<") == 3 && $(diff "$OV/bin/$w" "$PC/$w" | grep -c "^>") == 0 ]] && ! grep -qF ".cache" "$PC/$w" || exit 1; done )'
 VPRE=$PC runverify "$TMP/v1k"
-check "verify (D-143): host build 3 replayed – no \$HOME/.cache step -> Zephyr's fallback into the read-only image fails cmake, verify FAILS at step 2" "$TMP/v1k" eval \
-  '[[ $vrc != 0 ]] && grep -qxF -- "-- Cache files will be written to: $OV/ncs/zephyr/.cache" "$TMP/v1k" && grep -qF "file failed to open for writing: $OV/ncs/zephyr/.cache/" "$TMP/v1k" \
-   && grep -qF "track 2: west-ncs build -b xiao_ble --no-sysbuild failed" "$TMP/v1k" && [[ ! -e $OV/ncs/zephyr/.cache ]]'
+check "verify (D-143): host build 3's wrappers (no \$HOME/.cache step) -> verify FAILS before step 2, at the ncs-env check (NRF-17 TOP 1)" "$TMP/v1k" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: ncs-env did not create $TMP/vhome/.cache in a fresh home (D-143" "$TMP/v1k" \
+   && ! grep -qF "ncs3-4 verify: step 2 zb1" "$TMP/v1k" && [[ ! -e $OV/ncs/zephyr/.cache ]]'
+# NRF-17 TOP 1: each wrapper on its own – only ncs-env without the step, then only west-ncs
+PC1=$TMP/pc1 PC2=$TMP/pc2; mkdir -p "$PC1" "$PC2"; cp "$PC/ncs-env" "$PC1/"; cp "$PC/west-ncs" "$PC2/"
+VPRE=$PC1 runverify "$TMP/v1n"
+check "verify (D-143, NRF-17 TOP 1): only ncs-env lacks the \$HOME/.cache step (west-ncs intact) -> verify FAILS at the ncs-env check, before step 1" "$TMP/v1n" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: ncs-env did not create $TMP/vhome/.cache in a fresh home (D-143" "$TMP/v1n" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v1n"'
+VPRE=$PC2 runverify "$TMP/v1o"
+check "verify (D-143, NRF-17 TOP 1): only west-ncs lacks the step (ncs-env intact) -> verify FAILS at the west-ncs check, after ncs-env's check passed" "$TMP/v1o" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: west-ncs did not create $TMP/vhome/.cache in a fresh home (D-143" "$TMP/v1o" && ! grep -qF "ncs-env did not create" "$TMP/v1o"'
+VCACHE=1 runverify "$TMP/v1p"
+check "verify (D-143): a home that already holds .cache -> verify FAILS before the first wrapper run (the check would prove nothing)" "$TMP/v1p" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: $TMP/vhome/.cache exists before the first wrapper run" "$TMP/v1p" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v1p"'
 runverify "$TMP/v1l" FAKE_ZC=elsewhere
 check "verify (D-143): Zephyr's cache elsewhere in the home (the recalled rule wrong) -> verify FAILS after step 2 naming \$HOME/.cache/zephyr" "$TMP/v1l" eval \
   '[[ $vrc != 0 ]] && grep -qF "verify: after step 2 no Zephyr user cache in $TMP/vhome/.cache/zephyr (D-143; the rule is from memory) – below $TMP/vhome/.cache: other" "$TMP/v1l" \
