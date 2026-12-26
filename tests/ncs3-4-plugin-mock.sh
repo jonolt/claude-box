@@ -961,6 +961,27 @@ check "link_audit uses setup's lchk lists (forbidden prefixes, run-time targets)
    && sed -n "/^lchk=/,/^done'"'"'/p" "$SETUP" | grep -qF "if [ \"\$hops\" -gt 40 ]; then st=loop; break; fi" \
    && sed -n "/^link_audit() {/,/^}/p" "$PLUGIN" | grep -qF "if [ \"\$hops\" -gt 40 ]; then st=loop; break; fi"'
 
+# NRF-15 TOP 1: link_audit resolves in the live build root – a path into /dev (other than setup's exact
+# run-time strings) or into the RUN's bind-mounted /etc/hosts, /etc/resolv.conf, /etc/hostname may be
+# missing in the committed image, so it is reported 'dangling' even though it resolves here
+LB=$TMP/lb; mkdir -p "$LB/p"
+ln -s /dev/ptmx "$LB/p/ptmx"; ln -s /dev/pts "$LB/p/pts"; ln -s /etc/resolv.conf "$LB/p/resolv"; ln -s /etc/hosts "$LB/p/hosts"; ln -s /etc/hostname "$LB/p/hostname"
+ln -s /dev/null "$LB/p/null"; ln -s /dev/fd/3 "$LB/p/fd"; ln -s /dev/shm "$LB/p/shm"; ln -s /etc/passwd "$LB/p/passwd"
+( source "$TMP/plugin.sh"; P=$LB/p; link_audit "$LB/p" "$LB/list" ) >"$TMP/lb.out" 2>&1
+check "link_audit (NRF-15 TOP 1): /dev/ptmx, /dev/pts, /etc/resolv.conf, /etc/hosts, /etc/hostname -> 'dangling' (live mounts); /dev/null, /dev/fd/3 ok; /dev/shm 'out'; /etc/passwd ok" "$TMP/lb.out" eval \
+  '[[ $(wc -l < "$TMP/lb.out") == 6 ]] && grep -qxF "dangling $LB/p/ptmx -> /dev/ptmx" "$TMP/lb.out" && grep -qxF "dangling $LB/p/pts -> /dev/pts" "$TMP/lb.out" \
+   && grep -qxF "dangling $LB/p/resolv -> /etc/resolv.conf" "$TMP/lb.out" && grep -qxF "dangling $LB/p/hosts -> /etc/hosts" "$TMP/lb.out" \
+   && grep -qxF "dangling $LB/p/hostname -> /etc/hostname" "$TMP/lb.out" && grep -qxF "out $LB/p/shm -> /dev/shm" "$TMP/lb.out"'
+# NRF-15 TOP 2: the plugin sha256 and the freeze sha256 in the build log, also when the image is rejected
+PSHA=$(sha256sum <"$PLUGIN" | cut -d' ' -f1)
+check "build log (NRF-15 TOP 2): the plugin's sha256 first, the west-freeze sha256 + project count after the freeze (run b1)" "$TMP/b1" eval \
+  '[[ $(grep -m1 "^ncs3-4: " "$TMP/b1") == "ncs3-4: plugin $OV1/.plugin sha256 $PSHA" ]] && grep -qxF "ncs3-4: west-freeze sha256 $FZ, 0 projects" "$TMP/b1"'
+runbuild "$TMP/b7h" "NCS_FREEZE_SHA256=$FZ" FAKE_FREEZE_X=-moved
+FZM=$(printf '%s\n' "manifest: {projects: [fake-moved]}" | sha256sum | cut -d' ' -f1)
+check "build log (NRF-15 TOP 2): a freeze mismatch (image rejected, no BUILD-INFO) still logs both sha256 lines" "$TMP/b7h" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qxF "ncs3-4: plugin $O/.plugin sha256 $PSHA" "$TMP/b7h" && grep -qxF "ncs3-4: west-freeze sha256 $FZM, 0 projects" "$TMP/b7h" \
+   && grep -qF "not NCS_FREEZE_SHA256 $FZ" "$TMP/b7h"'
+
 # ---- 5. verify() against fakes (the image of run b1, made read-only like the image)
 runbuild "$TMP/bv"; OV=$O; chmod -R a-w "$OV"
 V=$TMP/fv; mkdir -p "$V"
