@@ -1621,7 +1621,7 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
     DEBIAN_REF=${BO_NEW%% *} CLAUDE_VERSION=2.1.400 INSTALL_SH_URL=https://claude.ai/install.sh INSTALL_SH_SHA256=0123
     CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=60 build_flags=() tmp="" pwork=""
     ctx=$BO/ctx snap=$BO/snapdir; mkdir -p "$snap/plugins"; cp -- "$HERE/../plugins/hello.plugin" "$snap/plugins/"
-    base_only=$bo plugins_only=0 RP_FAIL="" BO_BASE_ID=$BOIDB base_prev_id=$BOIDB
+    base_only=$bo plugins_only=0 RP_FAIL="" BO_BASE_ID=$BOIDB base_prev_id=$BOIDB BO_IMAGES=""
     for a in "$@"; do declare "$a"; done
     PROJECTS=(alpha beta); PROJ_PLUGINS=([alpha]=hello [beta]=hello)
     load hello "$snap/plugins/hello.plugin"
@@ -1638,6 +1638,8 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
       if [[ "$1 $2 $3 $4 $5 $6" == "podman image inspect --format {{.Id}} $IMAGE" ]]; then
         [[ -v BO_BASE_ID ]] || return 125; printf '%s\n' "$BO_BASE_ID"; return 0
       fi
+      # stale_images_notice's listing (BO-3): BO_IMAGES ('ID repository' lines, printf %b)
+      if [[ "$*" == *" podman images --no-trunc --format {{.ID}} {{.Repository}}" ]]; then printf '%b' "${BO_IMAGES-}"; fi
       return 0
     }
     source "$BO/step7.sh" ) >"$BO/out" 2>&1
@@ -1649,7 +1651,8 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
 only_pins_inspects() {
   ! grep -vxF -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID1" \
               -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID2" \
-              -e "podman image inspect --format {{.Id}} localhost/claude-box" "$BO/trace" | grep -q .
+              -e "podman image inspect --format {{.Id}} localhost/claude-box" \
+              -e "timeout --kill-after=5 30 podman images --no-trunc --format {{.ID}} {{.Repository}}" "$BO/trace" | grep -q .
 }
 npins() { grep -cF 'podman image inspect --format {{index .Labels "claude-box.pins"}} ' "$BO/trace"; }
 unchanged() { cmp -s "$BO/conf.before" "$BO/conf.after" && [[ -s $BO/conf.before ]]; }
@@ -1691,6 +1694,17 @@ check "base-only: the base image's ID is read before the go-live (outside step 7
    l1=\$(grep -nxF 'as_claude podman tag \"\$IMAGE:new\" \"\$IMAGE\"' '$SETUP' | cut -d: -f1); \
    l2=\$(grep -n '^# STEP 7 – plugin images' '$SETUP' | cut -d: -f1); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 )) && grep -qF '[[ -n \$base_id && \$base_id == \"\$prev\" ]]' '$S7'"
+# BO-3 F.2: the read-only stale_images_notice runs under --base-only (the base image and the
+# project-images entries are kept out of it); stale_build_containers (podman ps, rm) does not
+BOIDD=$(printf 'd%.0s' {1..64}) BOIDE=$(printf 'e%.0s' {1..64})
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" \
+  "BO_IMAGES=$BOID1 localhost/claude-box-p-aa:alpha\nsha256:$BOIDB localhost/claude-box\n$BOIDD <none>\nsha256:$BOIDE localhost/claude-box-p-aa:gone\n$BOID2 localhost/claude-box-p-bb:beta\n"
+check "base-only step 7 (F.2): stale images listed – not the base image, not the project-images entries" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"7 · notice: 2 image(s) in no project's entry\" && grep -qxF \"    $BOIDD\" '$BO/out' \
+   && grep -qxF \"    $BOIDE\" '$BO/out' && ! grep -qxF \"    $BOIDB\" '$BO/out' && ! grep -qxF \"    $BOID1\" '$BO/out' \
+   && has '$BO/out' 'remove one with: sudo -u claude podman rmi <ID>' && [[ \$(tail -1 '$BO/out') == 'Start with: claude-box-start' ]]"
+check "base-only step 7 (F.2): only read-only podman calls – no 'ps -a --external', no rm/rmi" "$BO/trace" eval \
+  "only_pins_inspects && grep -qF ' podman images --no-trunc ' '$BO/trace' && ! grep -qE ' podman (ps|rm|rmi|untag) ' '$BO/trace' && unchanged"
 s7 1 "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7: an image whose label cannot be read counts as old pins" "$BO/out" eval \
   "(( rc == 0 )) && grep -qxF \"    alpha (${BOID1:0:12}, no pins label readable – image missing?)\" '$BO/out' \
@@ -1701,7 +1715,7 @@ check "base-only step 7: an empty or '<no value>' label counts as old pins (as i
 s7 1 RP_FAIL=1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7: a project-images failing root_policy is reported, not read, no abort" "$BO/out" eval \
   "(( rc == 0 )) && has '$BO/out' 'is not a root-owned file nobody else can write – not read, pins not compared' \
-   && [[ ! -s '$BO/trace' ]] && unchanged"
+   && only_pins_inspects && [[ \$(npins) == 0 ]] && ! grep -qF ' podman images ' '$BO/trace' && unchanged"
 s7nf() {  # step 7 without a project-images file
   s7 1 "BOP_${BOID1:0:12}=$BO_NEW"   # (fills conf; then rerun with the file removed)
   rm -f -- "$BO/conf/project-images"
@@ -1710,14 +1724,23 @@ s7nf() {  # step 7 without a project-images file
   ( T; set -e; export TMPDIR=$BO/tmpd
     CONF=$BO/conf PROJECT_IMAGES=$BO/conf/project-images PROJECT_MANIFESTS=$BO/conf/project-manifests
     DEBIAN_REF=x CLAUDE_VERSION=1 INSTALL_SH_URL=u INSTALL_SH_SHA256=s base_only=1 plugins_only=0
-    root_policy() { return 0; }; as_claude() { printf '%s\n' "$*" >>"$BO/trace"; return 0; }
+    IMAGE=localhost/claude-box U=claude CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5
+    root_policy() { return 0; }
+    as_claude() {
+      printf '%s\n' "$*" >>"$BO/trace"
+      if [[ "$*" == *" podman images --no-trunc --format {{.ID}} {{.Repository}}" ]]; then printf '%s localhost/claude-box-p-x:old\n' "$BOID1"; fi
+      return 0
+    }
     source "$BO/step7.sh" ) >"$BO/out" 2>&1
   rc=$?
   ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.after"
 }
 s7nf
-check "base-only step 7: no project-images -> 'none', no podman call, nothing written" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins: none (no ' && [[ ! -s '$BO/trace' && ! -e '$BO/conf/project-images' ]] && unchanged"
+check "base-only step 7: no project-images -> 'none', only read-only podman calls, nothing written" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins: none (no ' && [[ ! -e '$BO/conf/project-images' ]] \
+   && only_pins_inspects && [[ \$(npins) == 0 ]] && unchanged"
+check "base-only step 7 (BO-3 F.2): no project-images -> stale_images_notice still runs" "$BO/out" eval \
+  "has '$BO/out' \"7 · notice: 1 image(s) in no project's entry\" && grep -qxF \"    $BOID1\" '$BO/out'"
 # control: the same harness without --base-only runs step 7 (podman calls beyond the pins label)
 s7 0 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only control: without --base-only the harness reaches step 7's podman calls (incl. a build)" "$BO/trace" eval \

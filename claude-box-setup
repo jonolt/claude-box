@@ -2365,6 +2365,19 @@ pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
 # image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). Used by
 # --plugins-only (the base image) and --base-only (the plugin images), each compared with pins_str.
 image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
+# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
+# entry and not the base image: listed with the rmi command, never removed automatically (after a
+# kill -9 or power loss the previous run's sys/bodies images stay like this)
+stale_images_notice() {
+  local -a ids=()
+  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
+                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
+  (( ${#ids[@]} )) || return 0
+  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
+  list_capped "${ids[@]}" | sed 's/^/    /'
+  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+  return 0
+}
 # base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
 # removed, nothing is written. It only reads $PROJECT_IMAGES (setup writes only mapped projects into
 # it; start runs exactly those in their plugin image) and compares each image's label with pins_str,
@@ -2376,8 +2389,13 @@ base_only_step7() {
   local -a stale=() ok=()
   echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
        "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
+  # the live base image (as in a full run's step 7): compared with base_prev_id below, and kept out
+  # of stale_images_notice (read-only; stale_build_containers is skipped – it removes containers)
+  base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
+  [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
   if [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES ]]; then
     echo "7 · plugin images with old pins: none (no $PROJECT_IMAGES – no project runs in a plugin image)"
+    stale_images_notice
     return 0
   fi
   if ! root_policy f "$PROJECT_IMAGES"; then
@@ -2410,8 +2428,6 @@ base_only_step7() {
   # image's files (Containerfile, managed-settings.json, box-entry), and start checks only the pins.
   # The ✓ line only if this run left the base image's ID as it was (every layer from the cache);
   # otherwise – or if either ID cannot be read – the projects are named with the rebuild.
-  base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
-  [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
   local prev=${base_prev_id-}
   [[ $prev =~ ^[0-9a-f]{64}$ ]] || prev=""
   if (( ${#ok[@]} )); then
@@ -2430,6 +2446,8 @@ base_only_step7() {
       echo "    (managed settings, box-entry, packages) – rebuild: sudo claude-box-setup --plugins-only"
     fi
   fi
+  # (not after a $PROJECT_IMAGES that was not read: every plugin image would look unkept)
+  stale_images_notice
   return 0
 }
 if (( base_only )); then
@@ -2605,19 +2623,6 @@ plugin_go_live() {
       parents_unknown "$old"
     fi
   fi
-  return 0
-}
-# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
-# entry and not the base image: listed with the rmi command, never removed automatically (after a
-# kill -9 or power loss the previous run's sys/bodies images stay like this)
-stale_images_notice() {
-  local -a ids=()
-  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
-                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
-  (( ${#ids[@]} )) || return 0
-  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
-  list_capped "${ids[@]}" | sed 's/^/    /'
-  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
   return 0
 }
 base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
