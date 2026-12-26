@@ -1778,7 +1778,17 @@ as_claude podman network exists "$NET" \
 echo "6 ✓ network '$NET' ($NET_SUBNET, internal, without DNS), proxy DNS: $dns, settings in $CONF/"
 # Image plugins (step 7): the folder for the plugin files and an empty mapping to fill in
 install -d -m 755 -o root -g root "$PLUGIN_DIR"
+# --base-only does not create the template when plugin images exist ($PROJECT_IMAGES or
+# $PROJECT_MANIFESTS/): an EMPTY mapping would unmap every project in the next full or
+# --plugins-only run; base_only_step7 prints the notice instead
+plugins_template=0
 if [[ ! -e $PROJECT_PLUGINS ]]; then
+  plugins_template=1
+  if (( base_only )) && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    plugins_template=0
+  fi
+fi
+if (( plugins_template )); then
   cat > "$PROJECT_PLUGINS" <<'EOF'
 # Image plugins per project (claude-box-setup step 7). One line per project:
 #   project: plugin plugin …
@@ -2389,6 +2399,13 @@ base_only_step7() {
   local -a stale=() ok=()
   echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
        "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
+  # the missing mapping that step 6 did not replace with the empty template (plugins_template)
+  if [[ ! -e $PROJECT_PLUGINS ]] && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
+    echo "    or $PROJECT_MANIFESTS/); put it back from your reviewed copy. Otherwise the next full or --plugins-only"
+    echo "    run unmaps nothing but writes the empty template, and the run after it unmaps EVERY project"
+    echo "    (and removes their plugin images)"
+  fi
   # the live base image (as in a full run's step 7): compared with base_prev_id below, and kept out
   # of stale_images_notice (read-only; stale_build_containers is skipped – it removes containers)
   base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""

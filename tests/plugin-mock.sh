@@ -1597,6 +1597,33 @@ sn 0
 check "base-only control: without --base-only the same line aborts before step 1" "$BO/out" eval \
   "(( rc == 1 )) && has '$BO/out' \"not 'project: plugin …'\" && ! grep -q '^SNAP-DONE' '$BO/out'"
 
+# BO-3 F.3: step 6's project-plugins template – under --base-only not created when plugin images
+# exist (project-images or project-manifests/); otherwise as before (cut out of setup as committed)
+awk '/^# Image plugins \(step 7\): the folder for the plugin files/ { on = 1 } /^# STEP 6b/ { exit } on { print }' \
+  "$SETUP" >"$BO/tpl.sh"
+check "base-only: setup block 'tpl' (project-plugins template) cut out" - eval "test -s '$BO/tpl.sh' && grep -qF 'cat > \"\$PROJECT_PLUGINS\"' '$BO/tpl.sh'"
+tpl() {  # tpl BASE_ONLY images|manifests|none|mapping – prints 'created' / 'absent' / 'kept'
+  rm -rf -- "$BO/tc"; mkdir -p "$BO/tc"
+  case $2 in
+    images) printf 'alpha: %s\n' "$(printf '1%.0s' {1..64})" >"$BO/tc/project-images" ;;
+    manifests) mkdir "$BO/tc/project-manifests" ;;
+    mapping) printf 'alpha: hello\n' >"$BO/tc/project-plugins"; printf 'alpha: %s\n' "$(printf '1%.0s' {1..64})" >"$BO/tc/project-images" ;;
+  esac
+  ( set -e; install() { :; }; chown() { :; }
+    PLUGIN_DIR=$BO/tc/plugins PROJECT_PLUGINS=$BO/tc/project-plugins PROJECT_IMAGES=$BO/tc/project-images
+    PROJECT_MANIFESTS=$BO/tc/project-manifests base_only=$1
+    source "$BO/tpl.sh"
+    if [[ ! -e $PROJECT_PLUGINS ]]; then echo absent
+    elif grep -qx 'alpha: hello' "$PROJECT_PLUGINS"; then echo kept
+    elif grep -qF '# Image plugins per project (claude-box-setup step 7)' "$PROJECT_PLUGINS"; then echo created
+    else echo other; fi ) 2>&1
+}
+check "base-only (F.3): project-images present, project-plugins missing -> no template" - eval "[[ \$(tpl 1 images) == absent ]]"
+check "base-only (F.3): project-manifests/ present, project-plugins missing -> no template" - eval "[[ \$(tpl 1 manifests) == absent ]]"
+check "base-only (F.3) control: no plugin images -> the template is created as before" - eval "[[ \$(tpl 1 none) == created ]]"
+check "base-only (F.3) control: full run with project-images present -> the template is created (unchanged)" - eval "[[ \$(tpl 0 images) == created ]]"
+check "base-only (F.3) control: an existing project-plugins is kept (both modes)" - eval "[[ \$(tpl 1 mapping) == kept && \$(tpl 0 mapping) == kept ]]"
+
 # step 7: a stub as_claude answers the pins label per image ID from BOP_<12-hex prefix> (unset =
 # inspect fails) and logs every call; root_policy, install, getent and df are stubbed.
 # BOID1/BOID2 = images of the mapped projects alpha and beta.
@@ -1611,6 +1638,7 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
   printf 'image: %s (x)\n' "$BOID1" >"$BO/conf/project-manifests/alpha"
   printf 'image: %s (x)\n' "$BOID2" >"$BO/conf/project-manifests/beta"
   printf 'alpha: hello\nbeta: hello\n' >"$BO/conf/project-plugins"
+  [[ " $* " != *" BO_RM_PP=1 "* ]] || rm -f -- "$BO/conf/project-plugins"   # BO-3 F.3
   printf 'claude binary: 2.1.400 sha256 %s\n' "$(printf 'f%.0s' {1..64})" >"$BO/conf/build-manifest"
   cp -- "$TMP/Containerfile.base" "$BO/ctx/Containerfile"; echo '{}' >"$BO/ctx/managed-settings.json"
   ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.before"
@@ -1694,6 +1722,16 @@ check "base-only: the base image's ID is read before the go-live (outside step 7
    l1=\$(grep -nxF 'as_claude podman tag \"\$IMAGE:new\" \"\$IMAGE\"' '$SETUP' | cut -d: -f1); \
    l2=\$(grep -n '^# STEP 7 – plugin images' '$SETUP' | cut -d: -f1); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 )) && grep -qF '[[ -n \$base_id && \$base_id == \"\$prev\" ]]' '$S7'"
+# BO-3 F.3: step 7 under --base-only names a missing project-plugins once (plugin images exist)
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_RM_PP=1
+check "base-only step 7 (F.3): project-plugins missing, plugin images exist -> one notice: put it back" "$BO/out" eval \
+  "(( rc == 0 )) && [[ \$(grep -c 'project-plugins does not exist' '$BO/out') == 1 ]] \
+   && has '$BO/out' 'put it back from your reviewed copy' && has '$BO/out' 'the run after it unmaps EVERY project' \
+   && [[ ! -e '$BO/conf/project-plugins' ]] && only_pins_inspects"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7 (F.3) control: project-plugins present -> no such notice" "$BO/out" eval \
+  "(( rc == 0 )) && ! has '$BO/out' 'does not exist'"
+
 # BO-3 F.2: the read-only stale_images_notice runs under --base-only (the base image and the
 # project-images entries are kept out of it); stale_build_containers (podman ps, rm) does not
 BOIDD=$(printf 'd%.0s' {1..64}) BOIDE=$(printf 'e%.0s' {1..64})
@@ -1724,7 +1762,7 @@ s7nf() {  # step 7 without a project-images file
   ( T; set -e; export TMPDIR=$BO/tmpd
     CONF=$BO/conf PROJECT_IMAGES=$BO/conf/project-images PROJECT_MANIFESTS=$BO/conf/project-manifests
     DEBIAN_REF=x CLAUDE_VERSION=1 INSTALL_SH_URL=u INSTALL_SH_SHA256=s base_only=1 plugins_only=0
-    IMAGE=localhost/claude-box U=claude CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5
+    IMAGE=localhost/claude-box U=claude CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 PROJECT_PLUGINS=$BO/conf/project-plugins
     root_policy() { return 0; }
     as_claude() {
       printf '%s\n' "$*" >>"$BO/trace"
