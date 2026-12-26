@@ -226,27 +226,29 @@ install it only from your reviewed copy.
 
 **Base only, or plugins only.** `sudo claude-box-setup --plugins-only` builds only the plugin
 images (step 7); the proxy and base image stay as they are (it aborts if the base image was built
-with other pins than the script's). `sudo claude-box-setup --base-only` is the mirror: steps 1–6 and
+with other pins or other input files than the script's – its `claude-box.base-inputs` label, see
+T7b). `sudo claude-box-setup --base-only` is the mirror: steps 1–6 and
 the proxy and base image, **without step 7** – no plugin image is built, verified or removed,
 `project-images` and `project-manifests/` stay as they are, and `project-plugins` and the plugin
 files are not even read (a broken plugin does not block a base rebuild; start and the next run
 without `--base-only` check them as usual). The two options exclude each other (setup aborts before
 it changes anything). Consequence of `--base-only` with a **pin bump** (Debian base, Claude Code,
-installer): every plugin image still carries the old `claude-box.pins` label, and start **refuses**
-it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7 therefore compares
-each `project-images` entry's label with the live base image's label – what start compares; a base
-label other than the script's pins is a loud warning – and lists the projects with old pins and that
-fix, or says `none` (the lists are `project-images` entries: start also needs a project's line in
-`project-plugins`; if that file is missing while plugin images exist, setup does not create the
-empty template – in no mode – but says to put it back). Equal pins are not
-"up to date": a plugin image is built from the Debian base with the base image's files, and start
-checks only the pins. So setup also compares the base image's ID before and after the go-live:
-unchanged (every layer from the cache), the projects with equal pins are named as still usable
-"as far as this run can tell" (an earlier `--base-only` run may have changed the base – if unsure,
-`sudo claude-box-setup --plugins-only`);
-changed (a new Containerfile, managed settings, `box-entry`, the `--update` package refresh) or
-unreadable, they are listed with `!` – start still runs them, but they keep the previous base's
-files until `sudo claude-box-setup --plugins-only` rebuilds them.
+installer) or a **changed base file** (the base Containerfile, `managed-settings.json`, `box-entry`):
+every plugin image still carries the old `claude-box.pins` or `claude-box.base-inputs` label, and
+start **refuses** it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7
+therefore compares each `project-images` entry's two labels with the live base image's labels – what
+start compares (pins first); a base label other than this run's is a loud warning – and lists the
+projects with old pins or base inputs and that fix, or says `none`
+(the lists are `project-images` entries: start also needs a project's line in `project-plugins`;
+if that file is missing while plugin images exist, setup does not create the
+empty template – in no mode – but says to put it back). The labels stay with the images, so this
+holds across runs: a later cached `--base-only` run lists those projects again. What the labels do not see is what a build downloads – packages
+(the `--update` refresh) and the Claude installer's payload. So setup still compares the base
+image's ID before and after the go-live: with equal labels and an unchanged ID the projects are
+named with `✓` (start runs them; packages are not compared – after a `--base-only --update` run,
+`sudo claude-box-setup --plugins-only`); with a changed (the `--update` refresh, a rebuild without
+cache) or unreadable ID they are listed with `!` – start runs them with the packages of their own
+last build until `sudo claude-box-setup --plugins-only` rebuilds them.
 
 `sudo claude-box-setup [--plugins-only]` (not `--base-only`) reads the mapping and the files once
 before it changes anything, then builds three images per project:
@@ -304,7 +306,8 @@ the `@path` folders of two plugins on the line. **Wrapper rule:** a plugin expos
 in `@path` (small wrapper scripts in `/opt/<name>/bin`, e.g. `west-ncs`, `idf`) – never `git`,
 `python3`, `cmake` or `claude`, and never a name another plugin exposes. A name the system does not
 have yet (e.g. `cmake` without the `cmake` package) is not caught by the system check – it is still
-against the rule. Then the image's `claude --version` (time-limited) and every plugin's `verify`
+against the rule. Then the image's `claude --version` (time-limited; a run that fails is reported with podman
+run's exit code and podman's message, a different version as such) and every plugin's `verify`
 run, and only then is the image ID
 recorded in `/etc/claude-box/project-images`, with a build record in
 `/etc/claude-box/project-manifests/` (incl. the IDs of its sys and bodies images). When a project
@@ -313,7 +316,10 @@ name is removed, its image and its sys/bodies images are removed unless still us
 is archived to `/etc/claude-box/project-manifests/.unmapped/<project>.<UTC time>` (out of the
 download baseline). If the tag cannot be removed or podman refuses to remove the image, the
 record stays (the image ID is printed) and the next run tries again. A missing
-`/etc/claude-box/project-plugins` unmaps nothing (a notice); to unmap every project, leave it empty.
+`/etc/claude-box/project-plugins` unmaps nothing (step 7 says `no mapping file`, then a notice);
+to unmap every project, leave it empty. A full or `--plugins-only` run checks
+`/etc/claude-box/project-images` (root's, not a symlink) before step 1, together with the mapping:
+a bad one aborts before anything changes (`--base-only` only reports it, in step 7).
 Setup writes the empty template of that file only on a first install: while `project-images` or
 `project-manifests/` exists, no run (full, `--plugins-only` or `--base-only`) creates it, so a
 missing file keeps unmapping nothing until you put it back from your reviewed copy – or create
@@ -384,8 +390,9 @@ packages are trusted like the base image's.
 - a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
   setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops
   the entry once every mapped project builds (setup stops at the first one that fails – fix it or
-  remove its line first). A missing `project-plugins` unmaps nothing (setup does not recreate it
-  while plugin images exist): put it back without that project's line. An empty file unmaps every
+  remove its line first). If `project-plugins` is missing altogether, start says so first: a
+  missing file unmaps nothing (setup does not recreate it while plugin images exist, and a setup
+  run would not drop the entry) – put it back from your reviewed copy. An empty file unmaps every
   project, and setup then removes all plugin images not in use (mapping them again means full
   rebuilds);
 - the project's build record `project-manifests/<p>` (written by setup with the entry) must have a
@@ -406,6 +413,16 @@ packages are trusted like the base image's.
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
   pin bump, e.g. after `--base-only`, which lists these projects) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
   another mapped project, this one was not rebuilt: fix or unmap that one first);
+- then the same for the `claude-box.base-inputs` label: setup sets it on the base image and on
+  every plugin image to the sha256 of the base build's input files that a plugin image takes too
+  (the base Containerfile – the plugin images' Containerfiles are cut from it –, `managed-settings.json`
+  and `box-entry`; not the pins, which have their own label). A plugin image with another value –
+  the base changed without a pin bump, e.g. after `--base-only` – is **refused** with the same fix.
+  So is one **without** the label (built by a setup older than it): fail closed. After installing
+  this version, the first full `sudo claude-box-setup` rebuilds every plugin project anyway (its
+  Containerfile changed); only a `--base-only` run (or none) leaves them refused until
+  `sudo claude-box-setup --plugins-only`. A base image without the label is refused too (fix: a full
+  `sudo claude-box-setup`), and `--plugins-only` aborts on one;
 - a project in neither file, and a session without a project, run the base image;
 - start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
   facts name it.
@@ -467,14 +484,17 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   heuristic; the scan time of the mounted-image checks on multi-GB toolchain trees is unmeasured
   (`FACTS_TIMEOUT`); Ctrl-C during a verify run; whether projects share `claude-box-home`;
   start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
-- T7b freshness: the `claude-box.pins` label is the only check that a plugin image matches the
-  base. A base change without a pin bump (Containerfile, managed settings, `box-entry`, the package
-  refresh of `--update`) is not detected by start for a project whose rebuild failed or that was not
-  rebuilt – it keeps running its last verified image. Under `--base-only` this is the routine path:
-  setup flags those projects with `!` when the run changed the base image's ID, but only for this
-  run – a later `--base-only` run that changes nothing names them as usable again, but only
-  "as far as this run can tell" (no record holds the base a plugin image was built on). If an
-  earlier `--base-only` run may have changed the base: `sudo claude-box-setup --plugins-only`.
+- T7b freshness: start compares two labels of a plugin image with the base image's –
+  `claude-box.pins` (the pins) and `claude-box.base-inputs` (the base build's input files: the base
+  Containerfile, `managed-settings.json`, `box-entry`) – so a base change without a pin bump is
+  refused across runs too. NOT covered: what the builds download – packages (the `--update`
+  refresh; a plugin image's packages come from its own sys build) and the Claude installer's
+  payload (its bytes are checked against the base build's) –, file modes in the build context, and
+  anything outside it (podman's own version, the build flags). Under `--base-only`, setup flags
+  equal-label projects with `!` only when that run changed the base image's ID (`--update`, a
+  rebuild without cache); a later cached run names them `✓` again. If an earlier `--base-only
+  --update` run refreshed the base's packages: `sudo claude-box-setup --plugins-only`. The label
+  hash is computed by setup from the files it writes; it is not measured on a host yet.
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.
@@ -495,8 +515,10 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   not know the old image's parents (bodies, sys) – remove them by hand (`sudo -u claude podman images -a`).
 - T7b label rendering: inspected by name, base image, Podman 5.7.0 (2026-12-22): a missing label
   reads as empty and `.Labels` equals `.Config.Labels`. Not checked: inspect by 64-hex ID (what
-  start does) and a plugin image. Start also treats `<no value>` as missing, in case another
-  podman version renders a missing label so.
+  start does), a plugin image, and the `claude-box.base-inputs` label (a build-arg `LABEL` at the
+  end of the Containerfile – that podman sets it from `--build-arg BASE_INPUTS` is unmeasured; setup
+  reads it back from each new image and aborts if it is not this run's). Start also treats
+  `<no value>` as missing, in case another podman version renders a missing label so.
 
 
 ## Reviewing this repo

@@ -1922,9 +1922,25 @@ check "base-only step 7 (BO-7 item 2): labels equal, base ID unchanged -> '✓' 
   "(( rc == 0 )) && grep -qxF '7 ✓ pins and base inputs equal for: alpha beta – start runs these plugin images; they have this base'\\''s' '$BO/out' \
    && has '$BO/out' 'Not compared: packages' && has '$BO/out' 'after a --base-only --update run: sudo claude-box-setup --plugins-only' \
    && ! has '$BO/out' 'as far as this run can tell' && ! has '$BO/out' 'WARNING'"
-check "base-only: README – the '✓' is only as far as this run can tell, names --plugins-only (BO-4 F.1)" - eval \
-  "[[ \$(grep -cF 'as far as this run can tell' '$HERE/../README.md') -ge 2 ]] \
-   && grep -qF '\`--base-only\` run may have changed the base: \`sudo claude-box-setup --plugins-only\`' '$HERE/../README.md'"
+check "README (BO-7 item 4): --base-only – two labels, pins first, across runs; the ID comparison only for packages" - eval \
+  "grep -qF 'therefore compares each \`project-images\` entry'\''s two labels with the live base image'\''s labels – what' '$HERE/../README.md' \
+   && grep -qF 'empty template – in no mode – but says to put it back). The labels stay with the images, so this' '$HERE/../README.md' \
+   && grep -qF 'holds across runs: a later cached \`--base-only\` run lists those projects again.' '$HERE/../README.md' \
+   && grep -qF '(the \`--update\` refresh) and the Claude installer'\''s payload. So setup still compares the base' '$HERE/../README.md' \
+   && ! grep -qF 'as far as this run can tell' '$HERE/../README.md'"
+check "README (BO-7 item 4): T7b – the base-inputs label, refused without it (fail closed), the fix, what a first full run does" - eval \
+  "grep -qF -- '- then the same for the \`claude-box.base-inputs\` label: setup sets it on the base image and on' '$HERE/../README.md' \
+   && grep -qF 'So is one **without** the label (built by a setup older than it): fail closed.' '$HERE/../README.md' \
+   && grep -qF 'this version, the first full \`sudo claude-box-setup\` rebuilds every plugin project anyway' '$HERE/../README.md' \
+   && grep -qF 'with other pins or other input files than the script'\''s' '$HERE/../README.md'"
+check "README (BO-7 item 4): T7b freshness names what the labels do NOT cover" - eval \
+  "grep -qF 'refused across runs too. NOT covered: what the builds download – packages (the \`--update\`' '$HERE/../README.md' \
+   && grep -qF 'that podman sets it from \`--build-arg BASE_INPUTS\` is unmeasured' '$HERE/../README.md'"
+check "README (BO-7 item 4): items 1 and 3 – project-images before step 1, 'no mapping file', start's missing-file text, the version-run failure" - eval \
+  "grep -qF 'step 7 says \`no mapping file\`, then a notice' '$HERE/../README.md' \
+   && grep -qF 'a bad one aborts before anything changes (\`--base-only\` only reports it, in step 7).' '$HERE/../README.md' \
+   && grep -qF 'If \`project-plugins\` is missing altogether, start says so first' '$HERE/../README.md' \
+   && grep -qF 'a run that fails is reported with podman' '$HERE/../README.md'"
 # BO-3 F.1, kept by BO-7 item 2 for what the labels do not see (packages: --update, a rebuild without
 # cache): labels equal but the base image's ID changed in this run (or cannot be read) -> '!' + rebuild
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
@@ -2109,15 +2125,15 @@ check "base-only: --plugins-only and --base-only share one pins reader (image_pi
 check "base-only: README documents --base-only and the stale-pins fix" - eval \
   "grep -qF 'sudo claude-box-setup --base-only' '$HERE/../README.md' && grep -qF 'until \`sudo claude-box-setup --plugins-only\` rebuilds it' '$HERE/../README.md'"
 check "base-only: README – compared with the base image's label (F.5), lists are project-images entries (F.4), no template (F.3)" - eval \
-  "grep -qF 'label with the live base image'\''s label – what start compares' '$HERE/../README.md' \
+  "grep -qF 'two labels with the live base image'\''s labels – what' '$HERE/../README.md' \
    && grep -qF 'the lists are \`project-images\` entries' '$HERE/../README.md' && grep -qF 'does not create' '$HERE/../README.md'"
 check "README (BO-5 item 2): the empty template only on a first install, in no mode while plugin images exist" - eval \
   "grep -qF 'Setup writes the empty template of that file only on a first install' '$HERE/../README.md' \
    && grep -qF 'empty template – in no mode – but says to put it back' '$HERE/../README.md' \
    && grep -qF '(setup does not recreate it' '$HERE/../README.md'"
-check "base-only: README – equal pins with a changed base ID are flagged; T7b freshness names --base-only as routine" - eval \
-  "grep -qF 'compares the base image'\''s ID before and after the go-live' '$HERE/../README.md' \
-   && grep -qF 'Under \`--base-only\` this is the routine path' '$HERE/../README.md'"
+check "base-only: README – equal labels with a changed base ID are flagged; T7b freshness names --base-only" - eval \
+  "grep -qF 'image'\''s ID before and after the go-live' '$HERE/../README.md' \
+   && grep -qF 'equal-label projects with \`!\` only when that run changed the base image'\''s ID' '$HERE/../README.md'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"
