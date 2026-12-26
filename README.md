@@ -224,8 +224,23 @@ host network (like `apt-get` in the base build), and its `@apt` packages are ins
 base image's. Review a plugin file and what it downloads as you would review root code, and
 install it only from your reviewed copy.
 
-`sudo claude-box-setup [--plugins-only]` reads the mapping and the files once before it changes
-anything, then builds three images per project:
+**Base only, or plugins only.** `sudo claude-box-setup --plugins-only` builds only the plugin
+images (step 7); the proxy and base image stay as they are (it aborts if the base image was built
+with other pins than the script's). `sudo claude-box-setup --base-only` is the mirror: steps 1–6 and
+the proxy and base image, **without step 7** – no plugin image is built, verified or removed,
+`project-images` and `project-manifests/` stay as they are, and `project-plugins` and the plugin
+files are not even read (a broken plugin does not block a base rebuild; start and the next run
+without `--base-only` check them as usual). The two options exclude each other (setup aborts before
+it changes anything). Consequence of `--base-only` with a **pin bump** (Debian base, Claude Code,
+installer): every plugin image still carries the old `claude-box.pins` label, and start **refuses**
+it (T7b, below) until `sudo claude-box-setup --plugins-only` rebuilds it. Step 7 therefore compares
+each `project-images` entry's label with the new pins (the comparison `--plugins-only` uses for the
+base image) and lists the projects with old pins and that fix, or says `none`; projects whose pins
+did not change are named as still usable – they keep their image, without this run's other base
+changes (Containerfile, `--update` packages) until a `--plugins-only` run.
+
+`sudo claude-box-setup [--plugins-only]` (not `--base-only`) reads the mapping and the files once
+before it changes anything, then builds three images per project:
 
 1. **sys** – the base image's lines up to the Claude Code install, plus one `apt-get install`
    layer per plugin with `@apt`;
@@ -375,7 +390,7 @@ packages are trusted like the base image's.
   the same version from your reviewed copy;
 - the recorded ID must still exist (`podman image inspect` returns exactly that ID), else abort;
 - a plugin image whose `claude-box.pins` label differs from the base image's (not rebuilt since a
-  pin bump) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
+  pin bump, e.g. after `--base-only`, which lists these projects) is **refused** – run `sudo claude-box-setup --plugins-only` (if a setup run stopped at
   another mapped project, this one was not rebuilt: fix or unmap that one first);
 - a project in neither file, and a session without a project, run the base image;
 - start prints `Image: <id> (plugin image of project <p>, verified by setup)`, and the session
@@ -440,8 +455,8 @@ cause of the 139 crashes. With `--init` a process killed by SIGSEGV still ends w
   start-side checks of T7b on a host; podman's tag move and `untag` without names are unmeasured.
 - T7b freshness: the `claude-box.pins` label is the only check that a plugin image matches the
   base. A base change without a pin bump (Containerfile, managed settings, `box-entry`, the package
-  refresh of `--update`) is not detected for a project whose rebuild failed – it keeps running its
-  last verified image.
+  refresh of `--update`) is not detected for a project whose rebuild failed or that was not rebuilt
+  (`--base-only`) – it keeps running its last verified image.
 - T7b after a pin bump: one failing plugin project aborts step 7, so projects after it keep their
   old-pin images, which start refuses; `--plugins-only` hits the same failure first. Remedy: fix or
   unmap the failing project, then run setup again.
