@@ -314,6 +314,9 @@ base_ok() {  # base_ok IMAGE REF
 # Read from a built image: its ID; a command run in it without network
 # (in_image [--timeout SECONDS] IMAGE ENTRYPOINT ARG…: podman run's own time limit)
 inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
+# image_base_inputs IMAGE – its claude-box.base-inputs label (base_inputs_hash; fails if podman cannot
+# read it; a missing label is "" or '<no value>' – callers treat both as missing)
+image_base_inputs() { as_claude podman image inspect --format '{{index .Labels "claude-box.base-inputs"}}' "$1" 2>/dev/null; }
 in_image() {
   local -a to=()
   if [[ $1 == --timeout ]]; then to=(--timeout "$2"); shift 2; fi
@@ -680,6 +683,24 @@ plugin_input_hash() {  # plugin_input_hash DIR PINS
   h=$(printf '%s\n%s\n' "$sums" "$pins" | sha256sum) || return 1
   h=${h:0:16}
   [[ $h =~ ^[0-9a-f]{16}$ ]] || return 1
+  echo "$h"
+}
+
+# base_inputs_hash DIR – the base image's build inputs that every plugin image takes too: every file
+# of the base build context DIR (path + sha256: the Containerfile – the plugin images' sys and final
+# Containerfiles are cut from it –, managed-settings.json and box-entry, which the final image
+# COPYs). NOT in it: the pins (build args – the claude-box.pins label holds them), file modes (set by
+# setup's chmod lines), and what the builds download (apt packages, the Claude installer's payload).
+# The value of the claude-box.base-inputs label (base image and every plugin final image). Fails –
+# instead of hashing a partial input – if any part fails. Prints 64 hex characters.
+base_inputs_hash() {  # base_inputs_hash DIR
+  local d=$1 sums h
+  local -; set -o pipefail
+  sums=$(cd -- "$d" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum --) || return 1
+  [[ -n $sums ]] || return 1
+  h=$(printf 'claude-box base inputs v1\n%s\n' "$sums" | sha256sum) || return 1
+  h=${h%% *}
+  [[ $h =~ ^[0-9a-f]{64}$ ]] || return 1
   echo "$h"
 }
 
@@ -2243,6 +2264,12 @@ CMD ["/usr/local/bin/claude"]
 # refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
 ARG DEBIAN_REF
 LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
+# The base build's input files that a plugin image takes too (this Containerfile, managed-settings.json,
+# box-entry): sha256 from setup (base_inputs_hash). 'start' (T7b) refuses a plugin image whose label
+# differs from the base image's – a base change without a pin bump, or a plugin image older than this
+# label (rebuild it: sudo claude-box-setup --plugins-only). Declared last: no RUN's cache depends on it.
+ARG BASE_INPUTS
+LABEL claude-box.base-inputs="${BASE_INPUTS}"
 EOF
 cat > "$ctx/managed-settings.json" <<'EOF'
 {
@@ -2286,11 +2313,17 @@ exec "$@"
 EOF
 chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
 chmod 755 "$ctx/box-entry"
+# The claude-box.base-inputs label of this run (base image and, in step 7, every plugin final image);
+# in every mode: --plugins-only compares it with the live base image's label
+base_inputs=$(base_inputs_hash "$ctx") || abort "✗ ABORT: cannot hash the base image's build inputs ($ctx)"
 if (( ! plugins_only )); then   # (not indented: unchanged base build)
 podman_build "$IMAGE:new" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
   --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
-  --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$IMAGE:new" "$ctx"
+  --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" -t "$IMAGE:new" "$ctx"
 base_ok "$IMAGE:new" "$DEBIAN_REF" || abort "✗ ABORT: $IMAGE:new does not sit on the pinned base $DEBIAN_REF – not used"
+nbi=$(image_base_inputs "$IMAGE:new") || nbi=""
+[[ $nbi == "$base_inputs" ]] \
+  || abort "✗ ABORT: $IMAGE:new carries the base-inputs label ${nbi@Q}, not this run's $base_inputs – not used"
 version=$(as_claude podman run --rm --pull=never --network none --entrypoint claude "$IMAGE:new" --version)
 [[ ${version%% *} == "$CLAUDE_VERSION" ]] \
   || abort "✗ ABORT: $IMAGE:new has Claude Code '$version', the pin is $CLAUDE_VERSION – not used"
@@ -2400,13 +2433,13 @@ stale_images_notice() {
 }
 # base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
 # removed, nothing is written. It only reads $PROJECT_IMAGES (setup writes only mapped projects into
-# it; start runs exactly those in their plugin image) and compares each image's label with the live
-# base image's label, as start does (and that one with pins_str, as --plugins-only does): a
-# different (or unreadable) label means start now
-# refuses that project's plugin image until a --plugins-only run rebuilds it. A bad
+# it; start runs exactly those in their plugin image) and compares each image's two labels –
+# claude-box.pins and claude-box.base-inputs – with the live base image's labels, as start does (and
+# those with pins_str and base_inputs, as --plugins-only does): a different (or unreadable) label
+# means start now refuses that project's plugin image until a --plugins-only run rebuilds it. A bad
 # $PROJECT_IMAGES is reported, not an abort: the base image is already in use at this point.
 base_only_step7() {
-  local p ppins
+  local p ppins pbi
   local -a stale=() ok=()
   echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
        "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
@@ -2422,7 +2455,7 @@ base_only_step7() {
   base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
   [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
   if [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES ]]; then
-    echo "7 · plugin images with old pins: none (no $PROJECT_IMAGES – no project runs in a plugin image)"
+    echo "7 · plugin images with old pins or base inputs: none (no $PROJECT_IMAGES – no project runs in a plugin image)"
     stale_images_notice
     return 0
   fi
@@ -2435,11 +2468,11 @@ base_only_step7() {
   read_project_images
   local -a projs=()
   (( ${#proj_image[@]} == 0 )) || mapfile -t projs < <(printf '%s\n' "${!proj_image[@]}" | LC_ALL=C sort)
-  # start (T7b) compares a plugin image's label with the LIVE base image's label, so that is the
-  # reference here; it should equal pins_str (same build args, built and gone live in this run) –
-  # a difference (or no readable label: start then refuses every project) is a loud warning.
-  # '<no value>' counts as missing, as in start.
-  local bpins=""
+  # start (T7b) compares a plugin image's labels with the LIVE base image's labels, so those are the
+  # reference here; they should equal pins_str and base_inputs (same build args, built and gone live
+  # in this run) – a difference (or no readable label: start then refuses every project) is a loud
+  # warning. '<no value>' counts as missing, as in start.
+  local bpins="" bbi=""
   if (( ${#projs[@]} )); then
     bpins=$(image_pins "$IMAGE") || bpins=""
     [[ $bpins != '<no value>' ]] || bpins=""
@@ -2448,48 +2481,62 @@ base_only_step7() {
       echo "    ${pins_str@Q} – start compares the plugin images with the base image's label (used below)"
       [[ -n $bpins ]] || echo "    no readable label: start refuses every project – check: sudo claude-box-setup (a full run)"
     fi
+    bbi=$(image_base_inputs "$IMAGE") || bbi=""
+    [[ $bbi != '<no value>' ]] || bbi=""
+    if [[ $bbi != "$base_inputs" ]]; then
+      echo "7 ! WARNING: the base image $IMAGE carries the base-inputs label ${bbi@Q}, not this run's"
+      echo "    ${base_inputs@Q} – start compares the plugin images with the base image's label (used below)"
+      [[ -n $bbi ]] || echo "    no readable label: start refuses every project – check: sudo claude-box-setup (a full run)"
+    fi
   fi
+  # the same two comparisons as start's plugin_image_use: pins first, then the base inputs
   for p in "${projs[@]}"; do
-    if ppins=$(image_pins "${proj_image[$p]}") && [[ -n $bpins && $ppins == "$bpins" ]]; then
-      ok+=("$p")
-    elif [[ -n $ppins ]]; then
-      stale+=("$p (${proj_image[$p]:0:12}, pins: $ppins)")
-    else
+    ppins=$(image_pins "${proj_image[$p]}") || ppins=""
+    [[ $ppins != '<no value>' ]] || ppins=""
+    pbi=$(image_base_inputs "${proj_image[$p]}") || pbi=""
+    [[ $pbi != '<no value>' ]] || pbi=""
+    if [[ -z $ppins ]]; then
       stale+=("$p (${proj_image[$p]:0:12}, no pins label readable – image missing?)")
+    elif [[ -z $bpins || $ppins != "$bpins" ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, pins: $ppins)")
+    elif [[ -z $bbi || $pbi != "$bbi" ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, base inputs: ${pbi:-none – built before this label})")
+    else
+      ok+=("$p")
     fi
   done
   if (( ${#stale[@]} )); then
-    echo "7 ! plugin images with old pins (${#stale[@]}) – 'claude-box-start <project>' refuses them (T7b) until rebuilt:"
+    echo "7 ! plugin images with old pins or base inputs (${#stale[@]}) – 'claude-box-start <project>' refuses them (T7b) until rebuilt:"
     printf '    %s\n' "${stale[@]}"
     echo "    the base image's pins: ${bpins:-(none readable)}"
+    echo "    the base image's base inputs: ${bbi:-(none readable)}"
     echo "    fix: sudo claude-box-setup --plugins-only"
   else
-    echo "7 · plugin images with old pins: none"
+    echo "7 · plugin images with old pins or base inputs: none"
   fi
-  # Pins equal is not "up to date": a plugin image is built FROM the Debian base with the base
-  # image's files (Containerfile, managed-settings.json, box-entry), and start checks only the pins.
-  # The ✓ line only if this run left the base image's ID as it was (every layer from the cache);
-  # otherwise – or if either ID cannot be read – the projects are named with the rebuild.
+  # Equal labels: the plugin image has the base's pins and input files (Containerfile, managed
+  # settings, box-entry) – across runs, the labels are kept with the images. What the labels do not
+  # see: what a build downloads (apt packages – a plugin image's are from its own sys build –, the
+  # Claude installer's payload). So the base image's ID before and after the go-live is still
+  # compared: changed with equal inputs means other layers – the --update package refresh, or a
+  # rebuild without cache – and the projects are named with the rebuild ('!'); unchanged: '✓'.
   local prev=${base_prev_id-}
   [[ $prev =~ ^[0-9a-f]{64}$ ]] || prev=""
   if (( ${#ok[@]} )); then
     if [[ -n $base_id && $base_id == "$prev" ]]; then
-      # only within this run: an earlier --base-only run may have changed the base (its '!' ignored) –
-      # no record holds the base a plugin image was built on
-      echo "7 ✓ pins unchanged for: ${ok[*]} – these plugin images stay usable as far as this run can tell:"
-      echo "    this run left the base image's ID as it was, but an earlier --base-only run may have changed the"
-      echo "    base; if unsure (and for this run's other base changes – Containerfile, --update packages):"
-      echo "    sudo claude-box-setup --plugins-only"
+      echo "7 ✓ pins and base inputs equal for: ${ok[*]} – start runs these plugin images; they have this base's"
+      echo "    files (Containerfile, managed settings, box-entry). Not compared: packages (a plugin image's are"
+      echo "    from its own last build) – after a --base-only --update run: sudo claude-box-setup --plugins-only"
     else
       if [[ -n $base_id && -n $prev ]]; then
-        echo "7 ! pins unchanged for: ${ok[*]}, but this run changed the base image (${prev:0:12} → ${base_id:0:12}):"
+        echo "7 ! pins and base inputs equal for: ${ok[*]}, but this run changed the base image (${prev:0:12} → ${base_id:0:12}):"
       else
         local b4=${prev:0:12} af=${base_id:0:12}
-        echo "7 ! pins unchanged for: ${ok[*]}, but the base image's ID before or after this run cannot be read" \
+        echo "7 ! pins and base inputs equal for: ${ok[*]}, but the base image's ID before or after this run cannot be read" \
              "(before: ${b4:-none}, after: ${af:-none}):"
       fi
-      echo "    start still runs them (it checks only the pins), but they keep the previous base's files"
-      echo "    (managed settings, box-entry, packages) – rebuild: sudo claude-box-setup --plugins-only"
+      echo "    same input files, other layers (the --update package refresh, or a rebuild without cache) – start"
+      echo "    runs them with the packages of their own last build; to refresh them: sudo claude-box-setup --plugins-only"
     fi
   fi
   # The lists come from $PROJECT_IMAGES, not from the mapping (not read under --base-only)
@@ -2703,6 +2750,13 @@ if (( ${#PROJECTS[@]} )); then
     [[ $bpins == "$pins_str" ]] \
       || abort "7 ✗ ABORT: the base image $IMAGE was built with other pins than this script's" \
                "image: ${bpins@Q}" "pins:  $pins_str" "run setup without --plugins-only"
+    # … and from this script's input files: else the new plugin images' label (base_inputs) would
+    # differ from the base image's, and start would refuse them
+    bbi=$(image_base_inputs "$IMAGE") || bbi=""
+    [[ $bbi == "$base_inputs" ]] \
+      || abort "7 ✗ ABORT: the base image $IMAGE was built from other input files than this script's" \
+               "(Containerfile, managed-settings.json, box-entry – or by a setup older than the base-inputs label)" \
+               "image:  ${bbi@Q}" "script: $base_inputs" "run setup without --plugins-only"
   fi
   ms_sha=$(sha256sum < "$ctx/managed-settings.json") || ms_sha=""
   ms_sha=${ms_sha:0:64}
@@ -2794,11 +2848,16 @@ for proj in "${PROJECTS[@]}"; do
   # 3. final: Claude Code, the fixed rules, the plugins' env last, their @path appended to PATH
   podman_build "$pnew" --pull=never "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
-    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -f "$pbuild/Containerfile.final" -t "$pnew" "$pbuild"
+    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" \
+    -f "$pbuild/Containerfile.final" -t "$pnew" "$pbuild"
   iid=$(inspect_id "$pnew") && [[ $iid =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pnew"
   building_ids=("$iid" "$bod_id" "$sys_id")
   base_ok "$iid" "$DEBIAN_REF" || abort "7 ✗ ABORT: $pnew does not sit on the pinned base $DEBIAN_REF – not used"
   base_ok "$iid" "$bod_id" || abort "7 ✗ ABORT: $pnew does not sit on the checked bodies image ${bod_id:0:12} – not used"
+  # start compares this label with the base image's (T7b): it must be this run's
+  nbi=$(image_base_inputs "$iid") || nbi=""
+  [[ $nbi == "$base_inputs" ]] \
+    || abort "7 ✗ ABORT: $pnew carries the base-inputs label ${nbi@Q}, not this run's $base_inputs – not used"
   # The checks on the mounted image, with host tools (image_facts_sh), validated here as root – before
   # anything of the image runs. facts_iid: an abort meanwhile (Ctrl-C) makes on_exit unmount it.
   FACT_CPATHS=("${BODIES_C_PATHS[@]}")

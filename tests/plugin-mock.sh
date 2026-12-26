@@ -47,6 +47,8 @@ check() { local n=$1 f=$2; shift 2; if "$@"; then pass "$n"; else fail "$n" "${f
 has()   { grep -qF -- "$2" "$1"; }
 # line FILE TEXT – number of the first line that is exactly TEXT (empty if none)
 line()  { grep -nxF -- "$2" "$1" | head -1 | cut -d: -f1; }
+# lineof FILE TEXT – number of the first line that contains TEXT (empty if none)
+lineof() { grep -nF -- "$2" "$1" | head -1 | cut -d: -f1; }
 
 # extract FILE NAME – the same extractor as tests/serial-mock.sh
 extract() {
@@ -89,6 +91,13 @@ awk '/^cat > "\$ctx\/Containerfile" <<.EOF.$/ { on = 1; buf = ""; next }
 if (( ${#missing[@]} )); then
   echo "FAIL extract: not found: ${missing[*]}"; exit 1
 fi
+# BO-7 (base-inputs label): extracted the same way; if missing (an older setup), one FAIL and a stub
+# that fails, so every other case still runs
+for f in base_inputs_hash image_base_inputs; do
+  extract "$SETUP" "$f" >"$TMP/fn"
+  if [[ -s $TMP/fn ]]; then cat "$TMP/fn" >>"$TMP/setup.sh"
+  else echo "FAIL extract (BO-7): setup:$f not found"; nfail=$((nfail + 1)); echo "$f() { return 1; }" >>"$TMP/setup.sh"; fi
+done
 T() { declare -gA PL_VERSION=() PL_DEPENDS=() PL_APT=() PL_ENV=() PL_PATH=() PL_GIT=() PL_WRITES=() PL_SHA=()
       declare -gA FACT_SIZE=() FACT_DL=() PROJ_PLUGINS=() proj_image=(); declare -ga FACT_APT=() FACT_CPATHS=() PROJECTS=()
       PLUGIN_DIR=$TMP/plugins; source "$TMP/setup.sh"; }
@@ -247,6 +256,10 @@ check "cf final: chmod and mkdir by absolute path" "$FIN" eval \
   "has '$FIN' '/bin/chmod 644 /etc/claude-code/CLAUDE.md' && ! grep -qE '(^RUN|&&) (chmod|mkdir) ' '$FIN'"
 check "cf final: CMD by absolute path" "$FIN" eval "has '$FIN' 'CMD [\"/usr/local/bin/claude\"]' && ! has '$FIN' 'CMD [\"claude\"]'"
 check "cf final: pins label at the end of the base part" "$FIN" eval "grep -q '^LABEL claude-box.pins=' '$FIN'"
+check "cf final (BO-7 item 2): the base-inputs label (ARG BASE_INPUTS) is in the final image, after the pins label, not in sys" "$FIN" eval \
+  "l1=\$(lineof '$FIN' 'LABEL claude-box.pins='); l2=\$(line '$FIN' 'ARG BASE_INPUTS'); l3=\$(line '$FIN' 'LABEL claude-box.base-inputs=\"\${BASE_INPUTS}\"'); \
+   [[ -n \$l1 && -n \$l2 && -n \$l3 ]] && (( l1 < l2 && l2 + 1 == l3 )) && ! grep -qF 'BASE_INPUTS' '$SYS' \
+   && (( \$(line '$TMP/Containerfile.base' 'ARG BASE_INPUTS') > \$(grep -n '^RUN ' '$TMP/Containerfile.base' | tail -1 | cut -d: -f1) ))"
 check "cf (base): box created with UID and GID 1000" "$TMP/Containerfile.base" eval \
   "[[ \$(grep -cxF -- '$USR' '$TMP/Containerfile.base') == 1 ]] && ! grep -qE '^RUN useradd -m -u 1000 box\$' '$TMP/Containerfile.base'"
 check "cf (base): rm before the COPY there too" "$TMP/Containerfile.base" eval \
@@ -274,6 +287,27 @@ v() { sed -n "s/^$1=//p" "$TMP/hash"; }
 check "hash: 16 hex, stable" "$TMP/hash" eval "[[ \$(v H1) =~ ^[0-9a-f]{16}\$ && \$(v H1) == \$(v H2) ]]"
 check "hash: pins and file content change it" "$TMP/hash" eval "[[ \$(v H1) != \$(v H3) && \$(v H1) != \$(v H4) ]]"
 check "hash: a missing folder fails" "$TMP/hash" has "$TMP/hash" MISSINGFAILS
+# BO-7 item 2: base_inputs_hash over the base build context (Containerfile, managed-settings.json, box-entry)
+bihashes() {
+  T; mkdir -p "$TMP/bi"; cp -- "$TMP/Containerfile.base" "$TMP/bi/Containerfile"; echo '{}' >"$TMP/bi/managed-settings.json"
+  echo 'exec "$@"' >"$TMP/bi/box-entry"
+  echo "B1=$(base_inputs_hash "$TMP/bi")"; echo "B2=$(base_inputs_hash "$TMP/bi")"
+  for f in Containerfile managed-settings.json box-entry; do
+    cp -- "$TMP/bi/$f" "$TMP/bi.$f"; echo '# changed' >>"$TMP/bi/$f"; echo "C_$f=$(base_inputs_hash "$TMP/bi")"; mv -f -- "$TMP/bi.$f" "$TMP/bi/$f"
+  done
+  echo "B3=$(base_inputs_hash "$TMP/bi")"
+  base_inputs_hash "$TMP/nonexistent" && echo "NOFAIL" || echo "MISSINGFAILS"
+  mkdir -p "$TMP/bi-empty"; base_inputs_hash "$TMP/bi-empty" && echo "NOFAIL-EMPTY" || echo "EMPTYFAILS"
+}
+run "$TMP/bihash" bihashes
+bv() { sed -n "s/^$1=//p" "$TMP/bihash"; }
+check "BO-7 item 2: base_inputs_hash – 64 hex, stable, same again after the files are restored" "$TMP/bihash" eval \
+  "[[ \$(bv B1) =~ ^[0-9a-f]{64}\$ && \$(bv B1) == \$(bv B2) && \$(bv B1) == \$(bv B3) ]]"
+check "BO-7 item 2: base_inputs_hash – a change of the Containerfile, managed-settings.json or box-entry changes it" "$TMP/bihash" eval \
+  "b=\$(bv B1); c1=\$(bv C_Containerfile) c2=\$(bv C_managed-settings.json) c3=\$(bv C_box-entry); \
+   [[ \$c1 =~ ^[0-9a-f]{64}\$ && \$c2 =~ ^[0-9a-f]{64}\$ && \$c3 =~ ^[0-9a-f]{64}\$ && \$c1 != \$b && \$c2 != \$b && \$c3 != \$b && \$c1 != \$c2 && \$c2 != \$c3 ]]"
+check "BO-7 item 2: base_inputs_hash – a missing or empty folder fails" "$TMP/bihash" eval \
+  "has '$TMP/bihash' MISSINGFAILS && has '$TMP/bihash' EMPTYFAILS"
 
 # ---- 3. image names: per project
 names() {
@@ -1042,7 +1076,6 @@ check "GF-2: low-disk abort also lists unmapped projects' images with an rmi hin
 
 # ---- 9. step 7 wiring and start's command line (grep level: they need podman)
 S7=$TMP/step7; sed -n '/^# STEP 7 – plugin images/,$p' "$SETUP" >"$S7"
-lineof() { grep -nF -- "$2" "$1" | head -1 | cut -d: -f1; }
 check "step7: three builds; bodies and final with --pull=never" "$S7" eval \
   "grep -qF -- '-f \"\$pbuild/Containerfile.sys\" -t \"\$psys\"' '$S7' \
    && grep -qF 'podman_build \"\$pbod\" --pull=never' '$S7' && grep -qF 'podman_build \"\$pnew\" --pull=never' '$S7'"
@@ -1070,6 +1103,25 @@ check "step7: base binary checked before the project loop" "$S7" eval \
   "l1=\$(lineof '$S7' 'bbin=\$(sed -n'); l2=\$(lineof '$S7' 'for proj in \"\${PROJECTS[@]}\"; do'); [[ -n \$l1 && -n \$l2 ]] && (( l1 < l2 ))"
 check "step7: --plugins-only compares the base image's pins label" "$S7" eval \
   "grep -qF '{{index .Labels \"claude-box.pins\"}}' '$S7' && grep -qF 'run setup without --plugins-only' '$S7'"
+# BO-7 item 2: the base-inputs label – computed once from the base context (every mode), passed to the
+# base build and to every plugin final build, read back from both before they go live; --plugins-only
+# compares it with the live base image's label
+bi_wiring() {
+  local l0 l1 l2 l3 l4
+  l0=$(lineof "$SETUP" 'base_inputs=$(base_inputs_hash "$ctx") || abort')
+  l1=$(lineof "$SETUP" 'if (( ! plugins_only )); then   # (not indented: unchanged base build)')
+  l2=$(lineof "$SETUP" '--build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" -t "$IMAGE:new" "$ctx"')
+  l3=$(lineof "$SETUP" 'nbi=$(image_base_inputs "$IMAGE:new") || nbi=""')
+  l4=$(lineof "$SETUP" 'as_claude podman tag "$IMAGE:new" "$IMAGE"')
+  [[ -n $l0 && -n $l1 && -n $l2 && -n $l3 && -n $l4 ]] && (( l0 < l1 && l1 < l2 && l2 < l3 && l3 < l4 )) \
+    && [[ $(grep -c -- '--build-arg BASE_INPUTS="$base_inputs"' "$SETUP") == 2 ]] \
+    && grep -qF -- '--build-arg BASE_INPUTS="$base_inputs" \' "$S7" \
+    && (( $(lineof "$S7" 'nbi=$(image_base_inputs "$iid") || nbi=""') < $(lineof "$S7" 'facts_iid=$iid') )) \
+    && grep -qF 'bbi=$(image_base_inputs "$IMAGE") || bbi=""' "$S7" && grep -qF '[[ $bbi == "$base_inputs" ]] \' "$S7" \
+    && grep -qF 'was built from other input files than this script' "$S7" \
+    && [[ $(grep -c '{{index .Labels "claude-box.base-inputs"}}' "$SETUP") == 1 ]]
+}
+check "step7 (BO-7 item 2): base-inputs label computed once, built into the base and every plugin final image, read back, compared by --plugins-only" - bi_wiring
 check "step7: abort cleans up by ID (on_exit), success untags sys and bodies" - eval \
   "grep -qF 'trap on_exit EXIT' '$SETUP' && grep -qF 'building_tags=(\"\$pnew\" \"\$pbod\" \"\$psys\") building_ids=()' '$S7' \
    && grep -qF 'building_ids=(\"\$iid\" \"\$bod_id\" \"\$sys_id\")' '$S7' \
@@ -1458,7 +1510,7 @@ BID=$(printf 'c%.0s' {1..64})
 PINS='debian@sha256:x 2.1.332 https://claude.ai/install.sh abc'
 piu() {  # piu INS_x=VALUE … – runs plugin_image_use snapdevice with proj_iid=$ID1, image_id=$BID; prints the result, sets rc
   local out
-  out=$( unset INS_BPINS INS_ID INS_PPINS; for a in "$@"; do declare "$a"; done
+  out=$( unset INS_BPINS INS_ID INS_PPINS INS_BBI INS_PBI; for a in "$@"; do declare "$a"; done
          IMAGE=localhost/claude-box PROJECT_IMAGES=/etc/claude-box/project-images PROJECT_PLUGINS=/etc/claude-box/project-plugins
          abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
          as_claude() {  # as_claude podman image inspect -f FORMAT REF
@@ -1467,6 +1519,8 @@ piu() {  # piu INS_x=VALUE … – runs plugin_image_use snapdevice with proj_ii
              '{{index .Labels "claude-box.pins"}}|'"$BID") [[ -v INS_BPINS ]] && echo "$INS_BPINS" ;;
              '{{.Id}}|'"$ID1")                             [[ -v INS_ID ]] && echo "$INS_ID" ;;
              '{{index .Labels "claude-box.pins"}}|'"$ID1") [[ -v INS_PPINS ]] && echo "$INS_PPINS" ;;
+             '{{index .Labels "claude-box.base-inputs"}}|'"$BID") [[ -v INS_BBI ]] && echo "$INS_BBI" ;;   # BO-7 item 2
+             '{{index .Labels "claude-box.base-inputs"}}|'"$ID1") [[ -v INS_PBI ]] && echo "$INS_PBI" ;;
              *) echo "unexpected: $*"; return 99 ;;
            esac
          }
@@ -1474,7 +1528,8 @@ piu() {  # piu INS_x=VALUE … – runs plugin_image_use snapdevice with proj_ii
          plugin_image_use snapdevice; echo "id=$image_id name=$image_name" ) 2>&1
   rc=$?; printf '%s\n' "$out" >"$PIE/out"
 }
-piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS"
+BI=$(printf '9%.0s' {1..64})
+piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS" "INS_BBI=$BI" "INS_PBI=$BI"
 check "T7b: plugin image checks pass -> image_id is the plugin image" "$PIE/out" eval \
   "(( rc == 0 )) && grep -qx 'id=$ID1 name=plugin image of project snapdevice' '$PIE/out'"
 piu_case() {  # piu_case NAME PIECE INS_x=VALUE … – one failing case: abort with PIECE, image_id never printed
@@ -1491,6 +1546,26 @@ piu_case "base image inspect fails" 'has no claude-box.pins label' "INS_ID=$ID1"
 piu_case "base and plugin label render as '<no value>'" 'has no claude-box.pins label' "INS_BPINS=<no value>" "INS_ID=$ID1" "INS_PPINS=<no value>"
 piu_case "plugin label renders as '<no value>'" 'other pins than the base image' "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=<no value>"
 piu_case "plugin image's label inspect fails" 'cannot read the labels of its plugin image' "INS_BPINS=$PINS" "INS_ID=$ID1"
+# BO-7 item 2: the base-inputs label, after the pins (a pins mismatch is reported as such first)
+P4=("INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS")
+piu_case "base-inputs label of the plugin image differs (base changed without a pin bump)" 'other base files than the base image' \
+  "${P4[@]}" "INS_BBI=$BI" "INS_PBI=${BI:0:63}0"
+piu_case "plugin image without a base-inputs label (built before it: fail closed)" 'other base files than the base image' "${P4[@]}" "INS_BBI=$BI" "INS_PBI="
+piu_case "plugin base-inputs label renders as '<no value>'" 'other base files than the base image' "${P4[@]}" "INS_BBI=$BI" "INS_PBI=<no value>"
+piu_case "base image without a base-inputs label" 'has no claude-box.base-inputs label' "${P4[@]}" "INS_BBI=" "INS_PBI="
+piu_case "base and plugin base-inputs render as '<no value>'" 'has no claude-box.base-inputs label' "${P4[@]}" "INS_BBI=<no value>" "INS_PBI=<no value>"
+piu_case "base image's base-inputs inspect fails" 'has no claude-box.base-inputs label' "${P4[@]}" "INS_PBI=$BI"
+piu_case "plugin image's base-inputs inspect fails" 'cannot read the labels of its plugin image' "${P4[@]}" "INS_BBI=$BI"
+piu "${P4[@]}" "INS_BBI=$BI" "INS_PBI="
+check "T7b (BO-7 item 2): other base inputs -> the fix is --plugins-only, names --base-only and an image older than the label" "$PIE/out" eval \
+  "aborted 'other base files' && grep -qxF '    nothing started – rebuild it: sudo claude-box-setup --plugins-only' '$PIE/out' \
+   && has '$PIE/out' 'e.g. after --base-only' && has '$PIE/out' 'has no claude-box.base-inputs label)' && grep -qxF \"    base:  '$BI'\" '$PIE/out'"
+piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS-old" "INS_BBI=$BI" "INS_PBI="
+check "T7b (BO-7 item 2): pins and base inputs both differ -> the pins abort (checked first)" "$PIE/out" eval \
+  "aborted 'other pins than the base image' && ! has '$PIE/out' 'base files'"
+piu "${P4[@]}" "INS_BBI=" "INS_PBI="
+check "T7b (BO-7 item 2): base image without the label -> the fix is a full setup run" "$PIE/out" eval \
+  "aborted 'has no claude-box.base-inputs label' && has '$PIE/out' 'rebuild it: sudo claude-box-setup' && ! has '$PIE/out' 'plugins-only'"
 piu "INS_BPINS=$PINS" "INS_ID=$ID2" "INS_PPINS=$PINS"
 check "T7b: another ID: the text does not claim a podman message" "$PIE/out" eval "aborted 'with another ID' && ! grep -qF 'message above' '$PIE/out'"
 piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS-old"
@@ -1693,6 +1768,9 @@ BOID1=$(printf '1%.0s' {1..64}) BOID2=$(printf '2%.0s' {1..64})
 BOIDB=$(printf 'b%.0s' {1..64}) BOIDC=$(printf 'c%.0s' {1..64})   # base image ID before / after (BO-3)
 BO_NEW='docker.io/library/debian@sha256:new 2.1.400 https://claude.ai/install.sh 0123'
 BO_OLD='docker.io/library/debian@sha256:old 2.1.332 https://claude.ai/install.sh 0123'
+# BO-7 item 2: the base-inputs labels – BO_BASE_BI for the base image, BOB_<12-hex prefix> per plugin
+# image, else BOB_DEFAULT (both default to this run's base_inputs, BO_BI; __unset__ = inspect fails)
+BO_BI=$(printf '7%.0s' {1..64}) BO_BI_OLD=$(printf '6%.0s' {1..64})
 s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out, trace in $BO/trace
   local bo=$1; shift
   rm -rf -- "$BO/conf"; mkdir -p "$BO/conf/project-manifests" "$BO/ctx"
@@ -1713,8 +1791,11 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
     CLEANUP_TIMEOUT=30 CHECK_KILL_AFTER=5 BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=60 build_flags=() tmp="" pwork=""
     ctx=$BO/ctx snap=$BO/snapdir; mkdir -p "$snap/plugins"; cp -- "$HERE/../plugins/hello.plugin" "$snap/plugins/"
     base_only=$bo plugins_only=0 RP_FAIL="" BO_BASE_ID=$BOIDB base_prev_id=$BOIDB BO_IMAGES="" BO_BASE_PINS=$BO_NEW
+    base_inputs=$BO_BI BO_BASE_BI=$BO_BI BOB_DEFAULT=$BO_BI
     for a in "$@"; do declare "$a"; done
     [[ $BO_BASE_PINS != __unset__ ]] || unset BO_BASE_PINS
+    [[ $BO_BASE_BI != __unset__ ]] || unset BO_BASE_BI
+    [[ $BOB_DEFAULT != __unset__ ]] || unset BOB_DEFAULT
     PROJECTS=(alpha beta); PROJ_PLUGINS=([alpha]=hello [beta]=hello)
     load hello "$snap/plugins/hello.plugin"
     root_policy() { [[ -z $RP_FAIL ]]; }
@@ -1726,6 +1807,11 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
       if [[ "$1 $2 $3 $4" == 'podman image inspect --format' && $5 == '{{index .Labels "claude-box.pins"}}' ]]; then
         if [[ $6 == "$IMAGE" ]]; then [[ -v BO_BASE_PINS ]] || return 125; printf '%s\n' "$BO_BASE_PINS"; return 0; fi   # BO-3 F.5
         v=BOP_${6:0:12}; [[ -v $v ]] || return 125; printf '%s\n' "${!v}"; return 0
+      fi
+      if [[ "$1 $2 $3 $4" == 'podman image inspect --format' && $5 == '{{index .Labels "claude-box.base-inputs"}}' ]]; then
+        if [[ $6 == "$IMAGE" ]]; then [[ -v BO_BASE_BI ]] || return 125; printf '%s\n' "$BO_BASE_BI"; return 0; fi
+        v=BOB_${6:0:12}; if [[ -v $v ]]; then printf '%s\n' "${!v}"; return 0; fi
+        [[ -v BOB_DEFAULT ]] || return 125; printf '%s\n' "$BOB_DEFAULT"; return 0
       fi
       # the base image's ID after the go-live: BO_BASE_ID (unset = inspect fails)
       if [[ "$1 $2 $3 $4 $5 $6" == "podman image inspect --format {{.Id}} $IMAGE" ]]; then
@@ -1745,6 +1831,9 @@ only_pins_inspects() {
   ! grep -vxF -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID1" \
               -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID2" \
               -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} localhost/claude-box" \
+              -e "podman image inspect --format {{index .Labels \"claude-box.base-inputs\"}} $BOID1" \
+              -e "podman image inspect --format {{index .Labels \"claude-box.base-inputs\"}} $BOID2" \
+              -e "podman image inspect --format {{index .Labels \"claude-box.base-inputs\"}} localhost/claude-box" \
               -e "podman image inspect --format {{.Id}} localhost/claude-box" \
               -e "timeout --kill-after=5 30 podman images --no-trunc --format {{.ID}} {{.Repository}}" "$BO/trace" | grep -q .
 }
@@ -1758,44 +1847,74 @@ check "base-only step 7, pins changed: no plugin build/verify/remove call in the
   "only_pins_inspects && [[ \$(npins) == 2 ]]"
 check "base-only step 7, pins changed: project-images, project-manifests, project-plugins unchanged" "$BO/conf.after" unchanged
 check "base-only step 7, pins changed: the old-pins project listed with the fix, the other usable" "$BO/out" eval \
-  "has '$BO/out' 'plugin images with old pins (1)' && grep -qxF \"    alpha (${BOID1:0:12}, pins: $BO_OLD)\" '$BO/out' \
-   && grep -qxF '    fix: sudo claude-box-setup --plugins-only' '$BO/out' && has '$BO/out' 'pins unchanged for: beta – these plugin images stay usable' \
+  "has '$BO/out' 'plugin images with old pins or base inputs (1)' && grep -qxF \"    alpha (${BOID1:0:12}, pins: $BO_OLD)\" '$BO/out' \
+   && grep -qxF '    fix: sudo claude-box-setup --plugins-only' '$BO/out' && has '$BO/out' 'pins and base inputs equal for: beta – start runs these plugin images' \
    && ! grep -qF \"    beta (\" '$BO/out'"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7, pins unchanged: 'none' with old pins, both named usable, no fix line" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' '7 · plugin images with old pins: none' && has '$BO/out' 'pins unchanged for: alpha beta – these plugin images stay usable' \
+  "(( rc == 0 )) && has '$BO/out' '7 · plugin images with old pins or base inputs: none' && has '$BO/out' 'pins and base inputs equal for: alpha beta – start runs these plugin images' \
    && ! has '$BO/out' 'fix: sudo' && only_pins_inspects && unchanged"
-# BO-5 item 1 (BO-4 F.1): run A changes the base ('!'), its rebuild is skipped; run B is fully
-# cached (ID unchanged) -> '✓', but only "as far as this run can tell", with the --plugins-only fix
-s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
+# BO-7 item 2 (closes the cross-run residual of BO-4 F.1): run A is a --base-only run that changes the
+# base's input files (its label: BO_BI, the plugin images still carry BO_BI_OLD) – they are listed with
+# the fix; run B is fully cached (ID unchanged) – the labels are kept with the images, so they are
+# listed again, no '✓' (at 1d2d6d6 run B printed the '✓')
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC BOB_DEFAULT=$BO_BI_OLD
 cp -- "$BO/out" "$BO/out-runA"
-s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=$BOIDC BO_BASE_ID=$BOIDC
-check "base-only step 7 (BO-4 F.1): run A changed the base ('!'), run B cached -> '✓' only as far as this run can tell, with the fix" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out-runA' '7 ! pins unchanged for: alpha beta, but this run changed the base image' \
-   && grep -qxF '7 ✓ pins unchanged for: alpha beta – these plugin images stay usable as far as this run can tell:' '$BO/out' \
-   && has '$BO/out' 'but an earlier --base-only run may have changed the' && has '$BO/out' 'base; if unsure' \
-   && grep -qxF '    sudo claude-box-setup --plugins-only' '$BO/out' && only_pins_inspects && unchanged"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=$BOIDC BO_BASE_ID=$BOIDC BOB_DEFAULT=$BO_BI_OLD
+bi_listed() {  # bi_listed OUT – both projects listed with their old base inputs and the fix, no '✓'
+  has "$1" '7 ! plugin images with old pins or base inputs (2)' \
+    && grep -qxF "    alpha (${BOID1:0:12}, base inputs: $BO_BI_OLD)" "$1" && grep -qxF "    beta (${BOID2:0:12}, base inputs: $BO_BI_OLD)" "$1" \
+    && grep -qxF "    the base image's base inputs: $BO_BI" "$1" && grep -qxF '    fix: sudo claude-box-setup --plugins-only' "$1" \
+    && ! has "$1" '7 ✓' && ! has "$1" 'base inputs equal for'
+}
+check "base-only step 7 (BO-7 item 2): run A changed the base inputs -> both listed with the fix" "$BO/out-runA" bi_listed "$BO/out-runA"
+check "base-only step 7 (BO-7 item 2): run B cached (ID unchanged) -> still listed, no '✓' (cross-run, BO-4 F.1)" "$BO/out" eval \
+  "(( rc == 0 )) && bi_listed '$BO/out' && only_pins_inspects && unchanged"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=$BOIDC BO_BASE_ID=$BOIDC "BOB_${BOID1:0:12}="
+check "base-only step 7 (BO-7 item 2): a plugin image without the label (built before it) -> listed (fail closed, as start)" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins or base inputs (1)' \
+   && grep -qxF \"    alpha (${BOID1:0:12}, base inputs: none – built before this label)\" '$BO/out' && has '$BO/out' 'pins and base inputs equal for: beta'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" "BOB_${BOID1:0:12}=<no value>" BOB_DEFAULT=__unset__
+check "base-only step 7 (BO-7 item 2): '<no value>' and an unreadable base-inputs label count as missing" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins or base inputs (2)' && [[ \$(grep -c 'base inputs: none – built before this label' '$BO/out') == 2 ]]"
+s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW" BOB_DEFAULT=$BO_BI_OLD
+check "base-only step 7 (BO-7 item 2): pins and base inputs both old -> named by the pins (as start checks them first)" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qxF \"    alpha (${BOID1:0:12}, pins: $BO_OLD)\" '$BO/out' && grep -qxF \"    beta (${BOID2:0:12}, base inputs: $BO_BI_OLD)\" '$BO/out'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_BI=$BO_BI_OLD "BOB_${BOID1:0:12}=$BO_BI_OLD"
+check "base-only step 7 (BO-7 item 2): base label != this run's base_inputs -> WARNING; lists follow the base label (as start)" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"7 ! WARNING: the base image localhost/claude-box carries the base-inputs label '$BO_BI_OLD', not this run's\" \
+   && grep -qxF \"    beta (${BOID2:0:12}, base inputs: $BO_BI)\" '$BO/out' && has '$BO/out' 'pins and base inputs equal for: alpha'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_BI=__unset__
+check "base-only step 7 (BO-7 item 2): base-inputs label of the base unreadable -> WARNING, every project listed" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"carries the base-inputs label '', not this run's\" && has '$BO/out' 'no readable label: start refuses every project' \
+   && has '$BO/out' 'plugin images with old pins or base inputs (2)' && grep -qxF \"    the base image's base inputs: (none readable)\" '$BO/out'"
+s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7 (BO-7 item 2): labels equal, base ID unchanged -> '✓' names what is not compared (packages)" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qxF '7 ✓ pins and base inputs equal for: alpha beta – start runs these plugin images; they have this base'\\''s' '$BO/out' \
+   && has '$BO/out' 'Not compared: packages' && has '$BO/out' 'after a --base-only --update run: sudo claude-box-setup --plugins-only' \
+   && ! has '$BO/out' 'as far as this run can tell' && ! has '$BO/out' 'WARNING'"
 check "base-only: README – the '✓' is only as far as this run can tell, names --plugins-only (BO-4 F.1)" - eval \
   "[[ \$(grep -cF 'as far as this run can tell' '$HERE/../README.md') -ge 2 ]] \
    && grep -qF '\`--base-only\` run may have changed the base: \`sudo claude-box-setup --plugins-only\`' '$HERE/../README.md'"
-# BO-3 F.1: pins equal but the base image's ID changed in this run (or cannot be read) -> '!' + rebuild
+# BO-3 F.1, kept by BO-7 item 2 for what the labels do not see (packages: --update, a rebuild without
+# cache): labels equal but the base image's ID changed in this run (or cannot be read) -> '!' + rebuild
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
-check "base-only step 7, pins equal, base ID changed: '7 !' with the rebuild, not 'stay usable'" "$BO/out" eval \
-  "(( rc == 0 )) && grep -qxF \"7 ! pins unchanged for: alpha beta, but this run changed the base image (${BOIDB:0:12} → ${BOIDC:0:12}):\" '$BO/out' \
-   && grep -qxF \"    (managed settings, box-entry, packages) – rebuild: sudo claude-box-setup --plugins-only\" '$BO/out' \
-   && has '$BO/out' 'they keep the previous base' && ! has '$BO/out' 'stay usable' && ! has '$BO/out' '7 ✓ pins unchanged' \
+check "base-only step 7, labels equal, base ID changed: '7 !' with the rebuild, no '✓'" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qxF \"7 ! pins and base inputs equal for: alpha beta, but this run changed the base image (${BOIDB:0:12} → ${BOIDC:0:12}):\" '$BO/out' \
+   && grep -qxF \"    runs them with the packages of their own last build; to refresh them: sudo claude-box-setup --plugins-only\" '$BO/out' \
+   && has '$BO/out' 'same input files, other layers (the --update package refresh' && ! has '$BO/out' '7 ✓' \
    && only_pins_inspects && unchanged"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=
-check "base-only step 7, pins equal, base ID before unknown: '7 !' (cannot be read), not 'stay usable'" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' \"7 ! pins unchanged for: alpha beta, but the base image's ID before or after this run cannot be read (before: none, after: ${BOIDB:0:12}):\" \
-   && has '$BO/out' 'rebuild: sudo claude-box-setup --plugins-only' && ! has '$BO/out' 'stay usable' && unchanged"
+check "base-only step 7, labels equal, base ID before unknown: '7 !' (cannot be read), no '✓'" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"7 ! pins and base inputs equal for: alpha beta, but the base image's ID before or after this run cannot be read (before: none, after: ${BOIDB:0:12}):\" \
+   && has '$BO/out' 'to refresh them: sudo claude-box-setup --plugins-only' && ! has '$BO/out' '7 ✓' && unchanged"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" base_prev_id=$BOIDC BO_BASE_ID=
-check "base-only step 7, pins equal, base ID after empty: '7 !', not 'stay usable'" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' \"(before: ${BOIDC:0:12}, after: none):\" && ! has '$BO/out' 'stay usable' && unchanged"
+check "base-only step 7, labels equal, base ID after empty: '7 !', no '✓'" "$BO/out" eval \
+  "(( rc == 0 )) && has '$BO/out' \"(before: ${BOIDC:0:12}, after: none):\" && ! has '$BO/out' '7 ✓' && unchanged"
 s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_ID=$BOIDC
 check "base-only step 7, base ID changed + one old pin: old-pins list and '!' for the other" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins (1)' && has '$BO/out' '7 ! pins unchanged for: beta, but this run changed the base image' \
-   && ! has '$BO/out' 'stay usable'"
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins or base inputs (1)' && has '$BO/out' '7 ! pins and base inputs equal for: beta, but this run changed the base image' \
+   && ! has '$BO/out' '7 ✓'"
 check "base-only: the base image's ID is read before the go-live (outside step 7), compared after it" - eval \
   "l0=\$(grep -nxF 'base_prev_id=\$(inspect_id \"\$IMAGE\" 2>/dev/null) || base_prev_id=\"\"' '$SETUP' | cut -d: -f1); \
    l1=\$(grep -nxF 'as_claude podman tag \"\$IMAGE:new\" \"\$IMAGE\"' '$SETUP' | cut -d: -f1); \
@@ -1806,19 +1925,19 @@ check "base-only: the base image's ID is read before the go-live (outside step 7
 s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW" "BO_BASE_PINS=$BO_OLD"
 check "base-only step 7 (F.5): base label != pins_str -> WARNING; lists follow the base label (as start)" "$BO/out" eval \
   "(( rc == 0 )) && has '$BO/out' \"7 ! WARNING: the base image localhost/claude-box carries the pins label '$BO_OLD', not this run's pins\" \
-   && has '$BO/out' 'plugin images with old pins (1)' && grep -qxF \"    beta (${BOID2:0:12}, pins: $BO_NEW)\" '$BO/out' \
-   && grep -qxF \"    the base image's pins: $BO_OLD\" '$BO/out' && has '$BO/out' 'pins unchanged for: alpha – these plugin images stay usable'"
+   && has '$BO/out' 'plugin images with old pins or base inputs (1)' && grep -qxF \"    beta (${BOID2:0:12}, pins: $BO_NEW)\" '$BO/out' \
+   && grep -qxF \"    the base image's pins: $BO_OLD\" '$BO/out' && has '$BO/out' 'pins and base inputs equal for: alpha – start runs these plugin images'"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_BASE_PINS=__unset__
 check "base-only step 7 (F.5): base label unreadable -> WARNING, every project listed (start refuses all)" "$BO/out" eval \
   "(( rc == 0 )) && has '$BO/out' \"carries the pins label '', not this run's pins\" \
-   && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins (2)' \
-   && grep -qxF \"    the base image's pins: (none readable)\" '$BO/out' && ! has '$BO/out' 'pins unchanged for'"
+   && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins or base inputs (2)' \
+   && grep -qxF \"    the base image's pins: (none readable)\" '$BO/out' && ! has '$BO/out' 'base inputs equal for'"
 s7 1 "BOP_${BOID1:0:12}=<no value>" "BOP_${BOID2:0:12}=$BO_NEW" "BO_BASE_PINS=<no value>"
 check "base-only step 7 (F.5): base label '<no value>' counts as missing – no match with a '<no value>' plugin" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins (2)'"
+  "(( rc == 0 )) && has '$BO/out' 'no readable label: start refuses every project' && has '$BO/out' 'plugin images with old pins or base inputs (2)'"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7 (F.5) control: base label == pins_str -> no WARNING" "$BO/out" eval \
-  "(( rc == 0 )) && ! has '$BO/out' 'WARNING' && has '$BO/out' 'pins unchanged for: alpha beta'"
+  "(( rc == 0 )) && ! has '$BO/out' 'WARNING' && has '$BO/out' 'pins and base inputs equal for: alpha beta'"
 
 # BO-3 F.4: the lists are entries of project-images; start also needs the mapping line
 s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
@@ -1853,10 +1972,10 @@ check "base-only step 7 (F.2): only read-only podman calls – no 'ps -a --exter
 s7 1 "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7: an image whose label cannot be read counts as old pins" "$BO/out" eval \
   "(( rc == 0 )) && grep -qxF \"    alpha (${BOID1:0:12}, no pins label readable – image missing?)\" '$BO/out' \
-   && has '$BO/out' 'plugin images with old pins (1)' && only_pins_inspects && unchanged"
+   && has '$BO/out' 'plugin images with old pins or base inputs (1)' && only_pins_inspects && unchanged"
 s7 1 "BOP_${BOID1:0:12}=" "BOP_${BOID2:0:12}=<no value>"
 check "base-only step 7: an empty or '<no value>' label counts as old pins (as in start)" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins (2)' && ! has '$BO/out' 'pins unchanged for' && unchanged"
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins or base inputs (2)' && ! has '$BO/out' 'base inputs equal for' && unchanged"
 s7 1 RP_FAIL=1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7: a project-images failing root_policy is reported, not read, no abort" "$BO/out" eval \
   "(( rc == 0 )) && has '$BO/out' 'is not a root-owned file nobody else can write – not read, pins not compared' \
@@ -1882,7 +2001,7 @@ s7nf() {  # step 7 without a project-images file
 }
 s7nf
 check "base-only step 7: no project-images -> 'none', only read-only podman calls, nothing written" "$BO/out" eval \
-  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins: none (no ' && [[ ! -e '$BO/conf/project-images' ]] \
+  "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins or base inputs: none (no ' && [[ ! -e '$BO/conf/project-images' ]] \
    && only_pins_inspects && [[ \$(npins) == 0 ]] && unchanged"
 check "base-only step 7 (BO-3 F.2): no project-images -> stale_images_notice still runs" "$BO/out" eval \
   "has '$BO/out' \"7 · notice: 1 image(s) in no project's entry\" && grep -qxF \"    $BOID1\" '$BO/out' && ! has '$BO/out' 'these are entries of'"
@@ -1954,7 +2073,8 @@ check "BO-7 item 1 (BO-6 F.2) control: first install (template written this run)
   "grep -qF '7 ✓ plugins: no project mapped (map one in $BO/fr/project-plugins)' '$BO/fr-out.1' && ! has '$BO/fr-out.1' 'no mapping file'"
 check "base-only: --plugins-only and --base-only share one pins reader (image_pins); --base-only compares with the base label and pins_str" "$S7" eval \
   "[[ \$(grep -c '{{index .Labels \"claude-box.pins\"}}' '$SETUP') == 1 ]] && grep -qF 'bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' \
-   && grep -qF 'if ppins=\$(image_pins \"\${proj_image[\$p]}\") && [[ -n \$bpins && \$ppins == \"\$bpins\" ]]; then' '$S7' \
+   && grep -qF 'ppins=\$(image_pins \"\${proj_image[\$p]}\") || ppins=\"\"' '$S7' && grep -qF 'elif [[ -z \$bpins || \$ppins != \"\$bpins\" ]]; then' '$S7' \
+   && grep -qF 'pbi=\$(image_base_inputs \"\${proj_image[\$p]}\") || pbi=\"\"' '$S7' && grep -qF 'elif [[ -z \$bbi || \$pbi != \"\$bbi\" ]]; then' '$S7' \
    && grep -qF '    bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' && grep -qF '    if [[ \$bpins != \"\$pins_str\" ]]; then' '$S7' \
    && grep -qF '[[ \$bpins == \"\$pins_str\" ]]' '$S7'"
 check "base-only: README documents --base-only and the stale-pins fix" - eval \
