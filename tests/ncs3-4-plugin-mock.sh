@@ -152,13 +152,22 @@ pins_ok() {
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
-check "pins (v1, D-98 g): NCS_FREEZE_SHA256 empty, pip_constraints() empty; the header says what is NOT pinned" - eval \
-  'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" && [[ -z $(source "$TMP/plugin.sh"; pip_constraints) ]] \
+check "pins (D-98 g, D-155): NCS_FREEZE_SHA256 still empty (pinned only after two host builds agree); the header says what is NOT pinned" - eval \
+  'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" \
    && grep -qF "What is pinned NOW" "$PLUGIN" && grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "NOT done in v1" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
    && ! grep -qF "a moved tag or a replaced release then fails the build" "$PLUGIN"'
-check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT still empty" - eval \
+check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT = host build 5b's BUILD-INFO line 1 (NRF-20 item 4)" - eval \
   'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \
-   && grep -qxF "ZEPHYR_COMMIT=\"d3802faa1ae4b60a4434cd87329bd100164d8a91\"" "$PLUGIN" && grep -qxF "NCS_COMMIT=\"\"            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)" "$PLUGIN"'
+   && grep -qxF "ZEPHYR_COMMIT=\"d3802faa1ae4b60a4434cd87329bd100164d8a91\"" "$PLUGIN" && grep -qxF "NCS_COMMIT=\"6df3695c42f7e3d0ae1d1a2632b3754c49e934f8\"" "$PLUGIN"'
+# NRF-20 item 4: pip_constraints() = host build 5b's '--- pip freeze' (BUILD-INFO-5b :306-374) without the
+# lock's 9 packages – 60 'name==version' lines after one comment line; these are the 60 (first, last, count)
+check "pins (NRF-20 item 4): pip_constraints() holds 1 comment + 60 name==version lines (build 5b's pip freeze minus west's lock), none a lock package, no hashes" - eval \
+  'pc=$(source "$TMP/plugin.sh"; pip_constraints) && [[ $(printf "%s\n" "$pc" | wc -l) == 61 && $(printf "%s\n" "$pc" | grep -c "^#") == 1 ]] \
+   && [[ $(printf "%s\n" "$pc" | grep -cE "^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?==[A-Za-z0-9.+!_-]+$") == 60 ]] \
+   && [[ $(printf "%s\n" "$pc" | sed -n 2p) == anytree==2.13.0 && $(printf "%s\n" "$pc" | tail -1) == zcbor==0.8.1 ]] \
+   && printf "%s\n" "$pc" | grep -qxF setuptools==84.2.1 && printf "%s\n" "$pc" | grep -qxF Jinja2==3.1.6 \
+   && ! printf "%s\n" "$pc" | grep -qiE "^(colorama|docopt|packaging|pykwalify|python[-_.]dateutil|pyyaml|ruamel[-_.]yaml|six|west)==" && ! printf "%s\n" "$pc" | grep -qF -- "--hash"'
+
 # NRF-6 new finding 3: west from zephyr's hashed lock, embedded byte for byte (facts zephyr/scripts/requirements-west.txt)
 check "west lock: west_lock() hashes to WEST_LOCK_SHA256, pins west==1.4.0 with hashes, uv header for Python 3.12" - eval \
   '[[ $(source "$TMP/plugin.sh"; west_lock | sha256sum | cut -d" " -f1) == "$(var "$PLUGIN" WEST_LOCK_SHA256 | cut -d\" -f2)" ]] \
@@ -669,14 +678,14 @@ chmod 755 "$B"/*
 nb=0
 # runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/ncs3-4 of this run; the snippet runs after the
 # plugin's variables and after the pins are set to the fakes (SDK_SUM_SHA256: the fake release's
-# sha256.sum; ZEPHYR_COMMIT: the fake git's default) – the plugin's real pins are checked in section 0
+# sha256.sum; ZEPHYR_COMMIT and NCS_COMMIT: the fake git's defaults) – the plugin's real pins are checked in section 0
 runbuild() {
   local o=$1 snip=${2-}; shift; shift || true; nb=$((nb + 1)); O=$TMP/opt-b$nb; mkdir -p "$O"; : >"$B/log"
   rm -rf "$TMP/dl"
   # the build HOME: fresh and empty, like setup's 'mkdir -p /tmp/h && HOME=/tmp/h' (host log :4011);
   # the plugin file where setup's COPY puts it (log :4010)
   BH=$TMP/bhome-$nb; rm -rf "$BH"; mkdir -p "$BH"; cp "$PLUGIN" "$O/.plugin"
-  snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; $snip"
+  snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; NCS_COMMIT=1111111111111111111111111111111111111111; $snip"
   ( env FAKEB="$B" FAKE_REL="$TMP/rel" HOME="$BH" "$@" PATH="$B:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; eval "$4"; build' sb "$TMP/plugin.sh" "$TMP/build.sh" "$O" "$snip" ) >"$o" 2>&1
   brc=$?
@@ -724,10 +733,11 @@ pyyaml==6.0.3
 ruamel-yaml==0.19.1
 six==1.17.0
 west==1.4.0'
-check "build: v1 constraints file holds exactly the lock's 9 name==version lines (west + 8 dependencies, NRF-8 TOP 2), BUILD-INFO says so and names its sha256" "$O/BUILD-INFO" eval \
-  '[[ $(wc -l < "$O/pip-constraints.txt") == 9 && $(cat "$O/pip-constraints.txt") == "$LOCKPINS" ]] \
-   && [[ $(cat "$O/pip-constraints.txt") == "$(grep -E "^[^[:space:]#]" "$O/requirements-west.txt" | cut -d" " -f1)" ]] \
-   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west'"'"'s lock (west==1.4.0 and its dependencies) only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)" "$O/BUILD-INFO"'
+check "build: the constraints file holds the lock's 9 name==version lines (west + 8 dependencies, NRF-8 TOP 2), then pip_constraints() (NRF-20 item 4); BUILD-INFO says so and names its sha256" "$O/BUILD-INFO" eval \
+  '[[ $(wc -l < "$O/pip-constraints.txt") == 70 && $(head -9 "$O/pip-constraints.txt") == "$LOCKPINS" ]] \
+   && [[ $(head -9 "$O/pip-constraints.txt") == "$(grep -E "^[^[:space:]#]" "$O/requirements-west.txt" | cut -d" " -f1)" ]] \
+   && [[ $(tail -n +10 "$O/pip-constraints.txt") == "$(pip_constraints)" ]] \
+   && grep -qxF "pip constraints: $O/pip-constraints.txt sha256 $(sha256sum "$O/pip-constraints.txt" | cut -d" " -f1): west'"'"'s lock (west==1.4.0 and its dependencies) + pip_constraints()" "$O/BUILD-INFO"'
 check "build: west from the embedded lock: requirements-west.txt = west_lock(), pip --require-hashes before west init (NRF-6 new finding 3)" "$TMP/b1.log" eval \
   'west_lock | cmp -s - "$O/requirements-west.txt" && grep -qxF "pip install --require-hashes -r $O/requirements-west.txt" "$TMP/b1.log" \
    && [[ $(grep -n "^pip install --require-hashes" "$TMP/b1.log" | cut -d: -f1) -lt $(grep -n "^west init" "$TMP/b1.log" | cut -d: -f1) ]] \
@@ -930,6 +940,18 @@ check "build: a pip_constraints() with only comments/blank lines counts as empty
 runbuild "$TMP/b7k" 'pip_constraints() { printf "%s\n" "West == 1.3.0"; }'
 check "build: pip_constraints() names another west -> fails before the venv (NRF-6 new finding 3)" "$TMP/b7k" eval \
   '[[ $brc != 0 ]] && grep -qF "pip_constraints() names another west than 1.4.0: West == 1.3.0" "$TMP/b7k" && ! grep -q "^pip " "$B/log"'
+# NRF-20 item 4: pip_constraints() lines must be name==version; a lock package only at the lock's version
+runbuild "$TMP/b7k2" 'pip_constraints() { printf "%s\n" "# c" "foo>=1.0" "bar==1.0 --hash=sha256:00" "ok==1"; }'
+check "build (NRF-20 item 4): pip_constraints() lines that are not name==version (a range, a hash) -> fails naming them, before the venv" "$TMP/b7k2" eval \
+  '[[ $brc != 0 ]] && grep -qF "pip_constraints() has lines that are not '"'"'name==version'"'"': foo>=1.0, bar==1.0 --hash=sha256:00" "$TMP/b7k2" && ! grep -q "^pip " "$B/log"'
+runbuild "$TMP/b7k3" 'pip_constraints() { printf "%s\n" "PyYAML==6.0.2" "ruamel.yaml==0.19.1"; }'
+check "build (NRF-20 item 4): pip_constraints() pins a lock package at another version (PyYAML 6.0.2 vs pyyaml 6.0.3, PEP 503 names) -> fails naming it; the same version (ruamel.yaml) is not named" "$TMP/b7k3" eval \
+  '[[ $brc != 0 ]] && grep -qF "pins a package of west'"'"'s lock at another version: PyYAML==6.0.2 (lock: 6.0.3)" "$TMP/b7k3" && ! grep -qF "ruamel.yaml==0.19.1 (lock" "$TMP/b7k3" && ! grep -q "^pip " "$B/log"'
+runbuild "$TMP/b7k4" 'pip_constraints() { printf "%s\n" "Ruamel_Yaml==0.19.1" "six==1.17.0"; }'
+check "build (NRF-20 item 4): lock packages at the lock's versions (any spelling) -> rc 0" "$TMP/b7k4" eval '[[ $brc == 0 ]]'
+runbuild "$TMP/b6r" "NCS_COMMIT=$(var "$PLUGIN" NCS_COMMIT | cut -d'"' -f2)"
+check "build (NRF-20 item 4): the plugin's real NCS_COMMIT against the fake tag commit 1111… -> fails right after west init naming both" "$TMP/b6r" eval \
+  '[[ $brc != 0 ]] && grep -qF "v3.4.3 is commit 1111111111111111111111111111111111111111, not NCS_COMMIT 6df3695c42f7e3d0ae1d1a2632b3754c49e934f8" "$TMP/b6r" && ! grep -qF "west update" "$B/log"'
 runbuild "$TMP/b7l" "" FAKE_HASH_RC=1
 cp "$B/log" "$TMP/b7l.log"
 check "build: the hashed west install fails (e.g. no hash for this Python) -> fails loudly naming Python 3.12 and this python, before west init" "$TMP/b7l" eval \
@@ -1202,12 +1224,14 @@ printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = 
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
 runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper); VCACHE=1: a home with .cache;
+  # NCS_COMMIT: the fake image's 1111… (as runbuild); VSNIP: shell code run after that, before verify;
   # VTIMEOUT=N: under 'timeout N' (it signals its whole process group, so the fake west and its sleep end too)
   # the home: fresh and empty every run, like setup's verify tmpfs (setup:2364) and a new claude-box-home
   local o=$1; shift; rm -rf "$TMP/work" "$TMP/vhome"; mkdir -p "$TMP/work" "$TMP/vhome"
   [ -z "${VCACHE-}" ] || mkdir "$TMP/vhome/.cache"
   ( cd "$TMP/work" && ${VTIMEOUT:+timeout "$VTIMEOUT"} env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
-      'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
+      'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; NCS_COMMIT=1111111111111111111111111111111111111111; eval "$4"; verify' \
+      sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" "${VSNIP-}" ) >"$o" 2>&1
   vrc=$?
 }
 runverify "$TMP/v1"
@@ -1386,6 +1410,21 @@ check "verify: BUILD-INFO line 1 names another tag -> fails naming the line" "$T
 chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1d' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
 runverify "$TMP/v9b"
 check "verify: BUILD-INFO line 1 missing (file starts with the zephyr line) -> fails" "$TMP/v9b" eval '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: zephyr 4.4.2" "$TMP/v9b"'
+chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+VSNIP="NCS_COMMIT=$(var "$PLUGIN" NCS_COMMIT | cut -d'"' -f2)" runverify "$TMP/v9c"
+check "verify (NRF-20 item 4): the plugin's real NCS_COMMIT, an image whose BUILD-INFO line 1 names 1111… -> fails naming the expected line" "$TMP/v9c" eval \
+  '[[ $vrc != 0 ]] && grep -qF "BUILD-INFO line 1: ncs3-4 v3.4.3 1111111111111111111111111111111111111111 (expected: ncs3-4 v3.4.3 6df3695c42f7e3d0ae1d1a2632b3754c49e934f8)" "$TMP/v9c"'
+chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1s/$/ extra/' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+runverify "$TMP/v9d"
+VSNIP='NCS_COMMIT=""' runverify "$TMP/v9e"
+chmod u+w "$OV" "$OV/BUILD-INFO"; sed -i '1s/.*/ncs3-4 v3.4.3 /' "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+VSNIP='NCS_COMMIT=""' runverify "$TMP/v9f"
+chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV" "$OV/BUILD-INFO"
+VSNIP='NCS_COMMIT=""' runverify "$TMP/v9g"
+chmod u+w "$OV"
+check "verify (NRF-20 item 4): line 1 = the pinned line plus text -> fails (exact match); NCS_COMMIT empty: the same line, and 'ncs3-4 v3.4.3 ' without a commit -> fail, the original line (40-hex) -> rc 0" "$TMP/v9f" eval \
+  '[[ $(grep -c "BUILD-INFO line 1: ncs3-4 v3.4.3 1111111111111111111111111111111111111111 extra" "$TMP/v9d") == 1 ]] && grep -qF "BUILD-INFO line 1: ncs3-4 v3.4.3 1111111111111111111111111111111111111111 extra" "$TMP/v9e" \
+   && grep -qxF "ncs3-4: BUILD-INFO line 1: ncs3-4 v3.4.3 " "$TMP/v9f" && [[ $(sed -n 1p "$OV/BUILD-INFO") == "ncs3-4 v3.4.3 1111111111111111111111111111111111111111" ]] && grep -qF "ncs3-4 verify: step end" "$TMP/v9g"'
 chmod u+w "$OV" "$OV/BUILD-INFO"; cp "$TMP/bi.keep" "$OV/BUILD-INFO"; chmod a-w "$OV/BUILD-INFO"
 runverify "$TMP/v10"
 rm -f "$OV/x"; chmod a-w "$OV"

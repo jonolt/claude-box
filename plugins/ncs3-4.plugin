@@ -282,7 +282,9 @@
 set -euo pipefail
 P=/opt/ncs3-4
 NCS_TAG=v3.4.3
-NCS_COMMIT=""            # empty: take the tag as it is (BUILD-INFO line 1 records the commit)
+# the sdk-nrf commit of NCS_TAG: host build 5b's BUILD-INFO line 1 (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:1,
+# "ncs3-4 v3.4.3 6df3695c…"; the same commit as west init's "switching to" on host build 1; NRF-20 item 4)
+NCS_COMMIT="6df3695c42f7e3d0ae1d1a2632b3754c49e934f8"
 NCS_URL=https://github.com/nrfconnect/sdk-nrf
 ZEPHYR_EXPECT=4.4        # VERSION_MAJOR.VERSION_MINOR of the workspace's zephyr/VERSION
 SDK_VERSION=1.0.1
@@ -687,12 +689,80 @@ link_audit() {
   rm -f -- "$list"
 }
 
-# pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines, e.g. the
-# '--- pip freeze' part of a host build's BUILD-INFO. EMPTY in v1: the constraints file then holds
-# only the west lock's 9 name==version lines, and BUILD-INFO says so. Comment and blank lines do not count. A west line
-# other than west==WEST_VERSION fails the build.
+# pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines. FILLED since
+# NRF-20 item 4 from host build 5b's BUILD-INFO '--- pip freeze' block (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt
+# :306-374, 69 lines, [FILE]): every one of the 69 lines is 'name==version' (checked, NRF-20); the 9 that
+# name a package of west's lock (colorama, docopt, packaging, pykwalify, python-dateutil, PyYAML,
+# ruamel.yaml, six, west – the same versions as the lock's lines, checked) are LEFT OUT: the lock's 9
+# lines already lead pip-constraints.txt, and a second line for the same package is not needed; the
+# other 60 follow, in pip freeze's order, byte for byte. No hashes: these are version pins only (pip's
+# requirements install is not --require-hashes; a file added on PyPI for a pinned version is not
+# caught – [MEMORY], conf 6: PyPI never lets a file of a release be replaced under the same name).
+# Comment and blank lines do not count. build() fails on a line that is not 'name==version' and on a
+# lock package (name compared PEP 503-normalised) at another version than the lock's.
 pip_constraints() {
   cat <<'EOF'
+# host build 5b BUILD-INFO '--- pip freeze' (:306-374) without west's lock's 9 packages (NRF-20 item 4)
+anytree==2.13.0
+astroid==4.4.2
+attrs==26.1.0
+boolean.py==5.0
+canopen==2.4.1
+cbor2==6.3.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+clang-format==23.1.8
+click==8.5.1
+construct==2.10.70
+cryptography==51.0.1
+dill==0.4.1
+ecdsa==0.19.2
+grpcio==1.86.1
+grpcio-tools==1.86.1
+idna==3.22
+imagesize==2.0.2
+intelhex==2.3.0
+isort==9.0.2
+Jinja2==3.1.6
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+license-expression==30.4.4
+lxml==6.2.1
+MarkupSafe==3.0.4
+mccabe==0.7.0
+mypy_extensions==1.2.0
+nrf-regtool==9.2.1
+numpy==2.5.5
+patool==5.0.0
+platformdirs==4.16.0
+protobuf==7.37.1
+psutil==7.2.2
+pycparser==3.12
+pycryptodome==3.21.0
+pyelftools==0.33
+pylink-square==2.1.2
+pylint==4.2.1
+pyserial==3.5
+python-can==4.7.0
+python-debian==1.1.1
+python-dotenv==1.2.5
+python-magic==0.4.27
+referencing==0.37.0
+regex==2026.12.25
+requests==2.34.2
+reuse==6.3.0
+rpds-py==2026.12.2
+semver==3.2.2
+setuptools==84.2.1
+svada==2.2.1
+tomlkit==0.15.3
+tqdm==4.70.2
+typing_extensions==4.16.0
+unidiff==1.0.1
+urllib3==2.8.1
+wrapt==2.5.2
+zcbor==0.8.1
 EOF
 }
 
@@ -983,14 +1053,23 @@ build() {
   grep -qxF "west==$WEST_VERSION \\" "$P/requirements-west.txt" || fail "the west lock does not pin west==$WEST_VERSION"
   t=$(pip_constraints | grep -iE '^[[:space:]]*west[[:space:]]*[=<>!~]' | grep -vxF "west==$WEST_VERSION" || true)
   [ -z "$t" ] || fail "pip_constraints() names another west than $WEST_VERSION: $t"
+  # NRF-20 item 4: every line of pip_constraints() is 'name==version' (no hashes, markers or ranges)
+  t=$(pip_constraints | grep -vE '^[[:space:]]*(#|$)' | grep -vE '^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?==[A-Za-z0-9.+!_-]+$' || true)
+  [ -z "$t" ] || fail "pip_constraints() has lines that are not 'name==version': ${t//$'\n'/, }"
   # every requirement line of the lock ('name==version \\'), none dropped by the pattern
   lockpins=$(sed -n 's/^\([A-Za-z0-9._-]*==[^ ]*\) \\$/\1/p' "$P/requirements-west.txt")
   [ "$(printf '%s\n' "$lockpins" | wc -l)" = "$(grep -cE '^[^[:space:]#]' "$P/requirements-west.txt")" ] \
     || fail "the west lock has requirement lines that are not 'name==version \\' – cannot hold them in -c"
+  # a lock package in pip_constraints() only at the lock's version (names PEP 503-normalised: lower
+  # case, runs of - _ . as one -), so the two parts of the file cannot contradict each other
+  t=$( { printf '%s\n' "$lockpins" | sed 's/^/L /'; pip_constraints | grep -vE '^[[:space:]]*(#|$)' | sed 's/^/C /'; } \
+       | awk '{ split($2, a, "=="); n = tolower(a[1]); gsub(/[-_.]+/, "-", n) }
+              $1 == "L" { lv[n] = a[2]; next } (n in lv) && a[2] != lv[n] { print $2 " (lock: " lv[n] ")" }' || true)
+  [ -z "$t" ] || fail "pip_constraints() pins a package of west's lock at another version: ${t//$'\n'/, }"
   { printf '%s\n' "$lockpins"; pip_constraints; } > "$P/pip-constraints.txt"
   pipc=(-c "$P/pip-constraints.txt")
   if pip_constraints | grep -qvE '^[[:space:]]*(#|$)'; then pcinfo="west's lock (west==$WEST_VERSION and its dependencies) + pip_constraints()"
-  else pcinfo="west's lock (west==$WEST_VERSION and its dependencies) only (pip_constraints() is empty in v1: the rest as PyPI resolves it at build time)"; fi
+  else pcinfo="west's lock (west==$WEST_VERSION and its dependencies) only (pip_constraints() is empty: the rest as PyPI resolves it at build time)"; fi
   pcinfo="$P/pip-constraints.txt sha256 $(sha256sum "$P/pip-constraints.txt" | cut -d' ' -f1): $pcinfo"
   pyv=$(python3 --version 2>&1)
   python3 -m venv "$P/venv"
@@ -1271,7 +1350,7 @@ west_cfg_write_seen() {
 
 verify() {
   # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
-  local rc out u checks="" wcfg w0 w1
+  local rc out u t checks="" wcfg w0 w1
   echo "ncs3-4 verify: step start $(date -u +%TZ)"
   if curl -fsS --max-time 5 https://github.com >/dev/null 2>&1; then fail "verify: network reachable – the offline checks below would prove nothing"; fi
   arm-none-eabi-gcc --version | head -1
@@ -1295,7 +1374,9 @@ verify() {
   [ -d "$HOME/.cache" ] || fail "verify: west-ncs did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
   if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
   [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
-  [[ $(head -1 "$P/BUILD-INFO") == "ncs3-4 $NCS_TAG ${NCS_COMMIT:-}"* ]] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO")"
+  # line 1 (NRF-20 item 4): exactly 'ncs3-4 TAG NCS_COMMIT' once NCS_COMMIT is pinned, else 'ncs3-4 TAG <40-hex>'
+  if [ -n "$NCS_COMMIT" ]; then [ "$(head -1 "$P/BUILD-INFO")" = "ncs3-4 $NCS_TAG $NCS_COMMIT" ] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO") (expected: ncs3-4 $NCS_TAG $NCS_COMMIT)"
+  else t=$(head -1 "$P/BUILD-INFO"); [[ $t == "ncs3-4 $NCS_TAG "* && ${t#"ncs3-4 $NCS_TAG "} =~ ^[0-9a-f]{40}$ ]] || fail "BUILD-INFO line 1: $t"; fi
   git -C "$P/ncs/zephyr" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/zephyr (safe.directory?)"
   git -C "$P/ncs/nrf" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/nrf (safe.directory?)"
   echo "ncs3-4 verify: step 1 track 1 $(date -u +%TZ)"
