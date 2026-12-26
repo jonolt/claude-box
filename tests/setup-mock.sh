@@ -2,7 +2,7 @@
 # =============================================================================
 #  tests/setup-mock.sh – checks claude-box-setup's run control: the device-only run (item 16:
 #  option detection incl. --base-only with device options (BO-9: a --base-only run, not device-only),
-#  the installed-box check, the stop after step 6c) and the run log (item 17:
+#  the installed-box check incl. the base-inputs label (BO-11), the stop after step 6c) and the run log (item 17:
 #  folder checks, file mode, first/last line on success, abort, exit code and Ctrl-C, the tee with
 #  a closed terminal pipe, retention, step-7 timestamps). No root, no network, no podman; writes
 #  only to a mktemp directory that is removed at the end.
@@ -52,6 +52,14 @@ extract "$SETUP" abort >"$TMP/abort.sh"; [[ -s $TMP/abort.sh ]] || missing+=("se
 extract "$SETUP" devices_only_ok >"$TMP/dook.sh"; [[ -s $TMP/dook.sh ]] || missing+=("setup:devices_only_ok")
 # the pins-label reader devices_only_ok calls (BO-9: one reader, shared with step 7)
 extract "$SETUP" image_pins >>"$TMP/dook.sh"; grep -qF 'image_pins() {' "$TMP/dook.sh" || missing+=("setup:image_pins")
+# BO-11 (BO-10 F.2): the base-inputs label check – the label reader, the hash, and the writer of the
+# base context (its here-docs hold a '}' line, so it is cut up to its own end line, not by extract)
+for f in image_base_inputs base_inputs_hash; do
+  extract "$SETUP" "$f" >>"$TMP/dook.sh"; grep -qF "$f() {" "$TMP/dook.sh" || missing+=("setup:$f")
+done
+awk '/^write_base_ctx\(\) \{/ { on = 1 } on { print } on && /^\}   # write_base_ctx$/ { exit }' "$SETUP" >"$TMP/wbc.sh"
+[[ $(tail -1 "$TMP/wbc.sh") == '}   # write_base_ctx' ]] || missing+=("setup:write_base_ctx")
+cat "$TMP/wbc.sh" >>"$TMP/dook.sh"
 slice "$SETUP" 'build_flags=()' 'if (( show_updates )); then show_updates; exit 0; fi' >"$TMP/opts.sh"
 grep -qF 'devices_only=1' "$TMP/opts.sh" || missing+=("setup:option parser with devices_only")
 slice "$SETUP" '# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no' >"$TMP/tail.sh"
@@ -107,15 +115,20 @@ check "16 options: an unknown option still aborts (unchanged parser)" "$TMP/o" e
 # ---- 2. devices_only_ok: user, runtime dir, podman answering, both images, base pins label
 # dook CASE… – run devices_only_ok with stubs, settings as VAR=VALUE words:
 #   UEX=0|1 (user exists), RT=0|1 (runtime dir exists), INFO=0|1 (podman info works),
-#   MISS=<image that does not exist>, BPINS=<label the base image reports>; the stub as_claude logs argv
+#   MISS=<image that does not exist>, BPINS=<label the base image reports>, BBI=<its base-inputs
+#   label; default: the hash of this setup's base context, BBI_GOOD>; the stub as_claude logs argv.
+#   TMPDIR is $TMP/dtmp (emptied first): devices_only_ok's temp base context must be gone afterwards.
 PINS='docker.io/library/debian@sha256:x 2.1.332 https://claude.ai/install.sh abc'
+mkdir -p "$TMP/bctx-ref"
+BBI_GOOD=$( source "$TMP/dook.sh"; write_base_ctx "$TMP/bctx-ref"; base_inputs_hash "$TMP/bctx-ref" ) || BBI_GOOD=""
 dook() {
-  local UEX=1 RT=1 INFO=1 MISS=none BPINS=$PINS kv
+  local UEX=1 RT=1 INFO=1 MISS=none BPINS=$PINS BBI=$BBI_GOOD kv
   for kv in "$@"; do local "${kv%%=*}=${kv#*=}"; done
   : >"$TMP/dook.log"
   mkdir -p "$TMP/rt"; rm -rf "$TMP/rt/1000"; if (( RT )); then mkdir "$TMP/rt/1000"; fi
+  rm -rf "$TMP/dtmp"; mkdir "$TMP/dtmp"
   # shellcheck disable=SC1090
-  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/dook.sh"
+  ( set -euo pipefail; export TMPDIR=$TMP/dtmp; source "$TMP/abort.sh"; source "$TMP/dook.sh"
     U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS
     id() { (( UEX )); }
     claude_runtime_dir() { echo "$TMP/rt/1000"; }
@@ -126,6 +139,7 @@ dook() {
         "podman image exists $MISS") return 1 ;;
         "podman image exists "*) return 0 ;;
         *'claude-box.pins'*" localhost/claude-box") printf '%s\n' "$BPINS" ;;
+        *'claude-box.base-inputs'*" localhost/claude-box") printf '%s\n' "$BBI" ;;
         *'{{.Created}}'*" localhost/claude-box") (( ${NOCREATED:-0} )) && return 125; printf '2026-12-20 10:11:12.5 +0000 UTC\e[2J%s\n' "$(printf 'x%.0s' {1..60})" ;;
         *) return 9 ;;
       esac
@@ -134,8 +148,9 @@ dook() {
   rc=$?
 }
 dook
-check "16 check: all present, pins equal -> passes; asks info, both images, the base pins label" "$TMP/d" eval \
-  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ \$(cut -d' ' -f2-4 '$TMP/dook.log') == \$'podman info --format\npodman image exists\npodman image exists\npodman image inspect\npodman image inspect' ]] \
+check "16 check: all present, pins and base-inputs equal -> passes; asks info, both images, the base pins and base-inputs labels" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ \$(cut -d' ' -f2-4 '$TMP/dook.log') == \$'podman info --format\npodman image exists\npodman image exists\npodman image inspect\npodman image inspect\npodman image inspect' ]] \
+   && [[ \$(sed -n 5p '$TMP/dook.log') == *'claude-box.base-inputs'* ]] && [[ -z \$(ls -A '$TMP/dtmp') ]] \
    && grep -qx 'as_claude podman image exists localhost/claude-box' '$TMP/dook.log' && grep -qx 'as_claude podman image exists localhost/claude-box-proxy' '$TMP/dook.log'"
 check "16 check: the base image's build time is read for the 'devices only' line (printable only, at most 40 characters)" "$TMP/d" eval \
   "grep -qx 'created=2026-12-20 10:11:12.5 +0000 UTC\\[2Jxxxxxx' '$TMP/d' && tail -1 '$TMP/dook.log' | grep -qF \"{{.Created}}\""
@@ -165,6 +180,35 @@ check "16 check: base image built with other pins -> abort before step 1, hint p
    && has '$TMP/d' 'run plain: sudo claude-box-setup   (rebuilds the images with these pins)' && has '$TMP/d' \"pins:  \$PINS\""
 dook BPINS=
 check "16 check: base image without pins label -> abort" "$TMP/d" eval "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins'"
+# BO-11 (BO-10 F.2): the base-inputs label against the hash of this script's base context
+dook BBI="$(printf '6%.0s' {1..64})"
+check "16 check (BO-11): base image built from other base input files (other base-inputs hash) -> abort before step 1, hint plain setup, temp context removed" "$TMP/d" eval \
+  "[[ \$rc == 1 && \$BBI_GOOD =~ ^[0-9a-f]{64}\$ ]] && hasnt '$TMP/d' OK && has '$TMP/d' 'was built from other input files than this script' \
+   && has '$TMP/d' 'run plain: sudo claude-box-setup   (rebuilds the images from these files)' && has '$TMP/d' \"script: \$BBI_GOOD\" \
+   && has '$TMP/d' \"image:  '\$(printf '6%.0s' {1..64})'\" && [[ -z \$(ls -A '$TMP/dtmp') ]]"
+dook BBI=
+check "16 check (BO-11): base image without base-inputs label (older setup) -> abort" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' 'other input files' && [[ -z \$(ls -A '$TMP/dtmp') ]]"
+dook BBI="$BBI_GOOD"
+check "16 check (BO-11) control: base-inputs label equal to the script's hash -> passes" "$TMP/d" eval "[[ \$rc == 0 ]] && has '$TMP/d' OK"
+dook "BPINS=other" BBI="$(printf '6%.0s' {1..64})"
+check "16 check (BO-11): pins AND base-inputs differ -> the pins abort comes first (as --plugins-only)" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins' && hasnt '$TMP/d' 'other input files'"
+# the base build writes its context with the same function, and nothing else writes one: run setup's
+# own top-level lines (mktemp … base_inputs=) and compare with devices_only_ok's hash
+slice "$SETUP" '# Claude image: a Debian with Claude Code, git and dfu-util in it' 'if (( ! plugins_only )); then   # (not indented: unchanged base build)' >"$TMP/bbuild.sh"
+bb=$( set -euo pipefail; export TMPDIR=$TMP/dtmp; source "$TMP/abort.sh"; source "$TMP/dook.sh"; source "$TMP/bbuild.sh"
+      ( cd "$ctx" && find . -printf '%P %m\n' | LC_ALL=C sort | tr '\n' ' ' ); echo "| $base_inputs"; rm -rf -- "$ctx" ) 2>&1 || bb="failed: $bb"
+check "16 check (BO-11): the base build's context comes from write_base_ctx – same files, modes and base-inputs hash as devices_only_ok's" - eval \
+  "[[ \$(wc -l <'$TMP/bbuild.sh') == 6 && \$(sed -n 2p '$TMP/bbuild.sh') == 'ctx=\$(mktemp -d); chmod 755 \"\$ctx\"' && \$(sed -n 3p '$TMP/bbuild.sh') == 'write_base_ctx \"\$ctx\"   '* \
+     && \$bb == ' 755 Containerfile 644 box-entry 755 managed-settings.json 644 | '\"\$BBI_GOOD\" ]] \
+   && [[ \$(grep -cxF \"cat > \\\"\\\$ctx/managed-settings.json\\\" <<'EOF'\" '$SETUP') == 1 && \$(grep -c '^write_base_ctx ' '$SETUP') == 1 ]] \
+   && [[ \$(grep -cxF '  write_base_ctx \"\$bctx\"' '$SETUP') == 1 ]]"
+# BO-11 regression pin: the base context is byte-for-byte the one bf4b454 wrote inline (its
+# base_inputs_hash, measured on both, SUITES-BO-11). A deliberate change of the Containerfile,
+# managed-settings.json or box-entry changes it: then update this value in the same commit.
+check "16 check (BO-11): the base context is unchanged by the move into write_base_ctx (base-inputs hash of bf4b454's context)" - eval \
+  "[[ \$BBI_GOOD == c62868daaa4685f3128bd8e1037d0642360bac9f7f30022292b4a7e11d16cb71 ]]"
 # the label read and the pins string are step 7's (same reader image_pins; pins_str set once, before both)
 check "16 check: the pins-label read is the same as step 7's (--plugins-only): image_pins, the one reader (BO-9)" - eval \
   "grep -qxF '  bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$TMP/dook.sh' \
@@ -194,6 +238,7 @@ base_ok() { return 0; }
 root_policy() { return 0; }
 stale_build_containers() { echo "stale_build_containers" >>"\$LOG"; exit 97; }
 base_inputs_hash() { echo "base_inputs_hash" >>"\$LOG"; echo h; }
+$(cat "$TMP/wbc.sh")
 U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy ALPINE_REF=a DEBIAN_REF=d
 NET_SUBNET=10.89.99.0/24 PROXY_IP=10.89.99.2 CONF='$TMP/conf' PROJECT_IMAGES='$TMP/conf/project-images'
 PROJECT_PLUGINS='$TMP/conf/project-plugins' PROJECT_MANIFESTS='$TMP/conf/project-manifests'
@@ -218,7 +263,7 @@ check "16 --plugins-only: no proxy/base build, goes on to step 7 as before" "$TM
    && grep -qx stale_build_containers '$TMP/tail.log' && hasnt '$TMP/t3' 'devices only'"
 
 tailrun 0 0 1 >"$TMP/t4" 2>&1; rc=$?
-check "16 --base-only with device options (BO-9): not device-only – goes on to the proxy image build" "$TMP/t4" eval \
+check "16 tail with base_only=1, devices_only=0 (a --base-only run, BO-9): goes on to the proxy image build, no 'devices only' line (option combination: dcase above; step 7 not reached here)" "$TMP/t4" eval \
   "[[ \$rc == 99 ]] && [[ \$(head -1 '$TMP/tail.log') == 'podman_build localhost/claude-box-proxy:new' ]] && hasnt '$TMP/t4' 'devices only'"
 
 # ---- 4. wiring (grep level): where the pieces sit in setup

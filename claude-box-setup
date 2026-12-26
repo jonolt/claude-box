@@ -1477,7 +1477,8 @@ log_start "$@"
 #   --usb-serial off    remove the serial enablement; without the option: keep it
 #   DEVICE-ONLY RUN: only --usb-dfu and/or --usb-serial (also 'off') given – steps 0–6c as always,
 #   then setup stops: the proxy, base and plugin images (step 7) and $PROJECT_IMAGES stay as they
-#   are. It needs an installed, current box (devices_only_ok) – else it aborts before step 1.
+#   are. It needs an installed, current box (devices_only_ok: images present, base image's pins and
+#   base-inputs labels equal to this script's) – else it aborts before step 1.
 #   Any other option (also a future one) makes it a normal run: the detection is an allowlist.
 #   Together with --update, --plugins-only or --base-only, or without options: that run as
 #   described above, with the device options applied in steps 6b/6c.
@@ -1622,15 +1623,169 @@ check_4c
 check_4d
 check_4e
 
+# write_base_ctx DIR – writes the base image's build context into DIR: Containerfile and
+# managed-settings.json (644), box-entry (755). Static text (quoted here-docs, nothing expanded),
+# so the base_inputs_hash of DIR is this script's base-inputs label: the base build (Claude image,
+# step "Build images") and devices_only_ok both write it with this function (BO-10 F.2). The text
+# is not indented (moved here unchanged in BO-11); the function ends at the line
+# '}   # write_base_ctx' (managed-settings.json's own '}' line is inside a here-doc).
+write_base_ctx() {  # write_base_ctx DIR
+local ctx=$1
+cat > "$ctx/Containerfile" <<'EOF'
+ARG DEBIAN_REF
+FROM ${DEBIAN_REF}
+# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
+# (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
+# Without --usb/--serial there is no device in the container – the programs then have no effect.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
+      dfu-util libusb-1.0-0 python3-serial \
+ && rm -rf /var/lib/apt/lists/*
+# Normal user in the container (UID 1000); Claude never runs as root
+# UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
+# (useradd alone would take the next free GID). Step 7 checks both (passwd, group) in every plugin image.
+RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
+# Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
+# COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
+# author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
+# change .git/config in the writable /work) and thereby pose as host-side (git@jonolt.eu).
+# Before installing, therefore ALWAYS review the ENTIRE commit range of a sandbox branch
+# (git diff/log master..<branch>, ALL authors) – never filter via 'git log --author=…'
+# – and do so in /srv/claude-reviewed/<project> after 'claude-box-review', never via
+# host git in the project folder (there the sandbox-changeable .git/config and hooks would apply).
+# Real provenance could only be stamped host-side at fetch/publish.
+# --system writes /etc/gitconfig: baked into the image, read-only, survives the cleaning of
+# /home/box (box-entry only affects the home). Change here if your identity is different.
+RUN git config --system user.name "jonolt" \
+ && git config --system user.email "claude@jonolt.eu"
+# Install Claude Code. The binary goes to /usr/local/bin instead of the home:
+# /home/box later is a volume that is only populated from the image on first start
+# – a binary there would never be renewed on image updates.
+# Download into a file first, then run it: with "curl | bash" a download
+# error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
+# sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
+# EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
+# The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
+# later RUN, so a Claude bump rebuilds only from this step on (in a plugin image: only its final
+# image – its sys and bodies images hold the lines above). Values: PINS in claude-box-setup.
+ARG CLAUDE_VERSION
+ARG INSTALL_SH_URL
+ARG INSTALL_SH_SHA256
+RUN test -n "$CLAUDE_VERSION" \
+ && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
+ && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
+ && HOME=/tmp/i bash /tmp/install.sh "$CLAUDE_VERSION" \
+ && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
+ && rm -rf /tmp/i /tmp/install.sh \
+ && v=$(claude --version) \
+ && if [ "${v%% *}" != "$CLAUDE_VERSION" ]; then echo "Claude Code is '$v', the pin is $CLAUDE_VERSION" >&2; exit 1; fi
+# Fixed rules that settings in the home cannot weaken (the system in the
+# container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
+# servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
+# (none can be added; installed plugins from one do not load; it also turns off the plugin scan
+# of ~/.claude/skills and /work/.claude/skills), disableSideloadFlags rejects
+# --plugin-dir/--plugin-url/--agents, syncClaudeAiPlugins false keeps out the plugins enabled
+# on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
+# A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
+# agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
+# The rm: a plugin image is built on its plugins' bodies image; step 7 aborts if the plugin builds
+# changed anything outside /opt/<name> and their declared @writes (never /etc/claude-code or
+# /etc/claude-box). The folder is rebuilt from nothing below anyway (defence in depth), and step 7
+# checks the result on the mounted image. rm/chmod/mkdir by absolute path: defence in depth – no
+# plugin ENV or PATH is set before the last lines of a plugin image's Containerfile.
+RUN /bin/rm -rf /etc/claude-code
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+# Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
+# (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
+# the image because the system is read-only. Without a mount it stays empty and has no effect.
+RUN : > /etc/claude-code/CLAUDE.md && /bin/chmod 644 /etc/claude-code/CLAUDE.md
+# Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
+# per-session managed-settings drop-in and the team folder are mounted read-only over them.
+# Without --team they stay empty and have no effect. The label tells 'start' they exist.
+RUN /bin/mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
+LABEL claude-box.team-mounts="1"
+# Cleans up the home at start, except for the login
+COPY box-entry /usr/local/bin/box-entry
+# The system in the container is read-only – a self-update would fail.
+# Updates only by rebuilding the image.
+# No telemetry/error reports: the proxy blocks these destinations anyway.
+# Deliberately NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: it also blocks the
+# feature-flag fetch, which disables Remote Control. Claude stays in the box either way.
+ENV DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1
+USER box
+ENTRYPOINT ["/usr/local/bin/box-entry"]
+# By absolute path (start does the same): defence in depth – in a plugin image the plugins' @path
+# folders are in PATH (after the system's).
+CMD ["/usr/local/bin/claude"]
+# The pins this image was built with. 'start' (T7b) compares a plugin image's label with
+# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
+# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
+ARG DEBIAN_REF
+LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
+# The base build's input files that a plugin image takes too (this Containerfile, managed-settings.json,
+# box-entry): sha256 from setup (base_inputs_hash). 'start' (T7b) refuses a plugin image whose label
+# differs from the base image's – a base change without a pin bump, or a plugin image older than this
+# label (rebuild it: sudo claude-box-setup --plugins-only). Declared last: no RUN's cache depends on it.
+ARG BASE_INPUTS
+LABEL claude-box.base-inputs="${BASE_INPUTS}"
+EOF
+cat > "$ctx/managed-settings.json" <<'EOF'
+{
+  "allowManagedHooksOnly": true,
+  "allowManagedPermissionRulesOnly": true,
+  "allowedMcpServers": [],
+  "strictKnownMarketplaces": [],
+  "disableSideloadFlags": true,
+  "syncClaudeAiPlugins": false
+}
+EOF
+cat > "$ctx/box-entry" <<'EOF'
+#!/bin/sh
+# Clean the home (everything except the login) when 'start' sets BOX_WIPE=1 – it does that
+# only for the FIRST session of a batch (counter 0->1). Otherwise a session (e.g. hijacked
+# via prompt injection) could leave hooks, permissions, MCP servers, .bashrc or CLAUDE.md
+# behind that take effect in a later session. Further concurrent sessions
+# (BOX_WIPE=0) share the same home and leave it untouched; 'start --recover' also sets
+# 0 to deliberately keep leftovers of an earlier session.
+# Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
+# MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
+# rm and find by absolute path: in a plugin image the plugins' @path folders are in PATH. PATH
+# itself is left alone – the command below (exec "$@") runs with the image's PATH.
+set -eu
+cd /home/box
+if [ "${BOX_WIPE:-0}" = 1 ]; then
+  # Symlinks at these locations could point elsewhere – remove them
+  for f in .claude .claude.json .claude/.credentials.json; do
+    if [ -L "$f" ]; then /bin/rm -f -- "$f"; fi
+  done
+  /usr/bin/find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec /bin/rm -rf -- {} +
+  if [ -d .claude ]; then
+    /usr/bin/find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec /bin/rm -rf -- {} +
+  fi
+fi
+# Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
+# would otherwise override the -w /work from 'start', and Claude would run in the persistent
+# home volume instead of the short-lived /work tmpfs (without size limit and without noexec).
+cd /work
+exec "$@"
+EOF
+chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
+chmod 755 "$ctx/box-entry"
+}   # write_base_ctx
+
 # Device-only run: it builds no image, so the box must be installed and current already – checked
 # in this order, each with its own hint: the user; claude's runtime dir (linger, step 3) and a
 # podman that answers as claude; both images 'start' needs (podman image exists, as start checks
-# them); the base image's claude-box.pins label equal to this script's pins (the check of step 7
-# with --plugins-only; start compares plugin images against it). The proxy image has no pins label.
-# Read-only; before step 1, so nothing is changed when it aborts.
+# them); the base image's claude-box.pins label equal to this script's pins, then its
+# claude-box.base-inputs label equal to this script's base-inputs hash (both: the checks of step 7
+# with --plugins-only; start compares plugin images against the base image, never the base image
+# against the script – BO-10 F.2). The proxy image has neither label: an older proxy is not detected.
+# Read-only (the base context goes to a temp folder, removed before any abort); before step 1, so
+# nothing is changed when it aborts.
 claude_runtime_dir() { echo "/run/user/$(id -u "$U")"; }
 devices_only_ok() {
-  local img rt bpins again="then this command again"
+  local img rt bpins bbi bctx want again="then this command again"
   id "$U" &>/dev/null \
     || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
              "run first: sudo claude-box-setup   (without options), $again"
@@ -1653,9 +1808,24 @@ devices_only_ok() {
     || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built with other pins than this script's" \
              "image: ${bpins@Q}" "pins:  $pins_str" \
              "run plain: sudo claude-box-setup   (rebuilds the images with these pins), $again"
-  # Only the pins are compared: a base image whose Containerfile or fixed rules changed without a
-  # pin bump passes. Its build time goes on the "devices only" line, so an old image shows (G5
-  # Franks@opus.4). Information only – unreadable is "unknown"; printable characters, at most 40.
+  # … and from this script's base input files (Containerfile, managed-settings.json, box-entry):
+  # a reviewed setup that changes one of them without a pin bump (e.g. a fixed rule) must not leave
+  # the old base running behind a "devices only" line. The context is written as the base build
+  # writes it (write_base_ctx) and hashed the same way. ASSUMPTION: a failing write (/tmp full)
+  # ends the run by set -e and leaves that temp folder in /tmp (on_exit is not registered yet).
+  bctx=$(mktemp -d)
+  write_base_ctx "$bctx"
+  want=$(base_inputs_hash "$bctx") || want=""
+  rm -rf -- "$bctx"
+  [[ -n $want ]] || abort "✗ ABORT: cannot hash the base image's build inputs (a temp folder in ${TMPDIR:-/tmp})"
+  bbi=$(image_base_inputs "$IMAGE") || bbi=""
+  [[ $bbi == "$want" ]] \
+    || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built from other input files than this script's" \
+             "(Containerfile, managed-settings.json, box-entry – or by a setup older than the base-inputs label)" \
+             "image:  ${bbi@Q}" "script: $want" \
+             "run plain: sudo claude-box-setup   (rebuilds the images from these files), $again"
+  # Its build time goes on the "devices only" line, so an old image shows (G5 Franks@opus.4).
+  # Information only – unreadable is "unknown"; printable characters, at most 40.
   base_created=$(as_claude podman image inspect --format '{{.Created}}' "$IMAGE" 2>/dev/null | head -1 \
                  | LC_ALL=C tr -cd '[:print:]' | cut -c1-40) || base_created=""
   return 0
@@ -2595,147 +2765,7 @@ fi   # plugins_only
 
 # Claude image: a Debian with Claude Code, git and dfu-util in it
 ctx=$(mktemp -d); chmod 755 "$ctx"
-cat > "$ctx/Containerfile" <<'EOF'
-ARG DEBIAN_REF
-FROM ${DEBIAN_REF}
-# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
-# (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
-# Without --usb/--serial there is no device in the container – the programs then have no effect.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
-      dfu-util libusb-1.0-0 python3-serial \
- && rm -rf /var/lib/apt/lists/*
-# Normal user in the container (UID 1000); Claude never runs as root
-# UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
-# (useradd alone would take the next free GID). Step 7 checks both (passwd, group) in every plugin image.
-RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
-# Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
-# COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
-# author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
-# change .git/config in the writable /work) and thereby pose as host-side (git@jonolt.eu).
-# Before installing, therefore ALWAYS review the ENTIRE commit range of a sandbox branch
-# (git diff/log master..<branch>, ALL authors) – never filter via 'git log --author=…'
-# – and do so in /srv/claude-reviewed/<project> after 'claude-box-review', never via
-# host git in the project folder (there the sandbox-changeable .git/config and hooks would apply).
-# Real provenance could only be stamped host-side at fetch/publish.
-# --system writes /etc/gitconfig: baked into the image, read-only, survives the cleaning of
-# /home/box (box-entry only affects the home). Change here if your identity is different.
-RUN git config --system user.name "jonolt" \
- && git config --system user.email "claude@jonolt.eu"
-# Install Claude Code. The binary goes to /usr/local/bin instead of the home:
-# /home/box later is a volume that is only populated from the image on first start
-# – a binary there would never be renewed on image updates.
-# Download into a file first, then run it: with "curl | bash" a download
-# error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
-# sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
-# EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
-# The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
-# later RUN, so a Claude bump rebuilds only from this step on (in a plugin image: only its final
-# image – its sys and bodies images hold the lines above). Values: PINS in claude-box-setup.
-ARG CLAUDE_VERSION
-ARG INSTALL_SH_URL
-ARG INSTALL_SH_SHA256
-RUN test -n "$CLAUDE_VERSION" \
- && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
- && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
- && HOME=/tmp/i bash /tmp/install.sh "$CLAUDE_VERSION" \
- && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
- && rm -rf /tmp/i /tmp/install.sh \
- && v=$(claude --version) \
- && if [ "${v%% *}" != "$CLAUDE_VERSION" ]; then echo "Claude Code is '$v', the pin is $CLAUDE_VERSION" >&2; exit 1; fi
-# Fixed rules that settings in the home cannot weaken (the system in the
-# container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
-# servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
-# (none can be added; installed plugins from one do not load; it also turns off the plugin scan
-# of ~/.claude/skills and /work/.claude/skills), disableSideloadFlags rejects
-# --plugin-dir/--plugin-url/--agents, syncClaudeAiPlugins false keeps out the plugins enabled
-# on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
-# A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
-# agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
-# The rm: a plugin image is built on its plugins' bodies image; step 7 aborts if the plugin builds
-# changed anything outside /opt/<name> and their declared @writes (never /etc/claude-code or
-# /etc/claude-box). The folder is rebuilt from nothing below anyway (defence in depth), and step 7
-# checks the result on the mounted image. rm/chmod/mkdir by absolute path: defence in depth – no
-# plugin ENV or PATH is set before the last lines of a plugin image's Containerfile.
-RUN /bin/rm -rf /etc/claude-code
-COPY managed-settings.json /etc/claude-code/managed-settings.json
-# Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
-# (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
-# the image because the system is read-only. Without a mount it stays empty and has no effect.
-RUN : > /etc/claude-code/CLAUDE.md && /bin/chmod 644 /etc/claude-code/CLAUDE.md
-# Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
-# per-session managed-settings drop-in and the team folder are mounted read-only over them.
-# Without --team they stay empty and have no effect. The label tells 'start' they exist.
-RUN /bin/mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
-LABEL claude-box.team-mounts="1"
-# Cleans up the home at start, except for the login
-COPY box-entry /usr/local/bin/box-entry
-# The system in the container is read-only – a self-update would fail.
-# Updates only by rebuilding the image.
-# No telemetry/error reports: the proxy blocks these destinations anyway.
-# Deliberately NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: it also blocks the
-# feature-flag fetch, which disables Remote Control. Claude stays in the box either way.
-ENV DISABLE_AUTOUPDATER=1 \
-    DISABLE_TELEMETRY=1 \
-    DISABLE_ERROR_REPORTING=1
-USER box
-ENTRYPOINT ["/usr/local/bin/box-entry"]
-# By absolute path (start does the same): defence in depth – in a plugin image the plugins' @path
-# folders are in PATH (after the system's).
-CMD ["/usr/local/bin/claude"]
-# The pins this image was built with. 'start' (T7b) compares a plugin image's label with
-# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
-# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
-ARG DEBIAN_REF
-LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
-# The base build's input files that a plugin image takes too (this Containerfile, managed-settings.json,
-# box-entry): sha256 from setup (base_inputs_hash). 'start' (T7b) refuses a plugin image whose label
-# differs from the base image's – a base change without a pin bump, or a plugin image older than this
-# label (rebuild it: sudo claude-box-setup --plugins-only). Declared last: no RUN's cache depends on it.
-ARG BASE_INPUTS
-LABEL claude-box.base-inputs="${BASE_INPUTS}"
-EOF
-cat > "$ctx/managed-settings.json" <<'EOF'
-{
-  "allowManagedHooksOnly": true,
-  "allowManagedPermissionRulesOnly": true,
-  "allowedMcpServers": [],
-  "strictKnownMarketplaces": [],
-  "disableSideloadFlags": true,
-  "syncClaudeAiPlugins": false
-}
-EOF
-cat > "$ctx/box-entry" <<'EOF'
-#!/bin/sh
-# Clean the home (everything except the login) when 'start' sets BOX_WIPE=1 – it does that
-# only for the FIRST session of a batch (counter 0->1). Otherwise a session (e.g. hijacked
-# via prompt injection) could leave hooks, permissions, MCP servers, .bashrc or CLAUDE.md
-# behind that take effect in a later session. Further concurrent sessions
-# (BOX_WIPE=0) share the same home and leave it untouched; 'start --recover' also sets
-# 0 to deliberately keep leftovers of an earlier session.
-# Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
-# MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
-# rm and find by absolute path: in a plugin image the plugins' @path folders are in PATH. PATH
-# itself is left alone – the command below (exec "$@") runs with the image's PATH.
-set -eu
-cd /home/box
-if [ "${BOX_WIPE:-0}" = 1 ]; then
-  # Symlinks at these locations could point elsewhere – remove them
-  for f in .claude .claude.json .claude/.credentials.json; do
-    if [ -L "$f" ]; then /bin/rm -f -- "$f"; fi
-  done
-  /usr/bin/find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec /bin/rm -rf -- {} +
-  if [ -d .claude ]; then
-    /usr/bin/find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec /bin/rm -rf -- {} +
-  fi
-fi
-# Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
-# would otherwise override the -w /work from 'start', and Claude would run in the persistent
-# home volume instead of the short-lived /work tmpfs (without size limit and without noexec).
-cd /work
-exec "$@"
-EOF
-chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
-chmod 755 "$ctx/box-entry"
+write_base_ctx "$ctx"   # Containerfile, managed-settings.json, box-entry (the function is above devices_only_ok)
 # The claude-box.base-inputs label of this run (base image and, in step 7, every plugin final image);
 # in every mode: --plugins-only compares it with the live base image's label
 base_inputs=$(base_inputs_hash "$ctx") || abort "✗ ABORT: cannot hash the base image's build inputs ($ctx)"

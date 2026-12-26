@@ -96,12 +96,13 @@ Mitigation, enforced by `claude-box-review`:
   own hint: user `claude` missing; claude's runtime dir `/run/user/<uid>` missing (linger) or
   `podman info` failing as claude (reported as such, not as a missing image); the base or proxy
   image missing (first install); the base image's `claude-box.pins` label differing from the
-  script's pins (pins bumped, not rebuilt yet). Then run plain `sudo claude-box-setup` first and
-  the device command again. "Current" is checked only that far: the label holds the base image's
-  pins (Debian, Claude Code version, installer URL and sha256); the proxy image has no pins label,
-  so a proxy built from an older Alpine pin (or an older setup) is not detected, nor a base image
-  change without a pin bump (e.g. an edited Containerfile) – a device-only run does not refresh
-  them; plain `sudo claude-box-setup` does. Neither a plugin file, the mapping nor
+  script's pins (pins bumped, not rebuilt yet); its `claude-box.base-inputs` label differing from
+  the hash of this script's base input files (Containerfile, `managed-settings.json`, `box-entry`
+  changed without a pin bump, e.g. by a newer reviewed setup – as `--plugins-only` checks it). Then
+  run plain `sudo claude-box-setup` first and the device command again. "Current" is checked only
+  that far: the proxy image has neither label, so a proxy built from an older Alpine pin (or an
+  older setup) is not detected, nor what the base build downloads (apt packages: `--update`) – a
+  device-only run does not refresh them; plain `sudo claude-box-setup` does. Neither a plugin file, the mapping nor
   `project-images` is read in a device-only run. Combined with `--update`, `--plugins-only` or
   `--base-only`, the device options are applied (steps 6b/6c) and the images are built as that
   option says – e.g. `--base-only --usb-serial …` builds the proxy and base image, applies the
