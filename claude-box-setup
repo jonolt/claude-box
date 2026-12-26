@@ -1453,6 +1453,13 @@ if (( base_only )); then
 else
   plugins_snapshot "$snap"
   (( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
+  # $PROJECT_IMAGES as step 7 reads it (read_project_images, same test): a bad one aborts HERE,
+  # before step 1 – not after the base build and go-live. (--base-only only reports it, in step 7.)
+  if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]]; then
+    root_policy f "$PROJECT_IMAGES" \
+      || abort "✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink) – nothing changed" \
+               "make it a regular file, owner root, mode 644 (a symlink: replace it by the file), then run setup again"
+  fi
 fi
 
 # STEP 1 – dedicated user "claude"
@@ -2530,8 +2537,12 @@ plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
 # verified (unmap_projects, after the loop): an abort before that removes none of their images.
 read_project_images
 if (( ${#PROJECTS[@]} == 0 )); then
-
-  echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
+  # no mapping file while plugin images exist: unmap_projects' notice follows (same test) – no ✓
+  if (( ! MAPPING_PRESENT )) && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    echo "7 · plugins: no mapping file (see the notice below)"
+  else
+    echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
+  fi
 else
   install -d -m 755 -o root -g root "$PROJECT_MANIFESTS"
 fi

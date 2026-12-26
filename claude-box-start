@@ -248,6 +248,15 @@ project_image_entry() {
           "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)" \
           "setup stops at the first mapped project that fails – if one does, fix it or remove its line first"
   fi
+  # The mapping file missing altogether (neither -e nor -L, as setup tests it): setup unmaps nothing
+  # and does not recreate it while plugin images exist – a setup run would not drop the entry
+  if (( ! mapped )) && [[ -n $id && ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]]; then
+    abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES, but $PROJECT_PLUGINS does not exist" \
+          "nothing started (neither image is chosen silently). Setup does not recreate that file while plugin images" \
+          "exist, and a run without it unmaps nothing (it would not drop this entry): put it back from your reviewed" \
+          "copy, then start again. (An EMPTY file unmaps every project – setup then removes all plugin images not" \
+          "in use; mapping them again means full rebuilds.)"
+  fi
   if (( ! mapped )) && [[ -n $id ]]; then
     abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES but no line in $PROJECT_PLUGINS" \
           "(unmapped by hand, setup not re-run) – nothing started (neither image is chosen silently)" \

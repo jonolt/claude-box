@@ -1191,7 +1191,11 @@ pie snapdevice
 check "T7b: entry present, mapping line removed -> abort" "$PIE/out" aborted 'but no line in'
 rm -f "$PIE/plugins"
 pie snapdevice
-check "T7b: entry present, project-plugins missing -> abort" "$PIE/out" aborted 'but no line in'
+check "T7b: entry present, project-plugins missing -> abort" "$PIE/out" aborted 'does not exist'
+check "T7b (BO-7 item 1, BO-6 F.3): project-plugins missing -> leads with the missing file, put it back; no --plugins-only advice" "$PIE/out" eval \
+  "aborted \"has a verified image in $PIE/images, but $PIE/plugins does not exist\" && [[ \$(head -1 '$PIE/out') == *'does not exist' ]] \
+   && has '$PIE/out' 'put it back from your reviewed' && has '$PIE/out' 'unmaps nothing' && has '$PIE/out' 'An EMPTY file unmaps every project' \
+   && ! has '$PIE/out' 'plugins-only' && ! has '$PIE/out' 'it drops the entry' && ! has '$PIE/out' 'but no line in'"
 # root_policy: each existing file is checked, whatever the other holds
 printf 'snapdevice: %s\n' "$ID2" >"$PIE/images"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"; RP_BAD=$PIE/images
 pie snapdevice
@@ -1618,6 +1622,35 @@ check "base-only: a broken project-plugins line does not block --base-only (not 
 sn 0
 check "base-only control: without --base-only the same line aborts before step 1" "$BO/out" eval \
   "(( rc == 1 )) && has '$BO/out' \"not 'project: plugin …'\" && ! grep -q '^SNAP-DONE' '$BO/out'"
+# BO-7 item 1 (BO-6 F.1): a project-images that step 7 would refuse aborts in preflight (the
+# snapshot block, before step 1), not after the base build; --base-only only reports it in step 7
+sni() {  # sni BASE_ONLY dangling|bad|regular – the snapshot block, no mapping file
+  rm -rf -- "$BO/sni"; mkdir -p "$BO/sni"
+  case $2 in
+    dangling) ln -s -- "$BO/sni/nonexistent" "$BO/sni/project-images" ;;
+    bad|regular) printf 'alpha: %s\n' "$(printf '1%.0s' {1..64})" >"$BO/sni/project-images" ;;
+  esac
+  ( T; export TMPDIR=$BO/tmpd; kind=$2
+    CONF=$BO/sni PROJECT_PLUGINS=$BO/sni/project-plugins PROJECT_IMAGES=$BO/sni/project-images PLUGIN_DIR=$BO/sni/plugins base_only=$1
+    # as setup's: no symlink, a regular file; 'bad' = the file is not root's
+    root_policy() { [[ ! -L $2 ]] && { [[ $1 == f && -f $2 ]] || [[ $1 == d && -d $2 ]]; } && [[ $kind != bad || $2 != "$PROJECT_IMAGES" ]]; }
+    source "$BO/snap.sh"; echo "SNAP-DONE"; rm -rf -- "$snap" ) >"$BO/out" 2>&1
+  rc=$?
+}
+for k in dangling bad; do
+  sni 0 "$k"
+  check "BO-7 item 1 (BO-6 F.1): full run, project-images $k -> abort in preflight (before step 1), nothing changed" "$BO/out" eval \
+    "(( rc == 1 )) && has '$BO/out' 'project-images is not a root-owned file nobody else can write (or a symlink) – nothing changed' \
+     && ! grep -q '^SNAP-DONE' '$BO/out'"
+done
+sni 0 regular
+check "BO-7 item 1 control: full run, a good project-images passes preflight" "$BO/out" eval "(( rc == 0 )) && grep -qx SNAP-DONE '$BO/out'"
+sni 1 dangling
+check "BO-7 item 1: --base-only does not check project-images in preflight (step 7 reports it)" "$BO/out" eval \
+  "(( rc == 0 )) && grep -qx SNAP-DONE '$BO/out' && ! has '$BO/out' 'project-images is not'"
+check "BO-7 item 1: the preflight check is in the snapshot block, after plugins_snapshot" "$BO/snap.sh" eval \
+  "l1=\$(lineof '$BO/snap.sh' '  plugins_snapshot \"\$snap\"'); l2=\$(lineof '$BO/snap.sh' '    root_policy f \"\$PROJECT_IMAGES\" \\'); \
+   [[ -n \$l1 && -n \$l2 ]] && (( l1 < l2 ))"
 
 # BO-3 F.3: step 6's project-plugins template – under --base-only not created when plugin images
 # exist (project-images or project-manifests/); otherwise as before (cut out of setup as committed)
@@ -1907,10 +1940,18 @@ fr_notice() {  # fr_notice OUT – exactly one notice: missing, not created, not
 }
 check "full run (BO-5 item 2): one notice per run – missing, not created, nothing unmapped, put it back or create it on purpose" "$BO/fr-out.2" eval \
   "fr_notice '$BO/fr-out.1' && fr_notice '$BO/fr-out.2'"
+fr_nomap() {  # fr_nomap OUT – the '·' line instead of the '✓', before the notice
+  grep -qxF '7 · plugins: no mapping file (see the notice below)' "$1" && ! has "$1" '7 ✓ plugins: no project mapped' \
+    && (( $(lineof "$1" '7 · plugins: no mapping file') < $(lineof "$1" 'project-plugins does not exist') ))
+}
+check "BO-7 item 1 (BO-6 F.2): no mapping file, plugin images exist -> '7 · … no mapping file (see the notice below)', no '✓', notice after it" "$BO/fr-out.1" eval \
+  "fr_nomap '$BO/fr-out.1' && fr_nomap '$BO/fr-out.2'"
 fr_init none
 fr 1
 check "full run (BO-5 item 2) control: first install -> the template is written as before, no notice" "$BO/fr-out.1" eval \
   "(( rc == 0 )) && grep -qF '# Image plugins per project (claude-box-setup step 7)' '$BO/fr/project-plugins' && ! has '$BO/fr-out.1' 'does not exist'"
+check "BO-7 item 1 (BO-6 F.2) control: first install (template written this run) keeps '7 ✓ plugins: no project mapped'" "$BO/fr-out.1" eval \
+  "grep -qF '7 ✓ plugins: no project mapped (map one in $BO/fr/project-plugins)' '$BO/fr-out.1' && ! has '$BO/fr-out.1' 'no mapping file'"
 check "base-only: --plugins-only and --base-only share one pins reader (image_pins); --base-only compares with the base label and pins_str" "$S7" eval \
   "[[ \$(grep -c '{{index .Labels \"claude-box.pins\"}}' '$SETUP') == 1 ]] && grep -qF 'bpins=\$(image_pins \"\$IMAGE\") || bpins=\"\"' '$S7' \
    && grep -qF 'if ppins=\$(image_pins \"\${proj_image[\$p]}\") && [[ -n \$bpins && \$ppins == \"\$bpins\" ]]; then' '$S7' \
