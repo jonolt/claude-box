@@ -78,7 +78,7 @@
 #   The asset names match the facts bundle's sha256.sum (:43, :154); the release URL pattern is
 #   recalled, not checked (no github in the box): a wrong one fails the download loudly.
 #
-# What is pinned NOW (v2: NRF-5 findings 2 and 3, D-98 g; NRF-20 item 4) – and what is not:
+# What is pinned NOW (v3: NRF-5 findings 2 and 3, D-98 g; NRF-20 item 4; NRF-22 item 1) – and what is not:
 #   pinned:     the sdk-nrf commit (NCS_COMMIT, v2); the other Python packages of the venv at the
 #               versions host build 5b installed (pip_constraints(), v2: name==version, no hashes;
 #               see there); west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
@@ -92,13 +92,13 @@
 #               not in the facts bundle. VERIFY BEFORE USE after the first host build:
 #               grep -n 'revision:' ncs/zephyr/west.yml for non-SHA values in the allowlist
 #               (NRF-6 new finding 6; [INFERENCE], conf 5).
-#   NOT pinned: the NCS manifest
-#               projects whose revision is a tag, not a SHA – mcuboot, mbedtls, oberon-psa-crypto,
-#               trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3), memfault-firmware-sdk (1.47.0)
-#               (facts ncs-west.yml:131,144,148,152,156,260) – a moved tag there goes unnoticed
-#               until NCS_FREEZE_SHA256 is set (still empty in v2: D-155, the raw freeze sha256 of
-#               host builds 4 and 5b differs; pinned on the NORMALISED sha256 once two host builds
-#               agree); the projects that bsim's import brings (bsim
+#   pinned (v3, NRF-22 item 1): the frozen manifest (NCS_FREEZE_SHA256, the NORMALISED freeze on
+#               which host builds 4 and 5b agree; D-155, D-166) – every active project's revision,
+#               among them the NCS manifest projects whose revision is a tag, not a SHA – mcuboot,
+#               mbedtls, oberon-psa-crypto, trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3),
+#               memfault-firmware-sdk (1.47.0) (facts ncs-west.yml:131,144,148,152,156,260): a moved
+#               tag there now FAILS the build after west update (it went unnoticed in v1 and v2).
+#   NOT pinned: the projects that bsim's import brings (bsim
 #               itself is at a SHA, but it imports its own manifest with path-prefix tools; those
 #               revisions are unknown here, facts ncs-west.yml:262-267; 'west list | grep
 #               "^tools/"' after the host build); any allowlisted zephyr module whose
@@ -116,18 +116,18 @@
 #               dependencies: … done", "Successfully built docopt"). Still VERIFY BEFORE USE:
 #               the setuptools/wheel VERSIONS – pip does not print them without -v, so the
 #               log does not name them (the stricter fix, a hashed setuptools then
-#               --no-build-isolation, is not done in v1 or v2).
+#               --no-build-isolation, is not done in v1, v2 or v3).
 #   mechanism: NCS_FREEZE_SHA256 = the sha256 of the NORMALISED 'west manifest --freeze
 #     --active-only' (freeze_norm sorts the group-filter items, D-155; BUILD-INFO 'west-freeze
 #     normalised sha256', the build log prints the whole freeze; empty: record only, set: a mismatch
-#     fails the build); pip_constraints() = a constraints block (filled in v2;
+#     fails the build – set since v3, NRF-22 item 1); pip_constraints() = a constraints block (filled in v2;
 #     /opt/ncs3-4/pip-constraints.txt is always written: the lock's 9 name==version lines, then the
 #     block's lines, and the requirements install gets -c with it; BUILD-INFO names its sha256).
 #     Done in v2 (NRF-20 item 4): BUILD-INFO-5b line 1 -> NCS_COMMIT, its '--- pip freeze' lines ->
-#     pip_constraints() (minus the lock's 9). Still to do: the 'west-freeze normalised sha256' of two
-#     host builds, once equal -> NCS_FREEZE_SHA256, then bump @version. Hashes (pip
+#     pip_constraints() (minus the lock's 9). Done in v3 (NRF-22 item 1): NCS_FREEZE_SHA256 = the
+#     normalised freeze sha256 on which host builds 4 and 5b agree (see NCS_FREEZE_SHA256). Hashes (pip
 #     --require-hashes) for the requirements beyond west's lock only later, if pip accepts them
-#     for this set: NOT done in v1 or v2.
+#     for this set: NOT done in v1, v2 or v3.
 #   zephyr's west lock was compiled '--universal --python-version 3.12' (facts
 #     requirements-west.txt:2) and the image's Debian python3 is newer. MEASURED (first host
 #     build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the hashed install of the lock's 9 lines worked on the image's
@@ -285,7 +285,8 @@
 #
 # Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
 # SHAs as the manifest names them; nrf's commit pinned by NCS_COMMIT since v2; zephyr's commit
-# pinned by ZEPHYR_COMMIT), the Zephyr SDK release assets (sha256 against the release's own
+# pinned by ZEPHYR_COMMIT; the whole active manifest – tag revisions included – by the normalised
+# freeze sha256 NCS_FREEZE_SHA256 since v3), the Zephyr SDK release assets (sha256 against the release's own
 # sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (west and its
 # dependencies by zephyr's hashed lock; the rest at build 5b's versions by pip_constraints() since v2,
 # no hashes; recorded by pip freeze).
@@ -314,9 +315,16 @@ ZEPHYR_URL=https://github.com/nrfconnect/sdk-zephyr
 SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
 # sha256 of the NORMALISED 'west manifest --freeze --active-only' (freeze_norm: the group-filter items
 # sorted; D-155, NRF-20 item 3; BUILD-INFO 'west-freeze normalised sha256'; findings 3, D-98 g; D-136).
-# Empty: recorded, not compared. Pinned only after two host builds give the same normalised value
-# (D-155); then a moved tag in the manifest fails
-NCS_FREEZE_SHA256=""
+# Empty: recorded, not compared. Set: a mismatch FAILS the build (a moved tag in the manifest).
+# PINNED in v3 (Gibbs, NRF-22 item 1; D-155, D-166) – two host builds agree on it. Evidence [MEASURED,
+# Gibbs in the box, team/nrf-plugin/freeze-perm-test.py, python3 -I, Python 3.13.5; re-run by McGee
+# for NRF-22 with the same result]: of the 5040 orders of the 7 top-level group-filter lines of
+# host build 5b's freeze (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:26-304), exactly one reproduces
+# host build 4's raw sha256 6c229c10…0721c32 (2026-12-26-ubuntu-ncs3-4-build-4.log:4484) – -babblesim,
+# -find-my, -doc-internal, -dragoon, -libmodem, -nrf-802154, -bsec – and the text as it stands
+# reproduces build 5b's fc3b3477…e634 (build-5b log :4569). So builds 4 and 5b differ ONLY in that
+# order, and both normalise to this value
+NCS_FREEZE_SHA256="9b2960990a2e08c7ea92b4ee5e57771351e312867a95a362833d7ddea0094bca"
 # sha256 of $P/ncs/.west/config as host build 5b's selftest left it (MEASURED, 2026-12-26-ubuntu-ncs3-4-build-5b.log
 # :5019, the 'after' value; D-147, NRF-20 item 1). Informational: build() logs whether the pre-set file equals it
 WEST_CFG_5B_SHA256="79a3a552e12b02b816d966caf0c9689708dfde1d812271e599c76ef467b33943"
@@ -609,11 +617,12 @@ fail() { echo "ncs3-4: $*" >&2; exit 1; }
 # items of the top-level 'group-filter:' list (lines '  - …' right below '  group-filter:') sorted
 # bytewise, every other line unchanged and in place (D-155, NRF-20 item 3). Why: host builds 4 and 5b
 # froze the same revisions (Gibbs: the 148 revision lines sorted are identical) but the raw sha256
-# differs (build-4 log :4484 6c229c10…1c32, build-5b log :4569 fc3b3477…e634). Build 5b's freeze
+# differs (build-4 log :4484 6c229c10…1c32, build-5b log :4569 fc3b3477…e634), and the group-filter
+# order is the ONLY difference (MEASURED since NRF-22, see NCS_FREEZE_SHA256). Build 5b's freeze
 # (BUILD-INFO-5b :25-304, [FILE]; raw sha256 recomputed from it = fc3b3477…e634) lists the group-filter
 # as -nrf-802154, -find-my, -dragoon, -bsec, -babblesim, -libmodem, -doc-internal, while NCS's west.yml
 # has -nrf-802154, -dragoon, -find-my, -babblesim, -libmodem, -bsec, -doc-internal, +optional, +testing
-# (facts ncs-west.yml:44-53): a permutation, the '+' items dropped. SUSPECTED cause (conf 7,
+# (facts ncs-west.yml:44-53): a permutation, the '+' items dropped. SUSPECTED cause of the order (conf 7,
 # [INFERENCE]; west's source is not in the facts bundle, its internals [MEMORY]): west 1.4.0 builds the
 # frozen group-filter from a Python set of disabled groups, whose iteration order for str items depends
 # on the per-process hash seed (PYTHONHASHSEED random by default) – in the box, Python 3.13.5 iterates

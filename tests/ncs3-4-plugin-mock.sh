@@ -152,11 +152,14 @@ pins_ok() {
 }
 check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex (recorded, not invented)" - pins_ok "$PLUGIN"
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
-check "pins (D-98 g, D-155): NCS_FREEZE_SHA256 still empty (pinned only after two host builds agree); the header says what is NOT pinned" - eval \
-  'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" \
-   && grep -qF "What is pinned NOW (v2" "$PLUGIN" && ! grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "pinned:     the sdk-nrf commit (NCS_COMMIT, v2)" "$PLUGIN" \
-   && grep -qF "NOT done in v1 or v2" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
-   && grep -qF "the FILES of the Python" "$PLUGIN" && grep -qF "still empty in v2: D-155" "$PLUGIN" && ! grep -qF "pinnable, NOT pinned yet" "$PLUGIN" \
+check "pins (D-98 g, D-155, NRF-22 item 1): NCS_FREEZE_SHA256 = the normalised freeze sha256 on which host builds 4 and 5b agree, with its evidence; the header says what is and is NOT pinned" - eval \
+  'grep -qxF "NCS_FREEZE_SHA256=\"9b2960990a2e08c7ea92b4ee5e57771351e312867a95a362833d7ddea0094bca\"" "$PLUGIN" \
+   && grep -qF "# PINNED in v3 (Gibbs, NRF-22 item 1; D-155, D-166) – two host builds agree on it." "$PLUGIN" \
+   && grep -qF "of the 5040 orders of the 7 top-level group-filter lines of" "$PLUGIN" && grep -qF "So builds 4 and 5b differ ONLY in that" "$PLUGIN" \
+   && grep -qF "#   pinned (v3, NRF-22 item 1): the frozen manifest (NCS_FREEZE_SHA256" "$PLUGIN" && ! grep -qF "a moved tag there goes unnoticed" "$PLUGIN" \
+   && grep -qF "What is pinned NOW (v3" "$PLUGIN" && ! grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "pinned:     the sdk-nrf commit (NCS_COMMIT, v2)" "$PLUGIN" \
+   && grep -qF "NOT done in v1, v2 or v3" "$PLUGIN" && ! grep -qF "NOT done in v1 or v2" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
+   && grep -qF "the FILES of the Python" "$PLUGIN" && ! grep -qF "still empty in v2" "$PLUGIN" && ! grep -qF "Still to do: the '"'"'west-freeze normalised sha256'"'"' of two" "$PLUGIN" && ! grep -qF "pinnable, NOT pinned yet" "$PLUGIN" \
    && ! grep -qF "NCS_COMMIT stays empty" "$PLUGIN" && ! grep -qF "empty in v1" "$PLUGIN" \
    && ! grep -qF "a moved tag or a replaced release then fails the build" "$PLUGIN"'
 check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT = host build 5b's BUILD-INFO line 1 (NRF-20 item 4)" - eval \
@@ -681,14 +684,16 @@ chmod 755 "$B"/*
 nb=0
 # runbuild OUT [SHELL-SNIPPET] [ENV…] – O: the fake /opt/ncs3-4 of this run; the snippet runs after the
 # plugin's variables and after the pins are set to the fakes (SDK_SUM_SHA256: the fake release's
-# sha256.sum; ZEPHYR_COMMIT and NCS_COMMIT: the fake git's defaults) – the plugin's real pins are checked in section 0
+# sha256.sum; ZEPHYR_COMMIT and NCS_COMMIT: the fake git's defaults; NCS_FREEZE_SHA256 empty, record
+# only, since the fake freezes differ per run – b7f/b7g/b7q/b7r set it, b7z keeps the plugin's real pin,
+# NRF-22 item 1) – the plugin's real pins are checked in section 0
 runbuild() {
   local o=$1 snip=${2-}; shift; shift || true; nb=$((nb + 1)); O=$TMP/opt-b$nb; mkdir -p "$O"; : >"$B/log"
   rm -rf "$TMP/dl"
   # the build HOME: fresh and empty, like setup's 'mkdir -p /tmp/h && HOME=/tmp/h' (host log :4011);
   # the plugin file where setup's COPY puts it (log :4010)
   BH=$TMP/bhome-$nb; rm -rf "$BH"; mkdir -p "$BH"; cp "$PLUGIN" "$O/.plugin"
-  snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; NCS_COMMIT=1111111111111111111111111111111111111111; $snip"
+  snip="SDK_SUM_SHA256=$(sha256sum "$TMP/rel/sha256.sum" | cut -d' ' -f1); ZEPHYR_COMMIT=5555555555555555555555555555555555555555; NCS_COMMIT=1111111111111111111111111111111111111111; NCS_FREEZE_SHA256=\"\"; $snip"
   ( env FAKEB="$B" FAKE_REL="$TMP/rel" HOME="$BH" "$@" PATH="$B:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; eval "$4"; build' sb "$TMP/plugin.sh" "$TMP/build.sh" "$O" "$snip" ) >"$o" 2>&1
   brc=$?
@@ -924,6 +929,12 @@ check "build (D-155): NCS_FREEZE_SHA256 = the normalised sha256 of one run; anot
 runbuild "$TMP/b7r" "NCS_FREEZE_SHA256=$FZN" "FAKE_GF=-dragoon -nrf-802154 -find-my" FAKE_FREEZE_X=-moved
 check "build (D-155): same group-filter set, a project changed -> normalised sha256 differs -> fails, the freeze is in the log" "$TMP/b7r" eval \
   '[[ $brc != 0 ]] && grep -qF "normalised sha256 is" "$TMP/b7r" && grep -qF "not NCS_FREEZE_SHA256 $FZN" "$TMP/b7r" && grep -qxF "  - name: fake-moved" "$TMP/b7r"'
+# NRF-22 item 1: the plugin's real pin (not the record-only default of runbuild) against the fake freeze ->
+# a mismatch now fails the build, naming both values, before BUILD-INFO
+runbuild "$TMP/b7z" "NCS_FREEZE_SHA256=$(var "$PLUGIN" NCS_FREEZE_SHA256 | cut -d'"' -f2)"
+check "build (NRF-22 item 1): NCS_FREEZE_SHA256 as pinned in the plugin (9b296099…4bca) and a freeze that normalises to another value -> build FAILS naming both, no BUILD-INFO" "$TMP/b7z" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qxF "ncs3-4: the frozen manifest'"'"'s normalised sha256 is $FZ, not NCS_FREEZE_SHA256 9b2960990a2e08c7ea92b4ee5e57771351e312867a95a362833d7ddea0094bca (a manifest project'"'"'s tag moved? the whole freeze is in the log above, D-155)" "$TMP/b7z" \
+   && grep -qxF "ncs3-4: west-freeze normalised sha256 $FZ (group-filter items sorted, freeze_norm, D-155)" "$TMP/b7z" && ! grep -q "^west build -b" "$B/log"'
 runbuild "$TMP/b7h" "" FAKE_FREEZE_RC=1
 check "build: west manifest --freeze fails -> build fails (not an empty record)" "$TMP/b7h" eval '[[ $brc != 0 ]] && grep -qF "west manifest --freeze --active-only in" "$TMP/b7h"'
 runbuild "$TMP/b7i" 'pip_constraints() { printf "%s\n" "# from BUILD-INFO" "west==1.4.0" "pyelftools==0.32"; }'
