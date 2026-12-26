@@ -95,8 +95,8 @@ if (( ${#missing[@]} )); then echo "FAIL extract: not found: ${missing[*]}"; exi
 
 hdr() { ( source "$TMP/setup.sh"; PLUGIN_DIR=$TMP; parse_plugin "$PLUGIN" ncs3-4 \
           && echo "OK v=$P_VERSION path=${P_PATH[*]} git=${P_GIT[*]} apt=${P_APT[*]} env=${#P_ENV[@]} writes=${#P_WRITES[@]}" ) >"$TMP/hdr" 2>&1; }
-check "header: setup's parse_plugin accepts it: @version 1, @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
-  'hdr && grep -qxF "OK v=1 path=/opt/ncs3-4/bin git=/opt/ncs3-4/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
+check "header: setup's parse_plugin accepts it: @version 2 (NRF-20), @path, @git-safe, the apt list, no @env/@writes" "$TMP/hdr" eval \
+  'hdr && grep -qxF "OK v=2 path=/opt/ncs3-4/bin git=/opt/ncs3-4/ncs/* apt=gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file env=0 writes=0" "$TMP/hdr"'
 check "header: no newlib, no nrfutil/J-Link package" - eval '! grep -E "^# @apt:.*(newlib|nrfutil|jlink)" "$PLUGIN"'
 # the rename to ncs3-4 (D-132, NRF-10): name, folder and prefixes; the naming policy in the header
 check "name: P=/opt/ncs3-4, no /opt/nrf, no 'nrf:' / 'nrf verify:' / BUILD-INFO 'nrf ' prefix left; naming policy (D-132) stated" - eval \
@@ -154,7 +154,10 @@ check "pins: NCS v3.4.3, Zephyr 4.4, SDK 1.0.1; commit and sum pins empty or hex
 # D-98 (a): the values of the facts bundle (D-97: sha256 of sdk-ng v1.0.1 sha256.sum; zephyr-commit.txt:1)
 check "pins (D-98 g, D-155): NCS_FREEZE_SHA256 still empty (pinned only after two host builds agree); the header says what is NOT pinned" - eval \
   'grep -qxF "NCS_FREEZE_SHA256=\"\"" "$PLUGIN" \
-   && grep -qF "What is pinned NOW" "$PLUGIN" && grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "NOT done in v1" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
+   && grep -qF "What is pinned NOW (v2" "$PLUGIN" && ! grep -qF "NOT pinned: the sdk-nrf commit" "$PLUGIN" && grep -qF "pinned:     the sdk-nrf commit (NCS_COMMIT, v2)" "$PLUGIN" \
+   && grep -qF "NOT done in v1 or v2" "$PLUGIN" && grep -qF "pip fetches to build docopt'"'"'s sdist (setuptools/wheel" "$PLUGIN" \
+   && grep -qF "the FILES of the Python" "$PLUGIN" && grep -qF "still empty in v2: D-155" "$PLUGIN" && ! grep -qF "pinnable, NOT pinned yet" "$PLUGIN" \
+   && ! grep -qF "NCS_COMMIT stays empty" "$PLUGIN" && ! grep -qF "empty in v1" "$PLUGIN" \
    && ! grep -qF "a moved tag or a replaced release then fails the build" "$PLUGIN"'
 check "pins: SDK_SUM_SHA256 and ZEPHYR_COMMIT hold the facts-bundle values (D-98 a); NCS_COMMIT = host build 5b's BUILD-INFO line 1 (NRF-20 item 4)" - eval \
   'grep -qxF "SDK_SUM_SHA256=\"ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a\"" "$PLUGIN" \

@@ -1,6 +1,6 @@
 #!/bin/bash
 # @name: ncs3-4
-# @version: 1
+# @version: 2
 # @apt: gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file
 # @path: /opt/ncs3-4/bin
 # @git-safe: /opt/ncs3-4/ncs/*
@@ -48,7 +48,7 @@
 # SDK v1.0.1) and Zephyr SDK 1.0.1. Web facts relayed by Gibbs (web search 2026-12-24, conf 7),
 # not checked here – so build() checks them and FAILS LOUDLY:
 #   - the tag v3.4.3 must exist (west init --mr fails otherwise); its commit is recorded in
-#     BUILD-INFO's first line; NCS_COMMIT pins it once known (empty: take the tag as it is);
+#     BUILD-INFO's first line; NCS_COMMIT pins it (since v2, NRF-20 item 4: a moved tag fails);
 #   - nrf/VERSION and zephyr/VERSION are 'KEY = value' lines (VERSION_MAJOR, VERSION_MINOR,
 #     PATCHLEVEL, …; facts bundle D-97: ncs-VERSION:1-3 says 3/4/3, zephyr/VERSION:1-3 says 4/4/2):
 #     nrf/VERSION must give 3.4.3, zephyr/VERSION ZEPHYR_EXPECT.x (4.4.x); zephyr/SDK_VERSION is one
@@ -70,17 +70,18 @@
 #     zephyr' lines) with ZEPHYR_COMMIT set, so ls-remote gave ZEPHYR_COMMIT for the exact tag:
 #     its peeled '^{}' line (or the tag is lightweight – the log cannot tell which, the check
 #     prints nothing itself); either way the assumption at the check holds on real git;
-#   - NCS_COMMIT stays empty: the sdk-nrf commit of v3.4.3 is not in the facts bundle. After the
-#     first host build, copy it from BUILD-INFO line 1 into NCS_COMMIT and bump @version: a moved
-#     sdk-nrf tag then fails the build too. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log, which
-#     stopped before BUILD-INFO): west init's "Note: switching to
-#     '6df3695c42f7e3d0ae1d1a2632b3754c49e934f8'" for v3.4.3 – recorded here only, NOT pinned yet:
-#     the pin is taken from BUILD-INFO line 1 after a full build;
+#   - NCS_COMMIT (v2, NRF-20 item 4): 6df3695c42f7e3d0ae1d1a2632b3754c49e934f8, copied from host build
+#     5b's BUILD-INFO line 1 (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:1, [FILE]); the same commit as
+#     west init's "Note: switching to '6df3695c…'" on the first host build
+#     (2026-12-25-ubuntu-ncs3-4-build-1.log). build() fails right after west init if v3.4.3 is another
+#     commit, and verify requires BUILD-INFO line 1 to be exactly 'ncs3-4 v3.4.3 <NCS_COMMIT>';
 #   The asset names match the facts bundle's sha256.sum (:43, :154); the release URL pattern is
 #   recalled, not checked (no github in the box): a wrong one fails the download loudly.
 #
-# What is pinned NOW (v1, NRF-5 findings 2 and 3, D-98 g) – and what is not:
-#   pinned:     west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
+# What is pinned NOW (v2: NRF-5 findings 2 and 3, D-98 g; NRF-20 item 4) – and what is not:
+#   pinned:     the sdk-nrf commit (NCS_COMMIT, v2); the other Python packages of the venv at the
+#               versions host build 5b installed (pip_constraints(), v2: name==version, no hashes;
+#               see there); west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
 #               requirements-west.txt, embedded as west_lock(), pip --require-hashes; NRF-6 new
 #               finding 3); the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
 #               (ZEPHYR_COMMIT), and with it the text of zephyr's own west.yml, from which NCS
@@ -91,17 +92,21 @@
 #               not in the facts bundle. VERIFY BEFORE USE after the first host build:
 #               grep -n 'revision:' ncs/zephyr/west.yml for non-SHA values in the allowlist
 #               (NRF-6 new finding 6; [INFERENCE], conf 5).
-#   NOT pinned: the sdk-nrf commit (NCS_COMMIT empty: the tag as it is now); the NCS manifest
+#   NOT pinned: the NCS manifest
 #               projects whose revision is a tag, not a SHA – mcuboot, mbedtls, oberon-psa-crypto,
 #               trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3), memfault-firmware-sdk (1.47.0)
 #               (facts ncs-west.yml:131,144,148,152,156,260) – a moved tag there goes unnoticed
-#               until NCS_FREEZE_SHA256 is set; the projects that bsim's import brings (bsim
+#               until NCS_FREEZE_SHA256 is set (still empty in v2: D-155, the raw freeze sha256 of
+#               host builds 4 and 5b differs; pinned on the NORMALISED sha256 once two host builds
+#               agree); the projects that bsim's import brings (bsim
 #               itself is at a SHA, but it imports its own manifest with path-prefix tools; those
 #               revisions are unknown here, facts ncs-west.yml:262-267; 'west list | grep
 #               "^tools/"' after the host build); any allowlisted zephyr module whose
-#               revision in zephyr/west.yml is not a SHA (see above); the Python packages other than west's lock
-#               (pip_constraints() empty: PyPI as it resolves at build time, no hashes; the
-#               lock's 9 name==version lines – west 1.4.0 and its 8 dependencies – are held by -c,
+#               revision in zephyr/west.yml is not a SHA (see above); the FILES of the Python
+#               packages other than west's lock (pip_constraints() pins their versions, v2, but
+#               not their hashes; a package build 5b did not install – e.g. a new dependency of an
+#               edited requirement file – is not pinned at all and resolves from PyPI; the
+#               lock's 9 name==version lines – west 1.4.0 and its 8 dependencies – lead the -c file,
 #               so the build requirements cannot move them: a conflict fails pip loudly instead of
 #               replacing a hashed wheel with an unhashed one; NRF-8 TOP 2); the build backend
 #               pip fetches to build docopt's sdist (setuptools/wheel, in pip's isolated build
@@ -111,16 +116,18 @@
 #               dependencies: … done", "Successfully built docopt"). Still VERIFY BEFORE USE:
 #               the setuptools/wheel VERSIONS – pip does not print them without -v, so the
 #               log does not name them (the stricter fix, a hashed setuptools then
-#               --no-build-isolation, is not done in v1).
-#   mechanism, values after the first host build: NCS_FREEZE_SHA256 = the sha256 of 'west manifest
-#     --freeze --active-only' (BUILD-INFO 'west-freeze sha256'; empty: record only, set: a mismatch fails the
-#     build); pip_constraints() = a constraints block (empty in v1; /opt/ncs3-4/pip-constraints.txt is
-#     always written: the lock's 9 name==version lines, then the block's lines, and the requirements install gets
-#     -c with it; BUILD-INFO names its sha256 and whether the block is empty).
-#     To fill: BUILD-INFO line 1 -> NCS_COMMIT, 'west-freeze sha256' -> NCS_FREEZE_SHA256, the
-#     '--- pip freeze' lines -> pip_constraints(), then bump @version. Hashes (pip
+#               --no-build-isolation, is not done in v1 or v2).
+#   mechanism: NCS_FREEZE_SHA256 = the sha256 of the NORMALISED 'west manifest --freeze
+#     --active-only' (freeze_norm sorts the group-filter items, D-155; BUILD-INFO 'west-freeze
+#     normalised sha256', the build log prints the whole freeze; empty: record only, set: a mismatch
+#     fails the build); pip_constraints() = a constraints block (filled in v2;
+#     /opt/ncs3-4/pip-constraints.txt is always written: the lock's 9 name==version lines, then the
+#     block's lines, and the requirements install gets -c with it; BUILD-INFO names its sha256).
+#     Done in v2 (NRF-20 item 4): BUILD-INFO-5b line 1 -> NCS_COMMIT, its '--- pip freeze' lines ->
+#     pip_constraints() (minus the lock's 9). Still to do: the 'west-freeze normalised sha256' of two
+#     host builds, once equal -> NCS_FREEZE_SHA256, then bump @version. Hashes (pip
 #     --require-hashes) for the requirements beyond west's lock only later, if pip accepts them
-#     for this set: NOT done in v1.
+#     for this set: NOT done in v1 or v2.
 #   zephyr's west lock was compiled '--universal --python-version 3.12' (facts
 #     requirements-west.txt:2) and the image's Debian python3 is newer. MEASURED (first host
 #     build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the hashed install of the lock's 9 lines worked on the image's
@@ -190,6 +197,10 @@
 #                      ([MEMORY], conf 4). git status in tools/bsim shows the Makefile as deleted.
 #                      Not touched: nrf_hw_models and edtt (zephyr allowlist, facts ncs-west.yml:89,
 #                      105; no dangling link), nrfxlib, hal_nordic, zephyr.
+#                      ncs/.west/config (west's local config, D-147): manifest path/file, the
+#                      project-filter -matter, and zephyr.base = zephyr, which build() pre-sets with
+#                      'west config' before its selftest (v2, NRF-20 item 1; the key host build 5b's
+#                      selftest wrote, log :5018-5029) – no west run may write the file after that.
 #   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
 #                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
 #                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
@@ -199,9 +210,9 @@
 #                      which adds build-test, run-test, extras and compliance (facts zephyr/scripts/
 #                      requirements.txt:1-5). The two nrf files are not in the facts bundle: build()
 #                      follows their -r/-c includes and fails if one pulls in a left-out zephyr file.
-#                      Versions as PyPI resolved them at build time (west and its 8 dependencies held at
-#                      the lock's versions by -c) unless
-#                      pip_constraints() is filled (empty in v1), no hashes; 'pip freeze' and the
+#                      Versions as host build 5b installed them (pip_constraints(), v2; west and its 8
+#                      dependencies held at the lock's versions by -c),
+#                      no hashes; 'pip freeze' and the
 #                      'west' and 'python' lines in BUILD-INFO
 #   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
 #                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
@@ -273,11 +284,11 @@
 #   (fw/m1/Makefile:13-15, plichtenheft_fw_draft_log.md:538-542). This image has no SWD tools.
 #
 # Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
-# SHAs as the manifest names them; nrf's commit recorded, pinnable, NOT pinned yet; zephyr's commit
+# SHAs as the manifest names them; nrf's commit pinned by NCS_COMMIT since v2; zephyr's commit
 # pinned by ZEPHYR_COMMIT), the Zephyr SDK release assets (sha256 against the release's own
 # sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (west and its
-# dependencies by zephyr's hashed lock; the rest unpinned in v1: pip_constraints() is empty, no
-# hashes; recorded by pip freeze).
+# dependencies by zephyr's hashed lock; the rest at build 5b's versions by pip_constraints() since v2,
+# no hashes; recorded by pip freeze).
 
 set -euo pipefail
 P=/opt/ncs3-4
