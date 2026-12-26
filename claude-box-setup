@@ -2463,6 +2463,10 @@ base_only_step7() {
       echo "    (managed settings, box-entry, packages) – rebuild: sudo claude-box-setup --plugins-only"
     fi
   fi
+  # The lists come from $PROJECT_IMAGES, not from the mapping (not read under --base-only)
+  if (( ${#projs[@]} )); then
+    echo "    (these are entries of $PROJECT_IMAGES; start also needs a project's mapping line in $PROJECT_PLUGINS)"
+  fi
   # (not after a $PROJECT_IMAGES that was not read: every plugin image would look unkept)
   stale_images_notice
   return 0

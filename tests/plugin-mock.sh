@@ -1722,6 +1722,11 @@ check "base-only: the base image's ID is read before the go-live (outside step 7
    l1=\$(grep -nxF 'as_claude podman tag \"\$IMAGE:new\" \"\$IMAGE\"' '$SETUP' | cut -d: -f1); \
    l2=\$(grep -n '^# STEP 7 – plugin images' '$SETUP' | cut -d: -f1); \
    [[ -n \$l0 && -n \$l1 && -n \$l2 ]] && (( l0 < l1 && l1 < l2 )) && grep -qF '[[ -n \$base_id && \$base_id == \"\$prev\" ]]' '$S7'"
+# BO-3 F.4: the lists are entries of project-images; start also needs the mapping line
+s7 1 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
+check "base-only step 7 (F.4): the lists are named as project-images entries, start also needs the mapping line" "$BO/out" eval \
+  "(( rc == 0 )) && [[ \$(grep -cxF \"    (these are entries of $BO/conf/project-images; start also needs a project's mapping line in $BO/conf/project-plugins)\" '$BO/out') == 1 ]]"
+
 # BO-3 F.3: step 7 under --base-only names a missing project-plugins once (plugin images exist)
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_RM_PP=1
 check "base-only step 7 (F.3): project-plugins missing, plugin images exist -> one notice: put it back" "$BO/out" eval \
@@ -1778,7 +1783,7 @@ check "base-only step 7: no project-images -> 'none', only read-only podman call
   "(( rc == 0 )) && has '$BO/out' 'plugin images with old pins: none (no ' && [[ ! -e '$BO/conf/project-images' ]] \
    && only_pins_inspects && [[ \$(npins) == 0 ]] && unchanged"
 check "base-only step 7 (BO-3 F.2): no project-images -> stale_images_notice still runs" "$BO/out" eval \
-  "has '$BO/out' \"7 · notice: 1 image(s) in no project's entry\" && grep -qxF \"    $BOID1\" '$BO/out'"
+  "has '$BO/out' \"7 · notice: 1 image(s) in no project's entry\" && grep -qxF \"    $BOID1\" '$BO/out' && ! has '$BO/out' 'these are entries of'"
 # control: the same harness without --base-only runs step 7 (podman calls beyond the pins label)
 s7 0 "BOP_${BOID1:0:12}=$BO_OLD" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only control: without --base-only the harness reaches step 7's podman calls (incl. a build)" "$BO/trace" eval \
