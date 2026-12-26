@@ -630,12 +630,13 @@ case \$1 in
               exit 1
             fi
             echo "manifest: {projects: [fake\${FAKE_FREEZE_X-}]}" ;;
-  # build (the build-time selftest through the built west-ncs): Zephyr's user cache (fakezc, D-143), a UF2
+  # build (the build-time selftest through the built west-ncs): west's local config first (fakewcfg, D-147),
+  # then Zephyr's user cache (fakezc, D-143) – the same order as verify's fake (NRF-19 TOP 1) –, a UF2
   # below -d at FAKE_STB_BASE; FAKE_STB_RC. FAKE_STB_WRITE=1: also writes a .pyc below ZEPHYR_BASE (any
   # other write into the workspace); FAKE_STB_GIT=1: touches ZEPHYR_BASE/.git/index (git's index refresh)
   build) [ -n "\${FAKE_STB_RC-}" ] && exit "\$FAKE_STB_RC"
-         "$F/fakezc" || exit 1
          "$F/fakewcfg"
+         "$F/fakezc" || exit 1
          [ -n "\${FAKE_STB_WRITE-}" ] && { mkdir -p "\$ZEPHYR_BASE/scripts/__pycache__"; echo x >"\$ZEPHYR_BASE/scripts/__pycache__/fake.pyc"; }
          [ -n "\${FAKE_STB_GIT-}" ] && echo x >"\$ZEPHYR_BASE/.git/index"
          d=build; p=""; for a in "\$@"; do [ "\$p" = 1 ] && d=\$a; p=""; [ "\$a" = -d ] && p=1; done
@@ -692,7 +693,7 @@ check "build: the build-time selftest: west-ncs build --no-sysbuild of selftest-
 BH1=$BH
 check "build (D-143): the selftest's Zephyr user cache is in the fresh build HOME ($BH1/.cache/zephyr), nothing in $O/ncs/zephyr/.cache, reported" "$TMP/b1" eval \
   'grep -qxF -- "-- Cache files will be written to: $BH1/.cache/zephyr" "$TMP/b1" && [[ -f $BH1/.cache/zephyr/ToolchainCapabilityDatabase/log.txt ]] \
-   && [[ ! -e $O/ncs/zephyr/.cache ]] && grep -qxF "ncs3-4: build-time selftest: Zephyr user cache in $BH1/.cache/zephyr (the discarded build HOME), none below $O" "$TMP/b1" \
+   && [[ ! -e $O/ncs/zephyr/.cache ]] && grep -qxF "ncs3-4: build-time selftest: Zephyr user cache in $BH1/.cache/zephyr (the discarded build HOME), not in $O/ncs/zephyr/.cache" "$TMP/b1" \
    && ! grep -qF "wrote below .git" "$TMP/b1"'
 check "build (D-143): both wrappers create \$HOME/.cache before west/cmake runs (the env part, ahead of the command)" - eval \
   '( for w in west-ncs ncs-env; do grep -qF "mkdir -p -- \"\$HOME/.cache\"" "$O/bin/$w" || exit 1
@@ -971,10 +972,11 @@ check "build (D-147, NRF-20 item 1): 'west config zephyr.base zephyr' in the wor
    && grep -qxF "ncs3-4: $OV1/ncs/.west/config after '"'"'west config zephyr.base zephyr'"'"' (D-147): sha256 $WEST_CFG_5B_SHA256, identical to host build 5b'"'"'s post-selftest file:" "$TMP/b1" \
    && grep -qxF "  | [zephyr]" "$TMP/b1" && grep -qxF "  | base = zephyr" "$TMP/b1" && grep -qxF "  | project-filter = -matter" "$TMP/b1" \
    && [[ $(sha256sum <"$OV1/ncs/.west/config" | cut -d" " -f1) == "$WEST_CFG_5B_SHA256" ]] && grep -qxF "WEST_CFG_5B_SHA256=\"79a3a552e12b02b816d966caf0c9689708dfde1d812271e599c76ef467b33943\"" "$PLUGIN"'
-check "build (D-147, NRF-20 item 1): FAKE_WCFG=once (default, b1) – the selftest writes nothing: header and '(no change: identical)' logged after the cache line, no exemption, rc 0" "$TMP/b1" eval \
+check "build (D-147, NRF-20 item 1): FAKE_WCFG=once (default, b1) – the selftest writes nothing: header and '(no change: identical)' logged right after the selftest, before its cache line (NRF-19 TOP 1), no exemption, rc 0" "$TMP/b1" eval \
   '[[ $brc_b1 == 0 ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b1" && grep -qE "^  sha256 before ([0-9a-f]{64}), after \1$" "$TMP/b1" \
    && grep -qxF "  (no change: identical)" "$TMP/b1" && ! grep -qF "exempt" "$TMP/b1" && ! grep -qF "ONLY path" "$PLUGIN" \
-   && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b1" | cut -d: -f1) -gt $(grep -n "^ncs3-4: build-time selftest: Zephyr user cache" "$TMP/b1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^west-ncs: UF2 ok – $TMP/dl/zb/" "$TMP/b1" | cut -d: -f1) -lt $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b1" | cut -d: -f1) ]] \
+   && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b1" | cut -d: -f1) -lt $(grep -n "^ncs3-4: build-time selftest: Zephyr user cache" "$TMP/b1" | cut -d: -f1) ]] \
    && [[ ! -e $TMP/dl/west-config.before ]]'
 runbuild "$TMP/b12n" "" FAKE_WCFG=none
 check "build (D-147): FAKE_WCFG=none – the header and '(no change: identical)' are still logged, rc 0" "$TMP/b12n" eval \
@@ -1008,6 +1010,15 @@ check "build (D-147): diff missing from the image -> both files printed in full 
 runbuild "$TMP/b10f" "" FAKE_STB_BASE=0x0
 check "build: the build-time selftest's UF2 at 0x0 -> build fails (wrapper exit 3)" "$TMP/b10f" eval \
   '[[ $brc != 0 ]] && grep -qF "$GUARD_TEXT" "$TMP/b10f" && grep -qF "build-time selftest" "$TMP/b10f"'
+# NRF-19 TOP 1: the .west/config diff on the selftest's fail paths too, before the fail line
+runbuild "$TMP/b10g" "" FAKE_STB_BASE=0x0 FAKE_WCFG=otherkey
+check "build (NRF-19 TOP 1): the selftest writes .west/config and then fails (wrapper exit 3) -> the diff (+[fake], +key = 1) is logged BEFORE the fail line, which names rc 3" "$TMP/b10g" eval \
+  '[[ $brc != 0 && ! -e $O/BUILD-INFO ]] && grep -qxF "ncs3-4: .west/config changed by the selftest:" "$TMP/b10g" && grep -qxF "  +[fake]" "$TMP/b10g" \
+   && f=$(grep -n "^ncs3-4: the build-time selftest (west-ncs build -b xiao_ble --no-sysbuild selftest-zephyr) failed (rc 3)" "$TMP/b10g" | cut -d: -f1) && [[ -n $f ]] \
+   && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b10g" | cut -d: -f1) -lt $f && $(grep -n "^  +\[fake\]$" "$TMP/b10g" | cut -d: -f1) -lt $f ]]'
+check "build (NRF-19 TOP 1): the selftest fails before west touches anything (b10e) -> header and '(no change: identical)' still logged before the fail line" "$TMP/b10e" eval \
+  'f=$(grep -n "^ncs3-4: the build-time selftest (west-ncs build" "$TMP/b10e" | cut -d: -f1) && [[ -n $f ]] \
+   && [[ $(grep -n "^ncs3-4: .west/config changed by the selftest:" "$TMP/b10e" | cut -d: -f1) -lt $f && $(grep -n "^  (no change: identical)$" "$TMP/b10e" | cut -d: -f1) -lt $f ]]'
 runbuild "$TMP/b11" "" FAKE_NOREQ=1
 check "build: a requirements file missing -> fails naming it" "$TMP/b11" eval '[[ $brc != 0 ]] && grep -qF "zephyr/scripts/requirements-base.txt missing" "$TMP/b11"'
 runbuild "$TMP/b11b" "" "FAKE_NRF_INC=-r ../../zephyr/scripts/requirements-base.txt"
@@ -1108,10 +1119,20 @@ chmod u+w "$OV/venv/bin"; chmod u+w "$OV/venv/bin/west" 2>/dev/null
 # sysbuild choice), else ./build; 'config build.dir-fmt' unset (rc 1). Misbehaving on purpose:
 # FAKE_ND=elsewhere (no -d: writes ./out), FAKE_ND=nocwd (in a build folder: writes ./build again),
 # FAKE_CFG_RC (config's status), FAKE_HELP=old ('build -h' without --cmake-only)
+# FAKE_VER_WMSG (NRF-19 TOP 3): '--version' also prints a refused write of .west/config with the path
+# on the NEXT line (split13: Errno 13 / Permission denied; split30: Errno 30 / Read-only file system),
+# or names the path with no error (pathonly), rc 0. FAKE_SLEEP=N (NRF-19 TOP 2): a build prints a
+# cmake and a ninja line, then sleeps N s and exits 1 (a hung build that setup's timeout kills)
 cat >"$OV/venv/bin/west" <<EOF
 #!/bin/bash
 case \$1 in
-  --version) echo "West version: v9.9"; exit 0 ;;
+  --version) echo "West version: v9.9"
+             case \${FAKE_VER_WMSG-} in
+               split13) printf "FATAL ERROR: [Errno 13] Permission denied:\\n  '%s'\\n" "$OV/ncs/.west/config" >&2 ;;
+               split30) printf "OSError: [Errno 30] Read-only file system:\\n  '%s'\\n" "$OV/ncs/.west/config" >&2 ;;
+               pathonly) echo "west: local config $OV/ncs/.west/config" >&2 ;;
+             esac
+             exit 0 ;;
   list) exit 0 ;;
   config) [ -n "\${FAKE_CFG_RC-}" ] && exit "\$FAKE_CFG_RC"; exit 1 ;;
   build) ;;
@@ -1126,6 +1147,7 @@ for a in "\$@"; do case \$a in -h|--help)
 # read-only image's fallback it fails like host build 3
 "$F/fakewcfg"
 "$F/fakezc" || exit 1
+[ -n "\${FAKE_SLEEP-}" ] && { echo "-- Configuring done (fake, FAKE_SLEEP)"; echo "[1/200] Building C object (fake, FAKE_SLEEP)"; sleep "\$FAKE_SLEEP"; exit 1; }
 d="" sb=1 prev=""
 for a in "\$@"; do [ "\$prev" = 1 ] && { d=\$a; prev=""; continue; }; case \$a in -d) prev=1 ;; --no-sysbuild) sb=0 ;; esac; done
 if [ -z "\$d" ]; then
@@ -1150,11 +1172,12 @@ fi
 printf 'code_partition: partition@27000 {\n  label = "code_partition";\n  reg = < 0x27000 0xc5000 >;\n};\n' >"\$z/zephyr.dts"
 EOF
 chmod 755 "$OV/venv/bin/west"; chmod a-w "$OV/venv/bin"
-runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper); VCACHE=1: a home with .cache
+runverify() {  # runverify OUT [ENV…] – VPRE: a folder put first on PATH (a patched wrapper); VCACHE=1: a home with .cache;
+  # VTIMEOUT=N: under 'timeout N' (it signals its whole process group, so the fake west and its sleep end too)
   # the home: fresh and empty every run, like setup's verify tmpfs (setup:2364) and a new claude-box-home
   local o=$1; shift; rm -rf "$TMP/work" "$TMP/vhome"; mkdir -p "$TMP/work" "$TMP/vhome"
   [ -z "${VCACHE-}" ] || mkdir "$TMP/vhome/.cache"
-  ( cd "$TMP/work" && env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
+  ( cd "$TMP/work" && ${VTIMEOUT:+timeout "$VTIMEOUT"} env HOME="$TMP/vhome" "$@" PATH="${VPRE:+$VPRE:}$V:$OV/bin:$PATH" bash -c \
       'set -euo pipefail; source "$1"; source "$2"; P=$3; SDK_DIR=$P/zephyr-sdk-$SDK_VERSION; verify' sv "$TMP/plugin.sh" "$TMP/verify.sh" "$OV" ) >"$o" 2>&1
   vrc=$?
 }
@@ -1233,6 +1256,25 @@ check "verify (D-147): .west/config written during step 2 without an error (writ
 cp "$TMP/wcfg.keep" "$OV/ncs/.west/config"; chmod a-w "$OV/ncs/.west/config"
 runverify "$TMP/v12r"
 check "verify (D-147): the image restored (post-selftest .west/config, read-only) -> rc 0" "$TMP/v12r" eval '[[ $vrc == 0 ]] && cmp -s "$TMP/wcfg.keep" "$OV/ncs/.west/config" && [[ ! -w $OV/ncs/.west/config ]]'
+# NRF-19 TOP 3: the refused-write check does not depend on line breaks, and covers the first west run
+runverify "$TMP/v12s" FAKE_WCFG=every FAKE_WMSG=split
+check "verify (NRF-19 TOP 3): a refused .west/config write at zb1 reported with the path on the NEXT line, rc 0 -> verify FAILS naming both lines" "$TMP/v12s" eval \
+  '[[ $vrc != 0 ]] && grep -qF "verify: '"'"'west-ncs build -b xiao_ble --no-sysbuild'"'"' tried to write below $OV/ncs/.west" "$TMP/v12s" \
+   && grep -qF "(D-147): FATAL ERROR: [Errno 13] Permission denied:;   '"'"'$OV/ncs/.west/config'"'"'" "$TMP/v12s" && ! grep -qF "ncs3-4 verify: step 2b nd" "$TMP/v12s"'
+for m in split13 split30; do
+  runverify "$TMP/v12v-$m" FAKE_VER_WMSG=$m
+  check "verify (NRF-19 TOP 3): the first west run 'west-ncs --version' reports a refused .west write ($m, path on the next line, rc 0) -> verify FAILS before step 1" "$TMP/v12v-$m" eval \
+    '[[ $vrc != 0 ]] && grep -qF "verify: '"'"'west-ncs --version'"'"' tried to write below $OV/ncs/.west (west'"'"'s local config)" "$TMP/v12v-$m" && ! grep -qF "ncs3-4 verify: step 1" "$TMP/v12v-$m"'
+done
+runverify "$TMP/v12p" FAKE_VER_WMSG=pathonly
+check "verify (NRF-19 TOP 3): output that names .west/config with no error text -> no alarm, rc 0" "$TMP/v12p" eval '[[ $vrc == 0 ]] && grep -qF "west: local config $OV/ncs/.west/config" "$TMP/v12p"'
+# NRF-19 TOP 2: zb1 streams – a build that hangs until the timeout still leaves its output in the log
+VTIMEOUT=5 runverify "$TMP/v13" FAKE_SLEEP=30
+check "verify (NRF-19 TOP 2): zb1 hangs and 'timeout 5' kills verify (rc 124) -> the log already holds zb1's cmake and ninja lines" "$TMP/v13" eval \
+  '[[ $vrc == 124 ]] && grep -qF "ncs3-4 verify: step 2 zb1" "$TMP/v13" && grep -qxF -- "-- Cache files will be written to: $TMP/vhome/.cache/zephyr" "$TMP/v13" \
+   && grep -qxF "[1/200] Building C object (fake, FAKE_SLEEP)" "$TMP/v13"'
+check "verify (NRF-19 TOP 2): zb1 and both 2b builds go through tee into a file below /work, removed after; west-ncs list stays captured" - eval \
+  '[[ $(grep -c "2>&1 ) | tee /work/[a-z0-9-]*\.out || rc=\$?" "$PLUGIN") == 3 ]] && [[ $(grep -c "^  out=\$(cat /work/[a-z0-9-]*\.out); rm -f /work/[a-z0-9-]*\.out$" "$PLUGIN") == 3 ]]'
 runverify "$TMP/v1l" FAKE_ZC=elsewhere
 check "verify (D-143): Zephyr's cache elsewhere in the home (the recalled rule wrong) -> verify FAILS after step 2 naming \$HOME/.cache/zephyr" "$TMP/v1l" eval \
   '[[ $vrc != 0 ]] && grep -qF "verify: after step 2 no Zephyr user cache in $TMP/vhome/.cache/zephyr (D-143; the rule is from memory) – below $TMP/vhome/.cache: other" "$TMP/v1l" \

@@ -1082,7 +1082,7 @@ build() {
   # 'west config' writes the same configparser text as the selftest's write did – build() logs the
   # pre-set file's sha256 against build 5b's post-selftest file (WEST_CFG_5B_SHA256) and still logs
   # the selftest's before/after diff, expected '(no change: identical)'; the next host build settles both
-  local stamp=/tmp/dl/selftest.stamp gitw zcache w0 w1 wcfg=$P/ncs/.west/config wcb=/tmp/dl/west-config.before
+  local stamp=/tmp/dl/selftest.stamp gitw zcache w0 w1 rc wcfg=$P/ncs/.west/config wcb=/tmp/dl/west-config.before
   [ -f "$wcfg" ] || fail "no $wcfg after west init and west config (west's local config; D-147)"
   [ -d "$P/ncs/zephyr" ] || fail "no $P/ncs/zephyr – cannot pre-set zephyr.base (D-147)"
   ( cd "$P/ncs" && "$P/venv/bin/west" config zephyr.base zephyr ) || fail "west config zephyr.base zephyr in $P/ncs failed (D-147)"
@@ -1095,16 +1095,9 @@ build() {
   sed 's/^/  | /' "$wcfg"
   cp -- "$wcfg" "$wcb"
   : > "$stamp"
-  ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) \
-    || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
-  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
-  rm -rf /tmp/dl/zb
-  [ ! -e "$P/ncs/zephyr/.cache" ] \
-    || fail "the build-time selftest wrote Zephyr's user cache into $P/ncs/zephyr/.cache (read-only in the image: every later build fails, D-143) – Zephyr did not take \$HOME/.cache ($HOME/.cache)"
-  zcache=$HOME/.cache/zephyr
-  [ -d "$zcache" ] \
-    || fail "no Zephyr user cache in $zcache after the build-time selftest (D-143; the cache rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"
-  echo "ncs3-4: build-time selftest: Zephyr user cache in $zcache (the discarded build HOME), none below $P"
+  # NRF-19 TOP 1: the selftest's status is captured, the .west/config diff is logged right after it –
+  # on every path, a failed selftest included – and only then does a failure end the build
+  rc=0; ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) || rc=$?
   # D-147: always log what the selftest did to .west/config (diff, or both files if diff is missing)
   echo "ncs3-4: .west/config changed by the selftest:"
   w0=$(sha256sum < "$wcb" | cut -d' ' -f1) w1=$(sha256sum < "$wcfg" | cut -d' ' -f1)
@@ -1113,6 +1106,17 @@ build() {
   if [ "$w0" = "$w1" ]; then echo "  (no change: identical)"
   elif command -v diff >/dev/null 2>&1; then { diff -u --label "before $wcfg" --label "after $wcfg" -- "$wcb" "$wcfg" || true; } | sed 's/^/  /'
   else echo "  (diff not in the image) before:"; sed 's/^/  < /' "$wcb"; echo "  after:"; sed 's/^/  > /' "$wcfg"; fi
+  [ "$rc" = 0 ] \
+    || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed (rc $rc) – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
+  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
+  rm -rf /tmp/dl/zb
+  [ ! -e "$P/ncs/zephyr/.cache" ] \
+    || fail "the build-time selftest wrote Zephyr's user cache into $P/ncs/zephyr/.cache (read-only in the image: every later build fails, D-143) – Zephyr did not take \$HOME/.cache ($HOME/.cache)"
+  zcache=$HOME/.cache/zephyr
+  [ -d "$zcache" ] \
+    || fail "no Zephyr user cache in $zcache after the build-time selftest (D-143; the cache rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"
+  # (NRF-19 (b), cosmetic: this line names only the cache; the no-write check below covers all of $P)
+  echo "ncs3-4: build-time selftest: Zephyr user cache in $zcache (the discarded build HOME), not in $P/ncs/zephyr/.cache"
   t=$(find -P "$P" -newer "$stamp" -print) || fail "find $P -newer $stamp failed"
   # no exemption (NRF-20 item 1): zephyr.base is pre-set, so a write to .west/config means west writes
   # another key, or writes on every run – a session on the read-only image would hit it (D-147)
@@ -1205,15 +1209,23 @@ judge_default() {
 # HH:MM:SSZ' line, the BLE build as 'step 4 bt': the next host verify gives the durations; an OOM
 # kill would show as the run's rc 137.
 # west_cfg_write_seen OUTPUT WHAT – D-147: fails if a west run's output shows it tried to write a file
-# below $P/ncs/.west (read-only in the image: 'Read-only file system' on the host, 'Permission denied'
-# for a non-root user on a non-writable file). ASSUMPTION (conf 6, [MEMORY]): west reports such an
-# OSError with the path on the same line as the error text (Python's "[Errno 30] Read-only file
-# system: '<path>'"); a west that swallowed the error silently is not seen here, but then its write
-# did no harm either (the sha256 check in verify stays equal on a read-only image)
+# below $P/ncs/.west (read-only in the image: 'Read-only file system' / Errno 30 on the host,
+# 'Permission denied' / Errno 13 for a non-root user on a non-writable file). Independent of line
+# breaks (NRF-19 TOP 3): it fails when the output names "$P/ncs/.west/" ANYWHERE and holds one of
+# 'Errno 30', 'Errno 13', 'Read-only file system', 'Permission denied' ANYWHERE – a message that puts
+# the path on the next line is caught too; the price is a loud false alarm if both turn up for
+# unrelated reasons. On the host this grep and west's rc are the real evidence: the image's file is
+# read-only to verify's user (setup runs verify --read-only with chmod -R a-w'd files), so a refused
+# write never changes the file and verify's sha256 before/after check cannot trip there – that check
+# is the mock's and a writable image's backstop, not the host's (NRF-19 TOP 3). A west that swallowed
+# the error silently is seen by neither, but then its write did no harm either
 west_cfg_write_seen() {
   local hit
-  hit=$(printf '%s\n' "$1" | grep -F -- "$P/ncs/.west/" | grep -E 'Read-only file system|Permission denied' || true)
-  [ -z "$hit" ] || fail "verify: $2 tried to write below $P/ncs/.west (west's local config), read-only in every session – each session's west would try the same (D-147): ${hit//$'\n'/; }"
+  printf '%s\n' "$1" | grep -qF -- "$P/ncs/.west/" || return 0
+  printf '%s\n' "$1" | grep -qE 'Errno 30|Errno 13|Read-only file system|Permission denied' || return 0
+  # the lines with the path or the error text, in output order
+  hit=$(printf '%s\n' "$1" | awk -v p="$P/ncs/.west/" 'index($0, p) || /Errno 30|Errno 13|Read-only file system|Permission denied/')
+  fail "verify: $2 tried to write below $P/ncs/.west (west's local config), read-only in every session – each session's west would try the same (D-147): ${hit//$'\n'/; }"
 }
 
 verify() {
@@ -1234,7 +1246,11 @@ verify() {
   ncs-env arm-zephyr-eabi-gcc --version | head -1
   [ -d "$HOME/.cache" ] || fail "verify: ncs-env did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
   rmdir -- "$HOME/.cache" || fail "verify: $HOME/.cache is not empty after 'ncs-env arm-zephyr-eabi-gcc --version'"
-  west-ncs --version
+  # the session's first west run (NRF-19 TOP 3): its output is checked for a refused .west write too
+  rc=0; out=$(west-ncs --version 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  west_cfg_write_seen "$out" "'west-ncs --version'"
+  [ "$rc" = 0 ] || fail "verify: west-ncs --version failed (rc $rc)"
   [ -d "$HOME/.cache" ] || fail "verify: west-ncs did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
   if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
   [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
@@ -1253,9 +1269,10 @@ verify() {
   [ ! -e "$P/ncs/zephyr/.cache" ] \
     || fail "verify: the image holds $P/ncs/zephyr/.cache – Zephyr's user cache was written into the read-only workspace at build time (D-143)"
   # D-147 (host build 4 :4933): build() pre-sets zephyr.base in $P/ncs/.west/config and its selftest
-  # must not write the file (NRF-20 item 1). A session's west must not write it either: its sha256
-  # before and after step 2 (and at the end) must match, and no west output of step 2 may show a
-  # refused write below $P/ncs/.west
+  # must not write the file (NRF-20 item 1). A session's west must not write it either: no west output
+  # here may show a refused write below $P/ncs/.west (west_cfg_write_seen – with west's rc, the check
+  # that works on the read-only host image), and its sha256 before and after step 2 (and at the end)
+  # must match (the mock's and a writable image's backstop: it cannot trip on the host, NRF-19 TOP 3)
   wcfg=$P/ncs/.west/config
   [ -f "$wcfg" ] || fail "verify: no $wcfg (west's local config) in the image (D-147)"
   w0=$(sha256sum < "$wcfg" | cut -d' ' -f1)
@@ -1267,8 +1284,11 @@ verify() {
   [ -z "$out" ] || printf '%s\n' "$out" >&2
   west_cfg_write_seen "$out" "'west-ncs list'"
   [ "$rc" = 0 ] || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
-  rc=0; out=$(cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs 2>&1) || rc=$?
-  printf '%s\n' "$out"
+  # zb1 and the two 2b builds stream through tee into a file, which is then grepped (NRF-19 TOP 2): if
+  # setup kills the container at its timeout, the log still holds the output up to that point.
+  # pipefail (set -o pipefail above) passes west-ncs's status through tee
+  rc=0; ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs 2>&1 ) | tee /work/zb1.out || rc=$?
+  out=$(cat /work/zb1.out); rm -f /work/zb1.out
   west_cfg_write_seen "$out" "'west-ncs build -b $BOARD --no-sysbuild'"
   [ "$rc" = 0 ] || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
   uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check failed"
@@ -1288,15 +1308,15 @@ verify() {
   # --cmake-only and --target. The wrapper's own check runs here whatever NRF_UF2_* say (env -u)
   echo "ncs3-4 verify: step 2b nd $(date -u +%TZ)"
   mkdir -p /work/nd
-  rc=0; out=$(cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1) || rc=$?
-  printf '%s\n' "$out"
+  rc=0; ( cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1 ) | tee /work/nd.out || rc=$?
+  out=$(cat /work/nd.out); rm -f /work/nd.out
   west_cfg_write_seen "$out" "'west-ncs build' without -d"
   [ "$rc" = 0 ] || fail "track 2: west-ncs build without -d in a fresh folder: rc $rc, expected 0 (build folder logic vs this west?)"
   grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2" <<<"$out" || fail "track 2: west-ncs build without -d did not check build/zephyr/zephyr.uf2"
   uf2_check /work/nd/build/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check of the build without -d failed"
   echo "ncs3-4 verify: step 2b nd incremental $(date -u +%TZ)"
-  rc=0; out=$(cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1) || rc=$?
-  printf '%s\n' "$out"
+  rc=0; ( cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1 ) | tee /work/nd-inc.out || rc=$?
+  out=$(cat /work/nd-inc.out); rm -f /work/nd-inc.out
   west_cfg_write_seen "$out" "'west-ncs build' inside the build folder"
   [ "$rc" = 0 ] || fail "track 2: 'west-ncs build' inside the build folder: rc $rc, expected 0"
   grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2" <<<"$out" && [ "$(grep -c '^west-ncs: UF2 ok' <<<"$out")" = 1 ] \
