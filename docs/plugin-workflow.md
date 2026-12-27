@@ -106,7 +106,7 @@ image rebuild:
 Once the draft is stable, move it into the plugin as `smoke` and remove the inbox draft (README
 "Smoke tests"). It then runs as `bash /opt/<name>/.plugin smoke`. That file is the reviewed,
 hash-checked copy inside the image (setup's image checks compare its sha256), so the test always
-matches the image. esp-idf did this in v6 (D-51, D-55); hello has a minimal one (v2).
+matches the image. esp-idf did this in v6 (D-51, D-55); hello has a minimal one (smoke since v2, now v3).
 
 ## 6. Gate level (your call)
 

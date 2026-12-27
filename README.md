@@ -313,14 +313,22 @@ under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never 
 `/srv/claude-work/<project>`, which the sandbox can write – with mode 644:
 `sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/` (owned by root, readable by
 everyone, writable by root alone; run by root, this is the same as the
-`sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). **Reinstalling** a file a project's image was built from (it was
+`sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). This first-install line
+stays plain (G6 F.9): you run it in the reviewed folder you just checked, which only you write, and
+the next setup run hashes the installed file into the build record; the hardened form below is for
+start's printed reinstall line, which may be pasted later and in a folder you did not just check. **Reinstalling** a file a project's image was built from (it was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
 in the same reviewed folder, your shell reads the file once and root writes it into a root-only
 temp file (root never opens your path; G6 Bishop B.1), checks the
 sha256 recorded in `/etc/claude-box/project-manifests/<project>` (`plugin: <name> <version> sha256 <hex>`)
 on **that copy**, and only then moves it into place –
 `t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { [ -f plugins/<name>.plugin ] && [ ! -L plugins/<name>.plugin ] && timeout 10 head -c 1048576 -- plugins/<name>.plugin | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
-(This pipe form is NOT host-measured yet – H5: sudo-rs, bash and zsh.) Only a regular file that is
+(This pipe form is NOT host-measured yet – H5: sudo-rs, bash and zsh.) It fails ("not installed")
+when your reviewed copy has moved past the version the image was built from (G6 D-opus.5): find
+the commit whose file has the recorded sha256 –
+`git log --format=%h -- plugins/<name>.plugin | while read -r c; do git show "$c:plugins/<name>.plugin" | sha256sum | grep -q '^<hex> ' && echo "$c"; done`
+– and run the line from a checkout of it (e.g. `git worktree add /tmp/old <commit>` in the
+reviewed folder). Only a regular file that is
 not a symlink is read, at most 1 MiB (plugin files are KB-sized;
 a larger one is cut and then fails the sha256), within 10 s: a `plugins/<name>.plugin` that is a
 symlink to `/dev/zero` or a FIFO fails at once instead of filling `/` as root or hanging (G5-RT2
@@ -331,8 +339,10 @@ shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/
 Start's move-aside lines (a plugin file, its folder or a build record that is a symlink or not
 root's) print `moved to: <folder>`; to find such folders later:
 `sudo sh -c 'ls -la /root/claude-box-aside.*'` (nothing is deleted there automatically). Start's abort texts mark their printed lines with
-`paste into bash (or zsh) – not fish or sh`, as `claude-box-review` does (D-opus.11; fish 4.2.1
-refuses the `x=$(…)` lines, zsh 5.9 runs them – measured on Ubuntu, D-183).
+`paste into bash (or zsh) – not fish or sh` (D-opus.11; `claude-box-review` prints no such note).
+Measured on Ubuntu (D-183): fish 4.2.1 refuses the `x=$(…)` lines; zsh 5.9 and bash 5.3.9 parse
+them (only a toy line was run in zsh) – the full lines were not run in zsh or bash there, and `sh`
+was not tested (NOT host-measured; the new pipe form of the reinstall line neither, H5).
 Checking the source first and then installing it by path would read it twice – a writer of the
 folder could swap it in between (G5 D-opus.6); checking the copy root installs makes a swap fail
 the check or come too late. The line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes
@@ -540,7 +550,9 @@ rules:
   `/work` not writable). Status 2 always comes with a message on stderr.
 - Every check asserts the **exact** expected outcome: the exact exit status and the tool's own
   message text (or exact output). "Anything but success" is not enough. Add a positive control
-  where a check could pass on silence.
+  where a check could pass on silence. Exception: where the message text varies by implementation
+  (GNU vs uutils coreutils, e.g. `touch` on a read-only path), assert a non-zero status plus the
+  postcondition instead (no file created) – as `hello`'s check 5 does.
 - Two stages. While the checks are being developed, the draft lives outside the image: copy it
   from your reviewed copy to `/srv/claude-work-inbox/smoke/<plugin>.sh` and run
   `bash /inbox/smoke/<plugin>.sh` in the session (read-only there; no rebuild per change). Once it

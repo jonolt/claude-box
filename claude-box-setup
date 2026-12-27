@@ -1376,7 +1376,7 @@ log_start() {
              "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
              "a symlink or a foreign folder there is not used; remove it, then run setup again"
   tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 \
-    || abort "✗ ABORT: 'tee -p' does not work (GNU coreutils tee needed for the run log $LOG_DIR)"
+    || abort "✗ ABORT: 'tee -p' does not work (the run log $LOG_DIR needs a tee with a working -p)"
   sha=$(sha256sum < "$self_path") && sha=${sha:0:64} && [[ $sha =~ ^[0-9a-f]{64}$ ]] \
     || abort "✗ ABORT: cannot hash $self_path (for the run log)"
   if (( $# )); then opts=$(printf ' %q' "$@"); else opts=" (none)"; fi
@@ -1834,8 +1834,10 @@ chmod 755 "$ctx/box-entry"
 # Read-only (the base context goes to a temp folder, removed before any abort); before step 1, so
 # nothing is changed when it aborts.
 claude_runtime_dir() { echo "/run/user/$(id -u "$U")"; }
+bctx=""   # devices_only_ok's temp base context, until removed
+bctx_cleanup() { if [[ -n $bctx ]]; then rm -rf -- "$bctx"; bctx=""; fi; }
 devices_only_ok() {
-  local img rt bpins bbi bctx want again="then this command again"
+  local img rt bpins bbi want again="then this command again"
   id "$U" &>/dev/null \
     || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
              "run first: sudo claude-box-setup   (without options), $again"
@@ -1867,12 +1869,13 @@ devices_only_ok() {
   # … and from this script's base input files (Containerfile, managed-settings.json, box-entry):
   # a reviewed setup that changes one of them without a pin bump (e.g. a fixed rule) must not leave
   # the old base running behind a "devices only" line. The context is written as the base build
-  # writes it (write_base_ctx) and hashed the same way. ASSUMPTION: a failing write (/tmp full)
-  # ends the run by set -e and leaves that temp folder in /tmp (on_exit is not registered yet).
-  bctx=$(mktemp -d)
+  # writes it (write_base_ctx) and hashed the same way. A failing write (/tmp full) ends the run
+  # by set -e; the EXIT trap's hook bctx_cleanup then removes the temp folder (G6 triage; on_exit
+  # is not registered yet).
+  bctx=$(mktemp -d); exit_hooks+=(bctx_cleanup)
   write_base_ctx "$bctx"
   want=$(base_inputs_hash "$bctx") || want=""
-  rm -rf -- "$bctx"
+  bctx_cleanup
   [[ -n $want ]] || abort "✗ ABORT: cannot hash the base image's build inputs (a temp folder in ${TMPDIR:-/tmp})"
   bbi=$(image_base_inputs "$IMAGE") || bbi=""
   [[ $bbi == "$want" ]] \
@@ -3482,7 +3485,7 @@ for proj in "${PROJECTS[@]}"; do
     perr=$(cat -- "$pwork/version.err" 2>/dev/null) || perr=""
     abort "7 ✗ ABORT: $pnew: 'claude --version' in the new image failed (exit code $prc of podman run) – not used" \
           "podman's message: $(podman_err_line "$perr")" \
-          "(podman run returns its own error as 125, a command it could not run or find as 126/127, else the command's code)"
+          "(from memory, not host-measured: podman run returns its own error as 125, a command it could not run or find as 126/127, else the command's code)"
   fi
   [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
   for n in "${plist[@]}"; do

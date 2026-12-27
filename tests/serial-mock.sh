@@ -18,7 +18,7 @@ shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 START=$HERE/../claude-box-start
 SETUP=$HERE/../claude-box-setup
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'rm -rf -- "$TMP"' EXIT
 ESC=$'\e'
 HOSTILE=$'a;b$(x)\e[31m\e]0;pwn\a'

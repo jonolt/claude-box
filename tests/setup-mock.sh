@@ -22,7 +22,7 @@ shopt -s inherit_errexit
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SETUP=$HERE/../claude-box-setup
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'rm -rf -- "$TMP"' EXIT
 npass=0 nfail=0
 
@@ -60,6 +60,7 @@ done
 awk '/^write_base_ctx\(\) \{/ { on = 1 } on { print } on && /^\}   # write_base_ctx$/ { exit }' "$SETUP" >"$TMP/wbc.sh"
 [[ $(tail -1 "$TMP/wbc.sh") == '}   # write_base_ctx' ]] || missing+=("setup:write_base_ctx")
 cat "$TMP/wbc.sh" >>"$TMP/dook.sh"
+extract "$SETUP" bctx_cleanup >>"$TMP/dook.sh"   # BO-12 item 8 (absent before: not required here)
 slice "$SETUP" 'build_flags=()' 'if (( show_updates )); then show_updates; exit 0; fi' >"$TMP/opts.sh"
 grep -qF 'devices_only=1' "$TMP/opts.sh" || missing+=("setup:option parser with devices_only")
 slice "$SETUP" '# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no' >"$TMP/tail.sh"
@@ -212,6 +213,18 @@ check "16 check (BO-11) control: base-inputs label equal to the script's hash ->
 dook "BPINS=other" BBI="$(printf '6%.0s' {1..64})"
 check "16 check (BO-11): pins AND base-inputs differ -> the pins abort comes first (as --plugins-only)" "$TMP/d" eval \
   "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins' && hasnt '$TMP/d' 'other input files'"
+# BO-12 item 8 (G6 triage ALERT note, BO-11 NOT-shown): write_base_ctx fails (/tmp full) -> set -e ends
+# the run, the EXIT trap's hooks remove the temp base context
+rm -rf "$TMP/dtmp"; mkdir "$TMP/dtmp"
+( set -euo pipefail; export TMPDIR=$TMP/dtmp; source "$TMP/abort.sh"; source "$TMP/dook.sh"
+  exit_hooks=(); trap 'for h in "${exit_hooks[@]}"; do "$h" || true; done' EXIT
+  U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS revoke_only=0
+  id() { :; }; claude_runtime_dir() { echo "$TMP"; }
+  as_claude() { case $* in *claude-box.pins*) echo "$PINS" ;; esac; return 0; }
+  write_base_ctx() { : >"$1/Containerfile"; return 1; }
+  devices_only_ok; echo OK ) >"$TMP/d-wf" 2>&1; rc=$?
+check "16 check (BO-12 item 8): write_base_ctx fails -> the run ends (set -e) and the temp base context is removed by the EXIT hook" "$TMP/d-wf" eval \
+  "(( rc != 0 )) && hasnt '$TMP/d-wf' OK && [[ -z \$(ls -A '$TMP/dtmp') ]]"
 # B2 revised (G6 F-sonnet F.1, S.1, S-sonnet.1, D-opus.1): all device arguments 'off' -> no image check
 dook REVOKE=1 BPINS= BBI= RT=1
 check "16 check (B2 revised): all 'off' with a main-era base (no pins, no base-inputs label) -> passes, podman not asked" "$TMP/d" eval \
@@ -499,6 +512,19 @@ check "emptied mapping (BO-12 item 5) control: no mapping file (MAPPING_PRESENT=
 l_emc=$(line "$SETUP" '  empty_mapping_check "$snap/project-plugins"   # an emptied mapping does not unmap everything (G6 S-sonnet.4)')
 check "emptied mapping wiring (BO-12 item 5): checked in the snapshot branch, after plugins_snapshot and before step 1" - eval \
   "[[ -n \$l_emc && -n \$l_snap && -n \$l_step1 ]] && (( l_snap < l_emc && l_emc < l_step1 ))"
+
+# ---- 4f. BO-12 item 8: texts (G6 R1-opus.1/.3/.6, T.4, T.6, R2-opus.1, triage ALERT 2), grep level
+R=$HERE/..
+check "texts (BO-12 item 8): no 'as claude-box-review does' parity claim; 'bash parses' (not 'runs') in start" - eval \
+  "! grep -qF 'does (D-opus.11' '$R/README.md' && ! grep -qF 'as claude-box-review does' '$R/claude-box-start' \
+   && ! grep -qF 'parse and run them' '$R/claude-box-start' && grep -qF 'bash 5.3.9 parse them' '$R/claude-box-start'"
+check "texts (BO-12 item 8): tee abort names 'a tee with a working -p'; podman exit codes marked from memory; start's freshness comment names base-inputs" - eval \
+  "grep -qF 'needs a tee with a working -p' '$SETUP' && ! grep -qF 'GNU coreutils tee needed' '$SETUP' && grep -qF '(from memory, not host-measured: podman run returns' '$SETUP' \
+   && ! grep -qF 'label is the only freshness check' '$R/claude-box-start'"
+check "texts (BO-12 item 8): smoke rule names its exception; docs say 'smoke since v2, now v3'" - eval \
+  "grep -qF 'assert a non-zero status plus the' '$R/README.md' && grep -qF '(smoke since v2, now v3)' '$R/docs/plugin-workflow.md'"
+check "tests (BO-12 item 8, triage ALERT 2): all 7 suites stop when mktemp -d fails" - eval \
+  "[[ \$(grep -lxF 'TMP=\$(realpath \"\$(mktemp -d)\") && [[ -d \$TMP && \$TMP == /?* ]] || { echo \"FAIL: cannot create a temp folder (mktemp -d)\"; exit 1; }' '$R'/tests/*.sh | wc -l) == 7 ]]"
 
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
