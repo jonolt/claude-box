@@ -745,6 +745,12 @@ PATH=\${TEESTUB:+\$TEESTUB:}'$TMP/stub':\$PATH
 source '$TMP/log.sh'
 trap on_signal INT TERM HUP
 LOG_DIR=\$1 mode=\$2; shift 2
+if [[ -n \${LOGH_DIAG:-} ]]; then   # BO-14 item 2 (test-only facts for the Ctrl-C cases; unset elsewhere)
+  { echo "stand-in: pid=\$\$ mode=\$mode args=\$*"; echo "stand-in: trap at start: \$(trap -p INT)"
+    grep -E '^Sig(Ign|Blk|Cgt):' /proc/\$\$/status | tr '\\n\\t' '  ' | sed 's/^/stand-in: /'; echo; } >>"\$LOGH_DIAG"
+  eval "orig_\$(declare -f on_signal)"
+  on_signal() { echo "stand-in: on_signal ran" >>"\$LOGH_DIAG"; orig_on_signal; }
+fi
 self_path='$TMP/logh.sh'
 exit_hooks=(test_hook)
 test_hook() { echo "hook ran" >&2; }
@@ -808,18 +814,74 @@ bash "$TMP/logh.sh" "$D3" rc3 >"$TMP/l3.term" 2>&1; rc=$?; F3=$(newlog "$D3")
 check "17 log: exit 3 -> setup's exit status stays 3, last line 'ABORT 3'" "$F3" eval \
   "[[ \$rc == 3 ]] && tail -1 '$F3' | grep -q 'ABORT 3\$'"
 
-# 5c. Ctrl-C: SIGINT to the whole process group (as a terminal sends it) – tee must outlive it
-mkparent "$TMP/l4"; D4=$TMP/l4/var/log/claude-box
-setsid env --default-signal=INT bash "$TMP/logh.sh" "$D4" sleep >"$TMP/l4.term" 2>&1 &
+# 5c. Ctrl-C: SIGINT to the whole process group (as a terminal sends it) – tee must outlive it.
+# BO-14 item 2: the stand-in is started as a job of its own ('set -m' just for the launch): bash gives
+# it its own process group (pgid = its pid) and does NOT set SIGINT to ignored, as it does for a
+# background job without job control – no setsid, no 'env --default-signal' (on the user's Ubuntu host
+# env is uutils 0.10.0; the BO-13 form ended 'done' there with no 'interrupted'). Before the signal the
+# test records the facts (pids, process groups, signal masks, programs) in $TMP/l4.diag, checks them
+# (the harness check below), sends INT to the group it READ, and prints the facts on any failure.
+# NOT covered here: a real terminal (that is the pty variant 5c-pty below, if script(1) is there).
+# procfacts PID – one line: pid, ppid, pgid, sid, program, SigIgn/SigBlk/SigCgt (hex masks; SIGINT = bit 0x2)
+procfacts() {
+  local l f; read -r l <"/proc/$1/stat" 2>/dev/null || { echo "pid $1: gone"; return 0; }
+  f=${l##*) }; read -r _ f2 f3 f4 _ <<<"$f"
+  echo "pid $1 ppid=$f2 pgid=$f3 sid=$f4 exe=$(readlink "/proc/$1/exe" 2>/dev/null) $(grep -E '^Sig(Ign|Blk|Cgt):' "/proc/$1/status" 2>/dev/null | tr '\n\t' '  ')"
+}
+# kids PID – its child pids (all threads' children files), then theirs (two levels: sleep, tee, tee's)
+kids() { local p c; for p in "$@"; do for c in $(cat /proc/"$p"/task/*/children 2>/dev/null); do echo "$c"; kids "$c"; done; done; }
+sigint_ignored() { local m; m=$(awk '/^SigIgn:/ {print $2}' "/proc/$1/status" 2>/dev/null) && [[ -n $m ]] && (( 0x$m & 0x2 )); }
+mkparent "$TMP/l4"; D4=$TMP/l4/var/log/claude-box; : >"$TMP/l4.diag"
+set -m
+LOGH_DIAG=$TMP/l4.diag bash "$TMP/logh.sh" "$D4" sleep </dev/null >"$TMP/l4.term" 2>&1 &
 cpid=$!
+set +m
 for _ in $(seq 50); do [[ -n $(logs "$D4") ]] && grep -q 'err line' "$(newlog "$D4")" 2>/dev/null && break; sleep 0.1; done
-kill -INT -- "-$cpid" 2>/dev/null
+sleep 0.2   # the stand-in is in 'sleep 20' (its tee and sleep are started)
+pg4=$(awk '{ sub(/^.*\) /, ""); print $3 }' "/proc/$cpid/stat" 2>/dev/null)
+{ echo "test shell: $(procfacts $$)"; echo "launch: set -m job, \$!=$cpid, its pgid read from /proc: ${pg4:-none}"
+  for p in $cpid $(kids "$cpid"); do echo "before INT: $(procfacts "$p")"; done; } >>"$TMP/l4.diag"
+h4=()
+[[ $pg4 == "$cpid" ]] || h4+=("the stand-in is not the leader of its own process group (pgid ${pg4:-none}, pid $cpid)")
+! sigint_ignored "$cpid" || h4+=("SIGINT is ignored in the stand-in (SigIgn bit 0x2) – its INT trap cannot be set")
+grep -q "^stand-in: trap at start: trap -- 'on_signal' SIGINT\$" "$TMP/l4.diag" || h4+=("the stand-in's INT trap is not on_signal ($(grep 'trap at start' "$TMP/l4.diag"))")
+# never signal a group the stand-in does not lead: that would be the test's own group (mutation-tested:
+# the suite then dies with 130); the process alone gets INT instead and the harness check fails
+if [[ $pg4 == "$cpid" ]]; then ksent="kill -INT -- -$pg4"; kill -INT -- "-$pg4"; krc=$?
+else ksent="kill -INT $cpid (process only: not a group leader)"; kill -INT "$cpid"; krc=$?; fi
+echo "$ksent: rc=$krc" >>"$TMP/l4.diag"
 wait "$cpid"; rc=$?; F4=$(newlog "$D4")
-check "17 log: Ctrl-C -> rc 130, '✗ interrupted' and the cleanup hook logged, last line 'ABORT 130'" "$F4" eval \
-  "[[ \$rc == 130 ]] && has '$F4' '✗ interrupted' && has '$F4' 'hook ran' && hasnt '$F4' 'not reached' \
+{ echo "wait $cpid: rc=$rc"; for p in $(kids "$cpid"); do echo "after: left over: $(procfacts "$p")"; done
+  echo "--- terminal ($TMP/l4.term):"; cat "$TMP/l4.term"; echo "--- log ($F4):"; cat "$F4" 2>/dev/null; } >>"$TMP/l4.diag"
+check "17 log: Ctrl-C harness (BO-14 item 2): the stand-in leads its own process group, SIGINT not ignored, its INT trap is on_signal, the group signal was sent (rc 0)" "$TMP/l4.diag" eval \
+  "(( \${#h4[@]} == 0 )) && [[ \$krc == 0 ]] || { printf 'harness: %s\\n' \"\${h4[@]}\" \"kill rc \$krc\" >>'$TMP/l4.diag'; false; }"
+check "17 log: Ctrl-C -> rc 130, '✗ interrupted' and the cleanup hook logged, last line 'ABORT 130'" "$TMP/l4.diag" eval \
+  "[[ \$rc == 130 ]] && grep -qx 'stand-in: on_signal ran' '$TMP/l4.diag' && has '$F4' '✗ interrupted' && has '$F4' 'hook ran' && hasnt '$F4' 'not reached' \
    && tail -1 '$F4' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130\$'"
-check "17 log: Ctrl-C -> the terminal still got the messages after the signal" "$TMP/l4.term" eval \
+check "17 log: Ctrl-C -> the terminal still got the messages after the signal" "$TMP/l4.diag" eval \
   "has '$TMP/l4.term' '✗ interrupted' && has '$TMP/l4.term' 'hook ran'"
+
+# 5c-pty (BO-14 item 2): the same, with a real pty – script(1) (util-linux) runs the stand-in on a pty
+# and a ^C byte is typed into it, so the pty's line discipline sends SIGINT to its foreground process
+# group, as a terminal does. Runs only where util-linux script is installed; otherwise one SKIP line.
+SCRIPT_BIN=$(type -P script || true)
+if [[ -n $SCRIPT_BIN ]] && "$SCRIPT_BIN" --version 2>/dev/null | grep -q util-linux; then
+  mkparent "$TMP/l4p"; D4P=$TMP/l4p/var/log/claude-box; : >"$TMP/l4p.diag"
+  echo "script: $SCRIPT_BIN ($("$SCRIPT_BIN" --version 2>&1 | head -1))" >>"$TMP/l4p.diag"
+  # the typist: waits for 'err line' in the log, types ^C, keeps the pty's input open until the run ended
+  { for _ in $(seq 50); do [[ -n $(logs "$D4P") ]] && grep -q 'err line' "$(newlog "$D4P")" 2>/dev/null && break; sleep 0.1; done
+    sleep 0.2; printf '\003'; echo "typed ^C" >>"$TMP/l4p.diag"
+    for _ in $(seq 100); do [[ -n $(logs "$D4P") ]] && grep -q 'claude-box-setup end' "$(newlog "$D4P")" 2>/dev/null && break; sleep 0.1; done
+  } | SHELL=$(type -P bash) LOGH_DIAG=$TMP/l4p.diag timeout 60 "$SCRIPT_BIN" -q -e -c "bash '$TMP/logh.sh' '$D4P' sleep" /dev/null >"$TMP/l4p.term" 2>&1
+  rcp=$?; F4P=$(newlog "$D4P")
+  tr -d '\r' <"$TMP/l4p.term" >"$TMP/l4p.term.lf"
+  { echo "script rc=$rcp"; echo "--- pty output ($TMP/l4p.term, CR removed):"; cat "$TMP/l4p.term.lf"; echo "--- log ($F4P):"; cat "$F4P" 2>/dev/null; } >>"$TMP/l4p.diag"
+  check "17 log: Ctrl-C on a pty (script, ^C typed) -> rc 130, on_signal ran, '✗ interrupted' and the hook logged, last line 'ABORT 130', the pty got the messages" "$TMP/l4p.diag" eval \
+    "[[ \$rcp == 130 ]] && grep -qx 'stand-in: on_signal ran' '$TMP/l4p.diag' && has '$F4P' '✗ interrupted' && has '$F4P' 'hook ran' && hasnt '$F4P' 'not reached' \
+     && tail -1 '$F4P' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130\$' && has '$TMP/l4p.term.lf' '✗ interrupted' && has '$TMP/l4p.term.lf' 'hook ran'"
+else
+  echo "SKIP 17 log: Ctrl-C on a pty – no util-linux script(1) in PATH (${SCRIPT_BIN:-not found}); the group-signal cases above still ran"
+fi
 
 # 5c2. device-only run with the log: the tail of setup (section 3) behind log_start
 mkparent "$TMP/l13"; D13=$TMP/l13/var/log/claude-box
