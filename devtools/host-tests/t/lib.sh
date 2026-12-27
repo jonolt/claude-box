@@ -19,7 +19,8 @@
 #            An interrupt removes nothing.
 #   tree     ht_end checks the tree's git status again (ignored files included), its HEAD and the
 #            sha256 of the script and lib.sh: any change = FAIL tree-changed / tree-switched.
-#   result   ht_end prints exactly one line "RESULT: PASS" or "RESULT: FAIL (<steps>)" (the last line
+#   result   ht_end prints exactly one line "RESULT: PASS", "RESULT: FAIL (<steps>)" or, with
+#            HT_MANUAL=<file> (T9, T10), "RESULT: MANUAL (result in <file>)" (the last line
 #            of result.txt), then checks tee's status and reads result.txt back (incomplete, or the
 #            scratch cleanup fails: a last line "INVALID: <reason>" is appended); on the terminal
 #            only, after it: "removed: <scratch>", "folder sha256: …" and the switch-back line (ht_back).
@@ -170,7 +171,10 @@ ht_end() {
     [ -n "$rm_s" ] || echo "left for you: $HT_SCRATCH (remove: rm -rf -- '$HT_SCRATCH')"
   fi
   ht_back
-  if [ "$bad" = 0 ]; then line="RESULT: PASS"; else line="RESULT: FAIL (${failed# })"; fi
+  # HT_MANUAL=<notes file> (T9, T10): the script only made the folder; the result is in that file
+  if [ "$bad" != 0 ]; then line="RESULT: FAIL (${failed# })"
+  elif [ -n "${HT_MANUAL:-}" ]; then line="RESULT: MANUAL (result in $HT_MANUAL)"
+  else line="RESULT: PASS"; fi
   echo "$line"
   # the terminal (tee's own stdout), opened only now so that no test child inherits it; if that cannot be
   # opened: tee's stderr, which is this script's original stderr (the script's own stderr is the pipe into

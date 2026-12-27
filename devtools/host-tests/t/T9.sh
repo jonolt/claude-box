@@ -6,7 +6,9 @@
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
+HT_MANUAL=notes.txt       # RESULT: MANUAL (result in notes.txt) – Send sends the folder only once that file is written
 ht_tree
 ht_begin T9
 echo "save this test's files into: $o"
+echo "the result of T9 is your notes.txt in that folder (Send skips the folder until it exists and is not empty)"
 ht_end

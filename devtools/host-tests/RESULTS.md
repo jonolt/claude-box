@@ -8,8 +8,12 @@ travel with regular branches.
 - **tested subject:** what the test checked – T7: the base-only rev whose suites ran; T8: the fixture set
   (lines/ sha256 as in T8.sh) and the start rev it mirrors; T11a-c: the installed setup/start (their sha256
   from T11a, or setup's own sha256 in its run log for T11c); all others: `host`.
-- **folder sha256:** over every file in the results folder, as printed by the script's last lines and by
-  Send: `cd <folder> && find . -type f -exec sha256sum -- {} + | LC_ALL=C sort | sha256sum`.
+- **folder sha256:** over every file in the results folder: `cd <folder> && find . -type f -exec sha256sum --
+  {} + | LC_ALL=C sort | sha256sum`. The value recorded is the one **Send prints** (`sent:` / `already in the
+  inbox:`), which is also the inbox copy's; the script's own last line can be older (T9/T10 notes, T11c check
+  folders are added later).
+- **result:** from the RESULT line of result.txt (T11c: of the newest `check-<n>/result.txt`); for T9 and T10
+  (`RESULT: MANUAL (result in <notes file>)`) from the notes file (notes.txt, uxterm-check.txt), not result.txt.
 - A FAIL row keeps a pointer `last PASS: <date>, <folder sha256>` when an earlier PASS exists.
 
 | test | machine | date | scripts commit | tested subject | result | results folder | folder sha256 | ref |

@@ -138,10 +138,11 @@ this): switch back: …` (order: run the tests, Send any time, switch back). Rec
 - **Run:** `bash $R/devtools/host-tests/t/T9.sh` (makes the results folder), then by hand: (1) in Konsole
   `echo BEFORE-SESSION; date`; (2) `claude-box-start <project>`; (3) `/exit`, note the "Session ended: exit …"
   line; (4) right away: File -> Save Output As… -> `<folder>/konsole-screen.txt`; (5) yes/no for each Expect
-  item into `<folder>/notes.txt` (a new file). `<folder>` = the `results:` folder T9.sh printed. Run Send
-  only after the notes file is written.
+  item into `<folder>/notes.txt` (a new file). `<folder>` = the `results:` folder T9.sh printed. T9.sh ends
+  with `RESULT: MANUAL (result in notes.txt)`: the result is your notes.txt, not result.txt. Send skips the
+  folder (`manual notes missing, skipped: …`) until notes.txt exists and is not empty.
 - **Expect:** konsole-screen.txt has the BEFORE-SESSION output and the "Session ended" line; the prompt works,
-  the mouse prints no escape garbage, the cursor is visible.
+  the mouse prints no escape garbage, the cursor is visible (all noted yes in notes.txt).
 - **If not:** note what failed; `reset` restores the terminal. Send.
 - **Leaves behind:** only the results folder.
 
@@ -160,9 +161,10 @@ this): switch back: …` (order: run the tests, Send any time, switch back). Rec
   6. the `tput smcup …` line again: ALT-X vanishes after 2 s and the earlier text returns (both times);
   7. `history | grep claude-box-start | tail -2 | (set -C; cat > "<folder>/start-command.txt")`.
   Answers into `<folder>/uxterm-check.txt` (a new file). `<folder>` = the `results:` folder T10.sh printed;
-  replace `<folder>` with it (pasted literally, the line fails and writes nothing). Run Send only after the
-  notes file is written.
-- **Expect:** yes for 1-6, start-command.txt written.
+  replace `<folder>` with it (pasted literally, the line fails and writes nothing). T10.sh ends with `RESULT:
+  MANUAL (result in uxterm-check.txt)`: the result is your uxterm-check.txt, not result.txt. Send skips the
+  folder (`manual notes missing, skipped: …`) until uxterm-check.txt exists and is not empty.
+- **Expect:** yes for 1-6 in uxterm-check.txt, start-command.txt written.
 - **If not:** note what failed. Send.
 - **Leaves behind:** only the results folder.
 
@@ -238,8 +240,9 @@ their sha256), user claude, sudo.
 - **Needs:** /srv/claude-work-inbox writable by you; setfacl. No detached HEAD: Send runs no test code from the
   tree, so it works before or after the switch back (`cbr-main`).
 - **Re-run when:** after tests, to send their folders
-- **Run:** `bash $R/devtools/host-tests/t/Send.sh` – only after the tests are finished (T9/T10: after their
-  notes files are written). Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
+- **Run:** `bash $R/devtools/host-tests/t/Send.sh` – after the tests are finished. T9/T10 folders (`RESULT:
+  MANUAL (result in <notes file>)`) are sent only once their notes file exists and is not empty, else `manual
+  notes missing, skipped: <name>`. Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
   skipped: <name>`; e.g. T11c between start and check); a `result.txt` ending in `INVALID: …` (the run itself
   found its record incomplete) gives `not valid, skipped: <name>`. Each new folder is copied into
   `.partial-<name>`, given `setfacl -R -m u:claude:rX`, compared (file list, sizes, and the folder sha256 of the

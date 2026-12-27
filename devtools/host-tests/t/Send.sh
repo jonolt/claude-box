@@ -9,7 +9,7 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 in=/srv/claude-work-inbox
 
-need_cmd setfacl find stat sort mv cp tail grep date
+need_cmd setfacl find stat sort mv cp tail grep sed date
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
 HT_ANY_HEAD=1      # Send runs no test code from the tree: it also runs after the switch back (on main)
 ht_tree
@@ -46,6 +46,14 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
   fi
   if ! { [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: '; }; then
     echo "not finished, skipped: $n (no result.txt whose last line is the RESULT line)"; continue
+  fi
+  # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once that notes file exists and is not empty
+  mf=$(tail -n 1 -- "$src/result.txt" | sed -n 's/^RESULT: MANUAL (result in \([A-Za-z0-9._-]*\))$/\1/p')
+  if tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: MANUAL'; then
+    if [ -z "$mf" ]; then echo "not valid, skipped: $n (a MANUAL RESULT line without a notes file name)"; continue; fi
+    if ! { [ -f "$src/$mf" ] && [ ! -L "$src/$mf" ] && [ -s "$src/$mf" ]; }; then
+      echo "manual notes missing, skipped: $n ($mf is missing or empty; write it, then run Send again)"; continue
+    fi
   fi
   if ! fs=$(ht_folder_sha "$src"); then
     echo "FAIL read $n: a file in $src could not be read (nothing sent)"; fail "read-$n"; continue
