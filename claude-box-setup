@@ -136,6 +136,7 @@ PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (plugin_image_ref)
 VERIFY_TIMEOUT=1800                   # seconds one plugin's verify run may take
 BUILD_TIMEOUT=7200                    # seconds one 'podman build' may take (each of them)
+SPACE_MIN=2000000000                  # bytes free in claude's podman storage at least, before the base builds and each plugin build
 CHECK_TIMEOUT=900                     # seconds 'podman diff' of the bodies may take
 FACTS_TIMEOUT=3600                    # seconds the checks on the mounted final image may take (they read every file below /opt)
 CLEANUP_TIMEOUT=120                   # seconds one podman call of the cleanup (untag, inspect, rmi, unmount) may take
@@ -2026,6 +2027,36 @@ ours_stale_ctr() {
   fi
   return 1
 }
+# last_build_bin – sets old_bin: the recorded sha256 of the Claude binary for $CLAUDE_VERSION in
+# $CONF/build-manifest ("" if there is no record, or none for this version). A record that EXISTS
+# but is empty, truncated (no 'claude binary:' line at all), not a regular file or unreadable is
+# "cannot read" (G6 S-opus.3): otherwise it would silently restart trust on first use.
+last_build_bin() {
+  local f=$CONF/build-manifest
+  old_bin=""
+  [[ -e $f || -L $f ]] || return 0
+  [[ -f $f && ! -L $f && -s $f ]] && grep -qE '^claude binary: [^ ]+ sha256 [0-9a-f]{64}$' -- "$f" \
+    && old_bin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$f") \
+    || abort "✗ ABORT: cannot read the last build record $f (empty, truncated, not a regular file or unreadable) – not used" \
+             "check it: ls -l $f" \
+             "lost by mistake: restore it (backup) and run setup again; to start a new record on purpose (the Claude" \
+             "binary is then trusted on first use again): sudo mv $f $f.old, then run setup again"
+  return 0
+}
+# store_avail DIR – free bytes on DIR's filesystem (df), digits only, or fail
+store_avail() { local a; a=$(df -B1 --output=avail "$1" | tail -1 | tr -d ' ') && [[ $a =~ ^[0-9]+$ ]] && echo "$a"; }
+# space_check WHAT NEED – abort before WHAT if claude's podman storage has less than NEED bytes free
+space_check() {
+  local what=$1 need=$2 st avail
+  st=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers
+  [[ -d $st ]] || st=$(getent passwd "$U" | cut -d: -f6)
+  avail=$(store_avail "$st") || abort "✗ ABORT: cannot read the free space in $st (before $what)"
+  (( avail >= need )) \
+    || abort "✗ ABORT: only $(( avail / 1000000000 )) GB free in $st, need at least $(( need / 1000000000 )) GB before $what – nothing built" \
+             "free space there (unused images: sudo -u $U podman images; remove one with: sudo -u $U podman rmi <ID> –" \
+             "without --force, never 'prune'), then run setup again"
+  return 0
+}
 # stale_build_containers – remove leftover buildah working containers of setup's builds (an aborted
 # or killed 'podman build' leaves them, mounted, and they hold their image: rmi is refused) – only
 # those ours_stale_ctr accepts; anything odd is skipped. 'rm --force': a plain rm refuses a mounted
@@ -2341,7 +2372,11 @@ echo "5 ✓ /etc/sudoers.d/claude-box: $rule (with use_pty)"
 # answers no external names – not even for the proxy attached to this network.
 # Fixed IPs and --disable-dns only exist with the netavark network backend, not with the
 # old CNI (some Debian upgrades).
-backend=$(as_claude podman info --format '{{.Host.NetworkBackend}}')
+# (a failing 'podman info' gets its own hint, as in devices_only_ok – not a bare set -e exit; G6 S-opus.5)
+backend=$(as_claude podman info --format '{{.Host.NetworkBackend}}') \
+  || abort "6 ✗ ABORT: 'podman info' as $U fails (podman's message above, if any) – nothing built yet" \
+           "check: sudo -u $U XDG_RUNTIME_DIR=/run/user/$uid podman info" \
+           "(storage or runtime dir broken? subuid change without 'podman system migrate'? – then run setup again)"
 [[ $backend == netavark ]] \
   || abort "6 ✗ ABORT: Podman uses the network backend '$backend', netavark is required" \
              "Debian/Ubuntu: sudo apt install netavark, then as claude: podman system reset"
@@ -2780,6 +2815,12 @@ fi
 if (( plugins_only )); then
   echo "  --plugins-only: proxy and base image not built (they stay as they are)"
 else   # (not indented: the base build below is unchanged)
+# Free space before the proxy and base builds (G6 S-opus.5): step 7's floor (SPACE_MIN) and its df
+# reader (store_avail); a full disk would otherwise fail inside 'podman build' with its own message.
+space_check "the proxy and base image builds" "$SPACE_MIN"
+# From here until the go-live, an abort untags the :new names and removes leftover build
+# containers (on_exit, as for a plugin build in step 7; G6 S-sonnet.3): no stale :new stays behind
+building_tags=("$PROXY_IMAGE:new" "$IMAGE:new")
 # Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
 # Bump the Alpine pin regularly (PINS at the top) – tinyproxy is the only part processing foreign
 # network traffic, and security updates only exist for supported versions.
@@ -2868,11 +2909,7 @@ bin_sha=$(in_image "$IMAGE:new" sha256sum /usr/local/bin/claude | cut -d' ' -f1)
 # the last build (trust on first use). A difference stops here – the old images stay in use.
 # No record yet (first build) is fine; a record that cannot be read is not (it would skip this check).
 old_bin=""
-if [[ -e $CONF/build-manifest || -L $CONF/build-manifest ]]; then
-  old_bin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest") \
-    || abort "✗ ABORT: cannot read the last build record $CONF/build-manifest – not used" \
-             "check it: ls -l $CONF/build-manifest"
-fi
+last_build_bin
 [[ -z $old_bin || $old_bin == "$bin_sha" ]] \
   || abort "✗ ABORT: Claude Code $CLAUDE_VERSION has other bytes than at the last build – not used" \
            "last build: $old_bin ($CONF/build-manifest)" "now:        $bin_sha" \
@@ -2938,6 +2975,7 @@ as_claude podman tag "$PROXY_IMAGE:new" "$PROXY_IMAGE"
 as_claude podman tag "$IMAGE:new" "$IMAGE"
 as_claude podman untag "$PROXY_IMAGE:new" "$PROXY_IMAGE:new"
 as_claude podman untag "$IMAGE:new" "$IMAGE:new"
+building_tags=()   # gone live: nothing for on_exit to untag
 mv -f "$tmp" "$CONF/build-manifest"; tmp=""
 echo "  ✓ images $PROXY_IMAGE and $IMAGE in use; build record $CONF/build-manifest"
 fi   # plugins_only
@@ -2978,7 +3016,8 @@ stale_images_notice() {
   return 0
 }
 # base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
-# removed, nothing is written. It only reads $PROJECT_IMAGES (setup writes only mapped projects into
+# removed, nothing is written (only leftover build containers are removed, stale_build_containers).
+# It only reads $PROJECT_IMAGES (setup writes only mapped projects into
 # it; start runs exactly those in their plugin image) and compares each image's two labels –
 # claude-box.pins and claude-box.base-inputs – with the live base image's labels, as start does (and
 # those with pins_str and base_inputs, as --plugins-only does): a different (or unreadable) label
@@ -2996,8 +3035,12 @@ base_only_step7() {
     echo "    no run unmaps or creates anything) – or create it on purpose: an EMPTY file with the line '# unmap-all' unmaps every project"
     echo "    (setup then removes all plugin images not in use – mapping them again means full rebuilds)"
   fi
+  # leftover build containers of an earlier aborted build hold their images (G6 S-sonnet.3): removed
+  # here too, by the same rule as in a full run's step 7 (ours_stale_ctr) – the only thing this
+  # step removes
+  stale_build_containers
   # the live base image (as in a full run's step 7): compared with base_prev_id below, and kept out
-  # of stale_images_notice (read-only; stale_build_containers is skipped – it removes containers)
+  # of stale_images_notice
   base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
   [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
   if [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES ]]; then
@@ -3337,13 +3380,12 @@ for proj in "${PROJECTS[@]}"; do
   chmod 644 "$pbuild"/Containerfile.*
   # Disk: twice the size of the project's current image (old and new exist side by side), at
   # least 2 GB. (Size = the whole image incl. the shared base – an upper estimate.)
-  need=2000000000
+  need=$SPACE_MIN
   if [[ -n ${proj_image[$proj]-} ]] && osize=$(as_claude podman image inspect --format '{{.Size}}' "${proj_image[$proj]}" 2>/dev/null) \
      && [[ $osize =~ ^[0-9]+$ ]] && (( osize * 2 > need )); then
     need=$(( osize * 2 ))
   fi
-  avail=$(df -B1 --output=avail "$store" | tail -1 | tr -d ' ') || avail=""
-  [[ $avail =~ ^[0-9]+$ ]] || abort "7 ✗ ABORT: cannot read the free space in $store"
+  avail=$(store_avail "$store") || abort "7 ✗ ABORT: cannot read the free space in $store"
   if (( avail < need )); then
     # Only images in no project's mapping and not the base image – never a bare 'prune': it
     # would also take a verified image that lost its tag.

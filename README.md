@@ -466,6 +466,13 @@ When a project's image is replaced, the previous image and its sys/bodies images
 If podman refuses because a container uses the image (also a stopped or leftover build container),
 setup names the container and prints `sudo -u claude podman ps -a --external --filter id=<ctr>` and
 `sudo -u claude podman rm <ctr>` – run the latter only if it is not a running session.
+Base builds (full and `--base-only` runs): before the proxy build, setup needs at least 2 GB free in
+claude's podman storage (the floor of step 7's per-project check) and aborts with a hint otherwise;
+a failing `podman info` in step 6 aborts with its own hint. If a proxy or base build aborts, the
+`:new` names are untagged and leftover build containers on the pinned Debian base are removed (as
+after a plugin build); `--base-only`'s step 7 removes such leftovers too (no image is removed). An
+existing but empty, truncated or unreadable `/etc/claude-box/build-manifest` aborts as "cannot
+read" (restore it, or move it aside on purpose to start a new trust-on-first-use record).
 The sys/bodies images are removed only when the record names them: a record written by an older
 setup has no `bodies:`/`sys:` lines – then setup prints "parents of <id> unknown" and leaves them
 (find them with `sudo -u claude podman images -a`). A low-disk abort also lists the images of

@@ -73,6 +73,7 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              parents_unknown rmi_refused_hint on_signal stale_build_containers
              stale_debian_id ours_stale_ctr stale_images_notice inspect_id image_pins
              empty_mapping_check   # BO-12 item 5: called in the snapshot block
+             store_avail   # BO-12 item 7: step 7's df reader
              step_ts)   # BO-9: SDL's step-7 time-stamp lines (f1ae31e) – step 7 harnesses run them
 : >"$TMP/setup.sh"
 missing=()
@@ -81,7 +82,8 @@ for f in "${SETUP_FUNCS[@]}"; do
   cat "$TMP/fn" >>"$TMP/setup.sh"
 done
 for v in PLUGIN_NAME_RE PLUGIN_IMAGE_PREFIX WRITES_ROOT_RE WRITES_NEVER WRITES_NEVER_GLOB \
-         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT FACTS_TIMEOUT STALE_CTR_RE STALE_BASE_CTR_RE STALE_DEB_ID; do
+         CLEANUP_TIMEOUT BUILD_KILL_AFTER CHECK_KILL_AFTER CLAUDE_VERSION_TIMEOUT FACTS_TIMEOUT STALE_CTR_RE STALE_BASE_CTR_RE STALE_DEB_ID \
+         SPACE_MIN; do
   var "$SETUP" "$v" >>"$TMP/setup.sh" || missing+=("setup:$v")
 done
 # The base Containerfile: setup's heredoc written to $ctx/Containerfile that starts with
@@ -933,7 +935,7 @@ check "step7 (GF-4b): stale containers and the stale-image notice run on every s
    l1=\$(grep -nF 'if (( \${#PROJECTS[@]} )); then' '$TMP/s7-gf4' | head -1 | cut -d: -f1); \
    l3=\$(grep -nF 'for proj in \"\${PROJECTS[@]}\"; do' '$TMP/s7-gf4' | head -1 | cut -d: -f1); l4=\$(grep -nx 'unmap_projects' '$TMP/s7-gf4' | cut -d: -f1); \
    [[ -n \$l0 && -n \$l0b && -n \$l1 && -n \$l3 && -n \$l4 ]] && (( l0 < l0b && l0b < l1 && l1 < l3 && l3 < l4 )) \
-   && ! grep -qx '  stale_build_containers' '$TMP/s7-gf4'"
+   && [[ \$(grep -cx '  stale_build_containers' '$TMP/s7-gf4') == 1 ]] && extract '$SETUP' base_only_step7 | grep -qx '  stale_build_containers'"
 # GF-4b item 5: the stale-image notice (count, capped IDs, rmi command; nothing removed)
 sin() { stub; base_id=$IB proj_image=([live]=$I6)
         AS_OUT=("podman images --no-trunc --format {{.ID}} {{.Repository}}=$(printf '%s\n' "sha256:$I5 localhost/claude-box-p-sys-0123456789abcdef" "$I6 localhost/claude-box-p-0123456789abcdef" "$IB localhost/claude-box" "$I7 <none>")\n")
@@ -1197,8 +1199,37 @@ check "step7 (FK): claude --version runs only after the mounted-image checks pas
 check "step7 (FK): a failed facts run lists its output line by line (capped)" "$S7" eval \
   "grep -qF 'mapfile -t flines <<< \"\${facts:-(no output)}\"' '$S7' && grep -qF 'mapfile -t off < <(list_capped \"\${flines[@]}\")' '$S7'"
 check "setup (FK): an unreadable build-manifest aborts, a missing one is a first build" - eval \
-  "grep -qF 'if [[ -e \$CONF/build-manifest || -L \$CONF/build-manifest ]]; then' '$SETUP' \
+  "extract '$SETUP' last_build_bin | grep -qxF '  [[ -e \$f || -L \$f ]] || return 0' && grep -qxF 'last_build_bin' '$SETUP' \
    && grep -qF 'cannot read the last build record' '$SETUP' && ! grep -qF 'build-manifest\" 2>/dev/null || true)' '$SETUP'"
+# BO-12 item 7 (G6 S-opus.3): an existing but empty, truncated or unreadable record is "cannot read"
+extract "$SETUP" last_build_bin >"$TMP/lbb.sh"
+lbb() {  # lbb OUT KIND – KIND: none|empty|trunc|dir|good|otherver|unreadable
+  local f=$TMP/lbb/build-manifest
+  rm -rf "$TMP/lbb"; mkdir -p "$TMP/lbb"
+  case $2 in
+    empty) : >"$f" ;;
+    trunc) printf '# claude-box build record – written by claude-box-setup on every build; do not edit\nbuilt: x\n' >"$f" ;;
+    dir) mkdir "$f" ;;
+    good) printf 'x\nclaude binary: 2.1.332 sha256 %s\n' "$(printf 'e%.0s' {1..64})" >"$f" ;;
+    otherver) printf 'x\nclaude binary: 2.1.300 sha256 %s\n' "$(printf 'e%.0s' {1..64})" >"$f" ;;
+    unreadable) printf 'x\nclaude binary: 2.1.332 sha256 %s\n' "$(printf 'e%.0s' {1..64})" >"$f"; ln -s nowhere "$TMP/lbb/x"; rm -f "$f"; ln -s "$TMP/lbb/x" "$f" ;;
+  esac
+  ( set -euo pipefail; abort() { echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+    source "$TMP/lbb.sh"; CONF=$TMP/lbb CLAUDE_VERSION=2.1.332
+    last_build_bin; echo "old_bin=$old_bin" ) >"$1" 2>&1
+  rc=$?
+}
+for k in empty trunc dir unreadable; do
+  lbb "$TMP/lbb-$k.out" "$k"
+  check "build record (BO-12 item 7, S-opus.3): an existing $k record -> 'cannot read' abort with the restore / mv-aside remedy" "$TMP/lbb-$k.out" eval \
+    "(( rc == 1 )) && has '$TMP/lbb-$k.out' 'cannot read the last build record' && has '$TMP/lbb-$k.out' 'restore it (backup)' && has '$TMP/lbb-$k.out' 'build-manifest.old'"
+done
+lbb "$TMP/lbb-none.out" none
+check "build record (BO-12 item 7) control: no record -> first build, old_bin empty" "$TMP/lbb-none.out" eval "(( rc == 0 )) && grep -qx 'old_bin=' '$TMP/lbb-none.out'"
+lbb "$TMP/lbb-good.out" good
+check "build record (BO-12 item 7) control: a record for this version -> its sha256" "$TMP/lbb-good.out" eval "(( rc == 0 )) && grep -qx \"old_bin=\$(printf 'e%.0s' {1..64})\" '$TMP/lbb-good.out'"
+lbb "$TMP/lbb-ov.out" otherver
+check "build record (BO-12 item 7) control: a complete record of another version (pin bump) -> old_bin empty, no abort" "$TMP/lbb-ov.out" eval "(( rc == 0 )) && grep -qx 'old_bin=' '$TMP/lbb-ov.out'"
 check "step7: verify runs /bin/bash by absolute path" "$S7" grep -qF '"$1" /bin/bash "/opt/$2/.plugin" verify' "$S7"
 check "step7: base binary checked before the project loop" "$S7" eval \
   "l1=\$(lineof '$S7' 'bbin=\$(sed -n'); l2=\$(lineof '$S7' 'for proj in \"\${PROJECTS[@]}\"; do'); [[ -n \$l1 && -n \$l2 ]] && (( l1 < l2 ))"
@@ -2139,7 +2170,8 @@ s7() {  # s7 BASE_ONLY [RP_FAIL] [VAR=VALUE…] – runs step 7; out in $BO/out,
   ( cd "$BO/conf" && find . -type f -exec sha256sum {} + | LC_ALL=C sort ) >"$BO/conf.after"
 }
 # only read-only podman calls: the pins label of the plugin images, the base image's ID (BO-3) – no
-# build, tag, untag, rmi, ps, diff, run, mount
+# build, tag, untag, rmi, diff, run, mount; BO-12 item 7 (G6 S-sonnet.3): plus stale_build_containers'
+# 'ps -a --external' (it removes only leftover build containers; the stub lists none)
 only_pins_inspects() {
   ! grep -vxF -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID1" \
               -e "podman image inspect --format {{index .Labels \"claude-box.pins\"}} $BOID2" \
@@ -2148,7 +2180,8 @@ only_pins_inspects() {
               -e "podman image inspect --format {{index .Labels \"claude-box.base-inputs\"}} $BOID2" \
               -e "podman image inspect --format {{index .Labels \"claude-box.base-inputs\"}} localhost/claude-box" \
               -e "podman image inspect --format {{.Id}} localhost/claude-box" \
-              -e "timeout --kill-after=5 30 podman images --no-trunc --format {{.ID}} {{.Repository}}" "$BO/trace" | grep -q .
+              -e "timeout --kill-after=5 30 podman images --no-trunc --format {{.ID}} {{.Repository}}" \
+              -e "timeout --kill-after=5 30 podman ps -a --external --no-trunc --format {{.ID}} {{.ImageID}} {{.Names}} {{.Status}}" "$BO/trace" | grep -q .
 }
 npins() { grep -cE "^podman image inspect --format \{\{index .Labels \"claude-box.pins\"\}\} ($BOID1|$BOID2)\$" "$BO/trace"; }   # plugin images only
 unchanged() { cmp -s "$BO/conf.before" "$BO/conf.after" && [[ -s $BO/conf.before ]]; }
@@ -2296,8 +2329,8 @@ check "base-only step 7 (F.2): stale images listed – not the base image, not t
   "(( rc == 0 )) && has '$BO/out' \"7 · notice: 2 image(s) in no project's entry\" && grep -qxF \"    $BOIDD\" '$BO/out' \
    && grep -qxF \"    $BOIDE\" '$BO/out' && ! grep -qxF \"    $BOIDB\" '$BO/out' && ! grep -qxF \"    $BOID1\" '$BO/out' \
    && has '$BO/out' 'remove one with: sudo -u claude podman rmi <ID>' && [[ \$(tail -1 '$BO/out') == 'Start with: claude-box-start' ]]"
-check "base-only step 7 (F.2): only read-only podman calls – no 'ps -a --external', no rm/rmi" "$BO/trace" eval \
-  "only_pins_inspects && grep -qF ' podman images --no-trunc ' '$BO/trace' && ! grep -qE ' podman (ps|rm|rmi|untag) ' '$BO/trace' && unchanged"
+check "base-only step 7 (F.2; BO-12 item 7): no image removed – no rm/rmi/untag; leftover build containers looked up (ps -a --external)" "$BO/trace" eval \
+  "only_pins_inspects && grep -qF ' podman images --no-trunc ' '$BO/trace' && grep -qF ' podman ps -a --external ' '$BO/trace' && ! grep -qE ' podman (rm|rmi|untag) ' '$BO/trace' && unchanged"
 s7 1 "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7: an image whose label cannot be read counts as old pins" "$BO/out" eval \
   "(( rc == 0 )) && grep -qxF \"    alpha (${BOID1:0:12}, no pins label readable – image missing?)\" '$BO/out' \

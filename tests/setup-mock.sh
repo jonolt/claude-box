@@ -287,7 +287,8 @@ tailrun() {
     cat <<EOF
 LOG='$TMP/tail.log'
 as_claude() { echo "as_claude \$*" >>"\$LOG"; return 0; }
-podman_build() { echo "podman_build \$1" >>"\$LOG"; exit 99; }
+podman_build() { echo "podman_build \$1" >>"\$LOG"; echo "\${building_tags[*]-}" >"\$LOG.bt"; exit 99; }
+space_check() { echo "space_check \$*" >"\$LOG.sc"; }
 inspect_id() { echo "inspect_id \$*" >>"\$LOG"; echo x; }
 in_image() { echo "in_image \$*" >>"\$LOG"; }
 base_ok() { return 0; }
@@ -299,7 +300,7 @@ U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy ALPIN
 NET_SUBNET=10.89.99.0/24 PROXY_IP=10.89.99.2 CONF='$TMP/conf' PROJECT_IMAGES='$TMP/conf/project-images'
 PROJECT_PLUGINS='$TMP/conf/project-plugins' PROJECT_MANIFESTS='$TMP/conf/project-manifests'
 build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_only=${3:-0} revoke_only=${4:-0} MAPPING_PRESENT=1 base_created='2026-12-20 10:11:12 +0000 UTC'
-declare -A proj_image=() PROJ_PLUGINS=()
+declare -A proj_image=() PROJ_PLUGINS=() ; building_tags=() SPACE_MIN=2000000000
 EOF
     cat "$TMP/tail.sh"
   } >"$TMP/tailrun.sh"
@@ -322,8 +323,46 @@ check "16 --plugins-only: no proxy/base build, goes on to step 7 as before" "$TM
    && grep -qx stale_build_containers '$TMP/tail.log' && hasnt '$TMP/t3' 'devices only'"
 
 tailrun 0 0 1 >"$TMP/t4" 2>&1; rc=$?
+cp "$TMP/tail.log.bt" "$TMP/t4.bt" 2>/dev/null || : >"$TMP/t4.bt"; cp "$TMP/tail.log.sc" "$TMP/t4.sc" 2>/dev/null || : >"$TMP/t4.sc"
 check "16 tail with base_only=1, devices_only=0 (a --base-only run, BO-9): goes on to the proxy image build, no 'devices only' line (option combination: dcase above; step 7 not reached here)" "$TMP/t4" eval \
   "[[ \$rc == 99 ]] && [[ \$(head -1 '$TMP/tail.log') == 'podman_build localhost/claude-box-proxy:new' ]] && hasnt '$TMP/t4' 'devices only'"
+
+# BO-12 item 7 (G6 S-opus.5, S-sonnet.3): before the proxy build, the free-space floor; during the
+# proxy/base builds the :new names are in building_tags (on_exit untags them on an abort)
+check "base builds (BO-12 item 7): the free-space floor runs before the proxy build (SPACE_MIN, step 7's floor)" "$TMP/t4.sc" eval \
+  "[[ \$(cat '$TMP/t4.sc') == 'space_check the proxy and base image builds 2000000000' ]]"
+check "base builds (BO-12 item 7): during the proxy build both :new names are in building_tags (on_exit untags them on an abort)" "$TMP/t4.bt" eval \
+  "[[ \$(cat '$TMP/t4.bt') == 'localhost/claude-box-proxy:new localhost/claude-box:new' ]]"
+check "base builds wiring (BO-12 item 7): building_tags is emptied right after the go-live's untags" - eval \
+  "grep -A1 -xF 'as_claude podman untag \"\$IMAGE:new\" \"\$IMAGE:new\"' '$SETUP' | tail -1 | grep -q '^building_tags=()'"
+{ extract "$SETUP" store_avail; extract "$SETUP" space_check; } >"$TMP/spc.sh"
+spc() {  # spc OUT AVAIL – df stub answers AVAIL ('x': unreadable)
+  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/spc.sh"; U=claude
+    getent() { echo "claude:x:999:999::$TMP/spchome:/usr/sbin/nologin"; }
+    df() { printf 'Avail\n%s\n' "$AVAIL"; }
+    AVAIL=$2; space_check "the proxy and base image builds" 2000000000; echo "rc=0" ) >"$1" 2>&1
+  rc=$?
+}
+mkdir -p "$TMP/spchome"
+spc "$TMP/sp1" 1500000000
+check "base builds (BO-12 item 7): 1.5 GB free -> abort before the builds with a setup-authored hint" "$TMP/sp1" eval \
+  "(( rc == 1 )) && has '$TMP/sp1' 'only 1 GB free in $TMP/spchome, need at least 2 GB before the proxy and base image builds – nothing built' && has '$TMP/sp1' 'never'"
+spc "$TMP/sp2" 2500000000
+check "base builds (BO-12 item 7) control: 2.5 GB free -> passes" "$TMP/sp2" eval "(( rc == 0 ))"
+spc "$TMP/sp3" x
+check "base builds (BO-12 item 7): free space unreadable -> abort" "$TMP/sp3" eval "(( rc == 1 )) && has '$TMP/sp3' 'cannot read the free space in'"
+# step 6's 'podman info': a failure aborts with setup's own hint (G6 S-opus.5), not a bare set -e exit
+awk '/^backend=\$\(as_claude podman info/ { on = 1 } on { print } on && /apt install netavark/ { exit }' "$SETUP" >"$TMP/s6info.sh"
+grep -qF 'netavark' "$TMP/s6info.sh" || { echo "FAIL extract: step 6 podman info block"; exit 1; }
+( set -euo pipefail; source "$TMP/abort.sh"; U=claude uid=999
+  as_claude() { echo "Error: podman stub failure" >&2; return 125; }
+  source "$TMP/s6info.sh"; echo "rc=0" ) >"$TMP/s6i" 2>&1; rc=$?
+check "step 6 (BO-12 item 7): 'podman info' fails -> '6 ✗ ABORT' with the check command, podman's message kept" "$TMP/s6i" eval \
+  "(( rc == 1 )) && has '$TMP/s6i' \"6 ✗ ABORT: 'podman info' as claude fails\" && has '$TMP/s6i' 'check: sudo -u claude XDG_RUNTIME_DIR=/run/user/999 podman info' && has '$TMP/s6i' 'podman stub failure'"
+( set -euo pipefail; source "$TMP/abort.sh"; U=claude uid=999
+  as_claude() { echo netavark; }
+  source "$TMP/s6info.sh"; echo "rc=0" ) >"$TMP/s6i2" 2>&1; rc=$?
+check "step 6 (BO-12 item 7) control: 'podman info' answers netavark -> goes on" "$TMP/s6i2" eval "(( rc == 0 )) && has '$TMP/s6i2' rc=0"
 
 # ---- 4. wiring (grep level): where the pieces sit in setup
 l_6c=$(line "$SETUP" '  echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"')
