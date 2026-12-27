@@ -226,7 +226,9 @@ their sha256), user claude, sudo.
   printed; e.g. comments you added by hand) – the backup is kept; choose one of the two printed restore
   commands. The backup folder is kept on any FAIL or signal (`left for you:`). A run cut off by a signal has
   RESTORE.txt but no RESULT line, so plain Send skips it; send it on its own with `bash
-  $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`).
+  $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`) once that
+  run has ended: Send refuses while any process has `t/T11b.sh` in its command line, and prints RESTORE.txt's
+  `signal …` line (or `no signal recorded – make sure the T11b run has ended`).
 - **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
   test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
 
@@ -287,7 +289,9 @@ their sha256), user claude, sudo.
   for the inbox copy)` for folders sent before (same files, sizes and content), `RESULT: PASS`.
   `Send.sh --interrupted <folder>` sends exactly one folder: a T11b folder with RESTORE.txt and no RESULT line
   (a run cut off by a signal), as `<name>.interrupted`, with the same .partial / compare / refuse rules; any
-  other folder is refused (`needs: interrupted-…`).
+  other folder is refused (`needs: interrupted-…`), and so is any folder while a T11b run may still be going
+  (a process with `t/T11b.sh` in its command line: `needs: no-T11b-run-going(…)`). It prints RESTORE.txt's
+  `signal …` line, or `no signal recorded – make sure the T11b run has ended`.
 - **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`
   (an earlier send, not this run, left a different copy – file list, sizes or content): the lines say what is wrong, then give two numbered
   choices – (1) recommended, keeps it: `mv -n -T -- '<folder>' '<folder>.aside-<date>'`; (2) removes it: `rm -rf

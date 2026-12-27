@@ -12,9 +12,19 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 in=/srv/claude-work-inbox
 
-need_cmd setfacl find stat sort mv cp tail grep sed date
+need_cmd setfacl find stat sort mv cp tail grep sed date tr wc
+# t11b_procs – the processes whose command line contains t/T11b.sh (read from /proc/<pid>/cmdline, so this
+# check cannot match itself the way pgrep -f on a pattern would); prints "<pid> <command line>"
+# ASSUMPTION: /proc is mounted without hidepid, so your own T11b.sh processes are visible (Ubuntu/CachyOS default).
+t11b_procs() {
+  local f c
+  for f in /proc/[0-9]*/cmdline; do
+    c=$(tr '\0' ' ' < "$f" 2>/dev/null) || continue
+    case $c in *t/T11b.sh*) f=${f#/proc/}; printf '%s %s\n' "${f%/cmdline}" "${c% }" ;; esac
+  done
+}
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
-isrc=
+isrc= smsg=
 case $# in
   0) ;;
   2) if [ "$1" != --interrupted ]; then need_add "usage(Send.sh-or-Send.sh---interrupted-<folder>)"
@@ -27,6 +37,20 @@ case $# in
            if [ -e "$isrc/result.txt" ] && { [ ! -f "$isrc/result.txt" ] || [ -L "$isrc/result.txt" ] ||
                                               grep -q '^RESULT: ' -- "$isrc/result.txt"; }; then
              need_add "interrupted-folder-has-no-RESULT-line($isrc/result.txt-has-one:-send-it-without---interrupted)"
+           fi
+           # the T11b run must have ended: no process with t/T11b.sh in its command line (any folder: a second
+           # T11b run is refused too); RESTORE.txt's "signal …" line (T11b on_sig) is shown, not required
+           if [ -f "$isrc/RESTORE.txt" ]; then
+             sl=$(grep -E '^(FAIL )?signal ' -- "$isrc/RESTORE.txt" 2>/dev/null | tail -n 1)
+             if [ -n "$sl" ]; then smsg="RESTORE.txt signal line: $sl"
+             else smsg="RESTORE.txt: no signal recorded – make sure the T11b run has ended"; fi
+             echo "$smsg"
+           fi
+           tp=$(t11b_procs)
+           if [ -n "$tp" ]; then
+             echo "a T11b run may still be going (processes with t/T11b.sh in their command line):"
+             printf '%s\n' "$tp" | head -5 | sed 's/^/  /'
+             need_add "no-T11b-run-going(wait-until-it-has-ended,-then-Send-again)"
            fi ;;
          *) need_add "interrupted-folder-is-~/host-results/T11b-<date>.XXXXXX($isrc)" ;;
        esac
@@ -141,6 +165,7 @@ send_one() {
 
 if [ -n "$isrc" ]; then
   echo "interrupted T11b run: sending only $isrc (RESTORE.txt there, no RESULT line) as ${isrc##*/}.interrupted"
+  echo "$smsg; no process with t/T11b.sh in its command line"
   send_one "$isrc" "${isrc##*/}.interrupted"
   ht_end
 fi
