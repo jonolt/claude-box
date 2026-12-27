@@ -53,14 +53,16 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 
 ## T4 `stat -L` on a /proc fd, as root
 - **Checks:** root's `stat -L -c '%u %a'` on `/proc/self/fd/N` reports the opened file's owner and mode, not the
-  link's (claude-box-setup relies on it).
+  link's (claude-box-setup relies on it): the fd result must equal `stat` by path of the same file (/var/log,
+  whatever its mode on this distribution, and a new root 0600 file).
 - **Needs:** sudo, stat.
 - **Re-run when:** coreutils (GNU or uutils) changes
 - **Run:** `bash $R/devtools/host-tests/t/T4.sh`
-- **Expect:** `var/log fd: 0 775`, `root 0600 file fd: 0 600`, the stat version, `removed (root): /root/ht-T4.…`,
-  `RESULT: PASS`.
-- **If not:** other values = this stat follows the link differently: send; do not change setup before the
-  team has looked.
+- **Expect:** `var/log fd: <uid> <mode>   by path: <the same>` (Ubuntu: `0 775`; elsewhere often `0 755`), `root
+  0600 file fd: 0 600   by path: 0 600`, the stat version, `INNER-END`, `removed (root): /root/ht-T4.…`, `RESULT:
+  PASS`.
+- **If not:** `FAIL var-log-fd` / `file-fd` = the fd result differs from the path's: this stat follows the link
+  differently: send; do not change setup before the team has looked.
 - **Leaves behind:** the results folder; on FAIL also `/root/ht-T4.XXXXXX` (named in `left for you:`).
 
 ## T5 Does sudo pass an open fd 9 to a child?
@@ -158,7 +160,9 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   timeout or sudo changes
 - **Run:** `bash $R/devtools/host-tests/t/T8.sh`
 - **Expect:** `fixture hashes OK`; 9 parse lines `rc=<n> (want <n>)` (bash, zsh 0 on all; fish 127 on
-  reinstall and move-aside, 0 on cleanup); root's head/timeout versions, `root sh: …`, `root dir: 700 root`;
+  reinstall and move-aside, 0 on cleanup); root's head/timeout versions, `root sh: …`, `root dir: 0 <mode> root`
+  and `root dir: owner uid 0, not writable for group or others` (the property start's reinstall line relies on;
+  700 on Ubuntu, 750 is fine too);
   `created (root): /root/ht-T8.…`, `good: COPY OK`, `big`, `zero`, `fifo`: `not installed` (zero and fifo at 0 s);
   `removed (root): /root/ht-T8.…`; `RESULT: PASS`, `removed: /tmp/ht-T8.…`.
 - **If not:** `FAIL (needs: zsh)` / `fish`: install the shell (a missing fish would look like its expected
@@ -221,8 +225,9 @@ their sha256), user claude, sudo.
   group or others), hashes it as root, and runs exactly that real path with sudo (the first run after an install
   rebuilds the plugin images). Afterwards start each project once and `/exit`.
 - **Expect:** `setup (resolved as root, …): <command -v path> <real path> <sha256>`, `setup: <real path> sha256 …`,
-  the sha256 of claude-box-start, `setup rc=0`, one `label <image>: <64 hex>` line per
-  claude-box image (at least 2), `labels equal`, `RESULT: PASS`; every project starts.
+  the sha256 of claude-box-start, `setup rc=0`, `mapped plugin projects: <n> (/etc/claude-box/project-plugins);
+  images wanted: at least <1, or 2 if n > 0>`, one `label <image>: <64 hex>` line per claude-box image, `labels
+  equal`, `INNER-END`, `RESULT: PASS`; every project starts.
 - **If not:** `FAIL (needs: root-only-claude-box-setup(refused …))` = root's claude-box-setup is not where only root
   can change it (or root finds none): nothing ran; install it as README says (e.g. /usr/local/bin root:root 755).
   Other FAILs: send; nothing is removed.

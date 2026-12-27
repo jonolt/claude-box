@@ -26,11 +26,28 @@ echo "setup: $sp sha256 $ssh   (root runs this real path)"
 sha256sum -- "${stp:?}"
 sudo -- "${sp:?}"
 r=$?; echo "setup rc=$r"; [ "$r" = 0 ] || fail setup
+# How many images to expect (HT-F5 B8): the base image, plus plugin images only if a project is mapped to plugins.
+# Setup and start know that from /etc/claude-box/project-plugins ("project: plugin …"; setup plugins_snapshot,
+# fb36913 lines 658-686; start lines 226-245, read as you): its lines that are not empty and not '#' comments
+# (setup's entries(), line 207). No file, or no such line: no plugin project, one image is enough.
+pp=/etc/claude-box/project-plugins
+if [ -e "$pp" ] || [ -L "$pp" ]; then
+  if [ -f "$pp" ] && [ ! -L "$pp" ] && [ -r "$pp" ]; then
+    mp=$(grep -c -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' -- "$pp"); [ -n "$mp" ] || mp=0
+  else
+    mp=; fail "project-plugins-unreadable($pp)"
+  fi
+else
+  mp=0
+fi
+if [ "${mp:-0}" -gt 0 ]; then wi=2; else wi=1; fi
+echo "mapped plugin projects: ${mp:-unknown} ($pp); images wanted: at least $wi"
 # as claude: every claude-box image carries the same 64-hex base-inputs label
-( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
+( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s -- "$wi" <<'CLAUDE'
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 ie() { echo INNER-END; exit "$1"; }
 cd / || ie 1
+wi=$1
 lb=0; first=; count=0
 imgs=$(podman images --format '{{.Repository}}:{{.Tag}}') || { echo "FAIL podman-images"; ie 1; }
 for i in $(printf '%s\n' "$imgs" | grep -E '^localhost/claude-box(:latest$|-p-[0-9a-f]+:)' | sort -u); do
@@ -41,7 +58,7 @@ for i in $(printf '%s\n' "$imgs" | grep -E '^localhost/claude-box(:latest$|-p-[0
   [ -z "$first" ] && first=$l
   [ "$l" = "$first" ] || { echo "FAIL labels-differ"; lb=1; }
 done
-[ "$count" -ge 2 ] || { echo "FAIL fewer-than-2-images"; lb=1; }
+[ "$count" -ge "$wi" ] || { echo "FAIL fewer-than-$wi-images"; lb=1; }
 [ "$lb" = 0 ] && echo "labels equal"
 ie "$lb"
 } </dev/null

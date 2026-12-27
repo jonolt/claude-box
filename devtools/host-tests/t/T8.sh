@@ -29,8 +29,17 @@ done
 
 echo "=== root's tools"
 sudo sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; echo "root timeout: $(command -v timeout) $(timeout --version | head -1)"; echo "root sh: $(readlink -f /bin/sh)"'
-rd=$(stat -c '%a %U' /root 2>&1); echo "root dir: $rd"
-[ "$rd" = "700 root" ] || fail root-dir
+# what start's reinstall line relies on (claude-box-start fb36913 lines 363-364: "/root is root's alone, so nobody
+# else can change or swap the copy"): /root owned by uid 0 and not writable for group or others – not a fixed mode
+# (700 on Ubuntu, 750 elsewhere; HT-F5 B8)
+RD=/root
+rd=$(stat -c '%u %a %U' -- "$RD" 2>&1); echo "root dir: $rd"
+ru=${rd%% *}; rm_=${rd#* }; rm_=${rm_%% *}
+if [ "$ru" = 0 ] && [[ $rm_ =~ ^[0-7]{3,4}$ ]] && [ $(( 8#$rm_ & 8#022 )) = 0 ]; then
+  echo "root dir: owner uid 0, not writable for group or others"
+else
+  fail root-dir
+fi
 
 echo "=== copy pipe on test files (sources in your scratch folder; targets are new files in root's own /root/ht-T8.XXXXXX)"
 # root writes only inside its own new folder (as T2 does), never by path into a folder you own (HT-F5 B3)
