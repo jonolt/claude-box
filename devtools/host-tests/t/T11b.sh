@@ -23,10 +23,10 @@ if [ -z "$need" ]; then
   esac
 fi
 if [ -z "$need" ]; then
-  sudo /bin/sh -c 'test -f /etc/claude-box/usb-dfu && test ! -L /etc/claude-box/usb-dfu' </dev/null || need_add "/etc/claude-box/usb-dfu(enable-a-USB-device-first)"
-  sudo /bin/sh -c 'test -f /etc/claude-box/usb-serial && test ! -L /etc/claude-box/usb-serial' </dev/null || need_add "/etc/claude-box/usb-serial(enable-a-serial-port-first)"
+  ht_sudo /bin/sh -c 'test -f /etc/claude-box/usb-dfu && test ! -L /etc/claude-box/usb-dfu' </dev/null || need_add "/etc/claude-box/usb-dfu(enable-a-USB-device-first)"
+  ht_sudo /bin/sh -c 'test -f /etc/claude-box/usb-serial && test ! -L /etc/claude-box/usb-serial' </dev/null || need_add "/etc/claude-box/usb-serial(enable-a-serial-port-first)"
   # the serial udev rule (claude-box-setup fb36913 SERIAL_RULE, line 2659): backed up and compared too (HT-F5 B6)
-  sudo /bin/sh -c 'test -f /etc/udev/rules.d/72-claude-box-serial.rules && test ! -L /etc/udev/rules.d/72-claude-box-serial.rules' </dev/null ||
+  ht_sudo /bin/sh -c 'test -f /etc/udev/rules.d/72-claude-box-serial.rules && test ! -L /etc/udev/rules.d/72-claude-box-serial.rules' </dev/null ||
     need_add "/etc/udev/rules.d/72-claude-box-serial.rules(setup-writes-it-with-usb-serial:-run-sudo-claude-box-setup---usb-serial-…)"
 fi
 # No running claude-box session may hold start's serial or USB lock (HT-F5 B6): the re-enable resets the tty and
@@ -51,7 +51,7 @@ echo "setup: $sp sha256 $ssh   (both root runs use this real path; RESULTS.md: T
 if { set -C; exec 7>"${o:?}/RESTORE.txt"; } 2>/dev/null; then set +C; else set +C; fail restore-note-create; fi
 if [ "$bad" = 0 ]; then
 echo "=== root part 1: checks, backups, root's RESTORE.txt, dry check of the re-enable (nothing is broken yet)"
-sudo /bin/bash -s -- "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT1' 2>&1 | ht_inner 7; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part-1(see FAIL lines)"
+ht_sudo /bin/bash -s -- "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT1' 2>&1 | ht_inner 7; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part-1(see FAIL lines)"
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 # NOTE: this here-doc is root's script; every line below runs as root. It writes only in its own new /root folder.
 ie() { echo INNER-END; exit "$1"; }
@@ -69,7 +69,8 @@ mapfile -t ents < <(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$sf" | tr -
 echo "serial entries enabled before the test:"; printf '  %s\n' "${ents[@]}"
 if [ "${#ents[@]}" -lt 1 ] || [ "${#ents[@]}" -gt 4 ]; then echo "FAIL serial-entry-count(${#ents[@]}) (nothing changed)"; ie 1; fi
 # the same resolution, step-0 walk and hash as in the needs check (as root again; nothing may have changed)
-w=$(/bin/sh -c "$WALK" sh 2>&1)
+c0=${SW#ok }; c0=${c0%% *}   # the command -v path of the needs check: checked again, not looked up again (HT-F6)
+w=$(/bin/sh -c "$WALK" sh "$c0" 2>&1)
 [ "$w" = "$SW" ] || { echo "FAIL setup-walk-as-root(now: '$w'; at the needs check: '$SW') (nothing changed)"; ie 1; }
 hsp=$(sha256sum < "${SP:?}" 2>/dev/null | cut -d' ' -f1)
 [ -n "$hsp" ] && [ "$hsp" = "$SSH" ] || { echo "FAIL setup-sha256-as-root($SP: ${hsp:-unreadable}, caller: $SSH) (nothing changed)"; ie 1; }
@@ -95,15 +96,15 @@ echo "serial backup sha256: $hs"
 hrb=$(bk "$rf" serial.rules) || { echo "FAIL backup-hash-rule (nothing changed; left for you: $B)"; ie 1; }
 echo "serial rule backup sha256: $hrb"
 printf '%s\n' "${ents[@]}" > "${B:?}/entries" || { echo "FAIL backup-entries (nothing changed; left for you: $B)"; ie 1; }
-restore_cmd="sudo cp -p -- '$B/usb-dfu' '$f' && sudo sha256sum -- '$f'   # want $hb"
-restore_s_cmd="sudo cp -p -- '$B/usb-serial' '$sf' && sudo sha256sum -- '$sf'   # want $hs (the udev rule: run the re-enable command)"
-restore_r_cmd="sudo cp -p -- '$B/serial.rules' '$rf' && sudo sha256sum -- '$rf'   # want $hrb (then the re-enable command reloads udev)"
+restore_cmd="sudo /usr/bin/cp -p -- '$B/usb-dfu' '$f' && sudo /usr/bin/sha256sum -- '$f'   # want $hb"
+restore_s_cmd="sudo /usr/bin/cp -p -- '$B/usb-serial' '$sf' && sudo /usr/bin/sha256sum -- '$sf'   # want $hs (the udev rule: run the re-enable command)"
+restore_r_cmd="sudo /usr/bin/cp -p -- '$B/serial.rules' '$rf' && sudo /usr/bin/sha256sum -- '$rf'   # want $hrb (then the re-enable command reloads udev)"
 # root's own RESTORE.txt, in its own folder (new file); the same lines go to the caller as "RESTORE.txt+ …"
 rl=("backup of $f: $B/usb-dfu (sha256 $hb)" "restore: $restore_cmd" \
     "backup of $sf: $B/usb-serial (sha256 $hs)" "restore serial file: $restore_s_cmd" \
     "backup of $rf: $B/serial.rules (sha256 $hrb)" "restore serial rule: $restore_r_cmd" \
     "re-enable serial (T11b runs it at the end): $re" \
-    "root's own copy of this file (with any signal line): sudo cat -- '$B/RESTORE.txt'")
+    "root's own copy of this file (with any signal line): sudo /usr/bin/cat -- '$B/RESTORE.txt'")
 if ! ( set -C; printf '%s\n' "${rl[@]}" > "${B:?}/RESTORE.txt" ); then
   echo "FAIL restore-note (nothing changed; left for you: $B)"; ie 1
 fi
@@ -135,7 +136,7 @@ for x in "$f:usb-dfu:$hb" "$sf:usb-serial:$hs" "$rf:serial.rules:$hrb"; do
   [ "$hn" = "$h" ] || { echo "FAIL dry-check-$n-differs ($p rewritten: ${hn:-missing}, backup $h; nothing broken)"; diff -- "${B:?}/$n" "$p" | head -20; db=1; }
 done
 if [ "$db" != 0 ]; then
-  echo "left for you: $B (backups; remove when done: sudo rm -rf -- '$B')"
+  echo "left for you: $B (backups; remove when done: sudo /usr/bin/rm -rf -- '$B')"
   echo "  restore usb-dfu:     $restore_cmd"
   echo "  restore usb-serial:  $restore_s_cmd"
   echo "  restore serial rule: $restore_r_cmd"
@@ -159,14 +160,14 @@ if [ "$bad" = 0 ]; then
     echo "RESTORE.txt: $o/RESTORE.txt (root's lines, synced; root's own copy: $B/RESTORE.txt)"
   else
     fail restore-note
-    echo "nothing broken; RESTORE.txt has no backup line or could not be synced${B:+; left for you: $B (sudo rm -rf -- '$B')}"
+    echo "nothing broken; RESTORE.txt has no backup line or could not be synced${B:+; left for you: $B (sudo /usr/bin/rm -rf -- '$B')}"
     B=
   fi
 fi
 
 if [ "$bad" = 0 ] && [ -n "$B" ]; then
 echo "=== root part 2: break usb-dfu, revoke serial, restore, re-enable, compare"
-sudo /bin/bash -s -- "$B" "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT2' 2>&1 | ht_inner 7; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part-2(see FAIL lines)"
+ht_sudo /bin/bash -s -- "$B" "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT2' 2>&1 | ht_inner 7; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part-2(see FAIL lines)"
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 # NOTE: this here-doc is root's script; every line below runs as root. It writes only in its own /root folder $B
 # and the files under test; its RESTORE.txt lines go to $B/RESTORE.txt and, as "RESTORE.txt+ …", to the caller.
@@ -181,7 +182,8 @@ case $B in
   /root/ht-T11.??????) [ -d "$B" ] && [ ! -L "$B" ] && [ -f "$B/RESTORE.txt" ] || { echo "FAIL backup-folder-check($B) (nothing changed)"; ie 1; } ;;
   *) echo "FAIL backup-folder-check($B) (nothing changed)"; ie 1 ;;
 esac
-w=$(/bin/sh -c "$WALK" sh 2>&1)
+c0=${SW#ok }; c0=${c0%% *}   # the command -v path of the needs check: checked again, not looked up again (HT-F6)
+w=$(/bin/sh -c "$WALK" sh "$c0" 2>&1)
 [ "$w" = "$SW" ] || { echo "FAIL setup-walk-as-root(now: '$w'; at the needs check: '$SW') (nothing changed)"; ie 1; }
 hsp=$(sha256sum < "${SP:?}" 2>/dev/null | cut -d' ' -f1)
 [ -n "$hsp" ] && [ "$hsp" = "$SSH" ] || { echo "FAIL setup-sha256-as-root($SP: ${hsp:-unreadable}, caller: $SSH) (nothing changed)"; ie 1; }
@@ -199,9 +201,9 @@ hrb=$(sha256sum < "${B:?}/serial.rules" | cut -d' ' -f1)
 { [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$hb" ] && [ "$(sha256sum < "$sf" | cut -d' ' -f1)" = "$hs" ] &&
   [ "$(sha256sum < "$rf" | cut -d' ' -f1)" = "$hrb" ]; } ||
   { echo "FAIL files-changed-since-part-1 (nothing changed by part 2; left for you: $B)"; ie 1; }
-restore_cmd="sudo cp -p -- '$B/usb-dfu' '$f' && sudo sha256sum -- '$f'   # want $hb"
-restore_s_cmd="sudo cp -p -- '$B/usb-serial' '$sf' && sudo sha256sum -- '$sf'   # want $hs (the udev rule: run the re-enable command)"
-restore_r_cmd="sudo cp -p -- '$B/serial.rules' '$rf' && sudo sha256sum -- '$rf'   # want $hrb (then the re-enable command reloads udev)"
+restore_cmd="sudo /usr/bin/cp -p -- '$B/usb-dfu' '$f' && sudo /usr/bin/sha256sum -- '$f'   # want $hb"
+restore_s_cmd="sudo /usr/bin/cp -p -- '$B/usb-serial' '$sf' && sudo /usr/bin/sha256sum -- '$sf'   # want $hs (the udev rule: run the re-enable command)"
+restore_r_cmd="sudo /usr/bin/cp -p -- '$B/serial.rules' '$rf' && sudo /usr/bin/sha256sum -- '$rf'   # want $hrb (then the re-enable command reloads udev)"
 # note TEXT – one RESTORE.txt line: into root's own copy, and to the caller ("RESTORE.txt+ …", ht_inner appends it)
 note() { printf '%s\n' "$1" >> "${B:?}/RESTORE.txt" 2>/dev/null; echo "RESTORE.txt+ $1" 2>/dev/null; }
 
@@ -280,7 +282,7 @@ if [ "$broken" = 0 ] && [ "$rb" = 0 ]; then
   esac
 else
   [ "$broken" = 0 ] || echo "FAIL restored-hash"
-  echo "left for you: $B (backups of $f, $sf and $rf; remove when done: sudo rm -rf -- '$B')"
+  echo "left for you: $B (backups of $f, $sf and $rf; remove when done: sudo /usr/bin/rm -rf -- '$B')"
   echo "  restore usb-dfu:     $restore_cmd"
   echo "  restore usb-serial:  $restore_s_cmd"
   echo "  restore serial rule: $restore_r_cmd"

@@ -43,7 +43,7 @@ case $# in
              # folder always gets it (T11b root part 2, HT-F5 B3)
              sl=$(grep -E '^(FAIL )?signal ' -- "$isrc/RESTORE.txt" 2>/dev/null | tail -n 1)
              if [ -n "$sl" ]; then smsg="RESTORE.txt signal line: $sl"
-             else smsg="RESTORE.txt: no signal recorded here${bk:+ (the copy in the backup folder has it, if any: sudo cat -- $bk/RESTORE.txt)} – make sure the T11b run has ended"; fi
+             else smsg="RESTORE.txt: no signal recorded here${bk:+ (the copy in the backup folder has it, if any: sudo /usr/bin/cat -- $bk/RESTORE.txt)} – make sure the T11b run has ended"; fi
              echo "$smsg"
              [ -z "$bk" ] || echo "backup folder (RESTORE.txt): $bk"
            fi
