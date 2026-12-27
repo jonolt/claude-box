@@ -175,6 +175,251 @@ check_sensitive() {
   (( ! found ))
 }
 
+# install_hints COMMIT – the "After the merge" lines for the change BASIS...COMMIT: which host
+# files it touches and how to install them from your reviewed copy. Counted are the top-level
+# host scripts claude-box-<a-z> – any such name, so a new script gets its hint too (copies in
+# /usr/local/bin) – and plugins/<name>.plugin (copies in /etc/claude-box/plugins, claude-box-setup
+# step 7). File names are sandbox data and these lines get pasted into a root shell: a top-level
+# claude-box-* name outside that pattern, or a plugin path whose name setup does not accept
+# (PLUGIN_NAME_RE, claude-box-setup), never goes into a command – it is only listed as a '#' line,
+# shell-quoted (%q; show's output is also sanitized). A symlink or submodule entry is not
+# installable (check_sensitive warns about it).
+install_hints() {
+  local commit=$1 meta path oldmode newmode status name mode_note
+  local scripts=() new_scripts=() plugins=() new_plugins=() gone_plugins=() notes=() setup=0 team=0 p
+  local LC_ALL=C   # [a-z] means ASCII, as in setup's parse_plugin; %q escapes every non-ASCII byte
+  local plugin_re='^plugins/([a-z0-9][a-z0-9-]{0,31})\.plugin$'   # = setup's PLUGIN_NAME_RE
+  local script_re='^claude-box-[a-z]+$'   # every top-level host script, also future ones
+  gitn diff -z --raw --no-renames --ignore-submodules=none "$BASIS...$commit" -- >"$workdir/hints" \
+    || abort "✗ ABORT: cannot read changes of box/$branch relative to $BASIS"
+  # --raw -z: ":oldmode newmode oldsha newsha status" NUL "path" NUL (no renames: one path)
+  while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+    oldmode=${meta#:}; oldmode=${oldmode%%\ *}
+    newmode=${meta#:*\ }; newmode=${newmode%%\ *}
+    status=${meta##*\ }
+    case $newmode in
+      120000) mode_note="a symlink" ;;
+      160000) mode_note="a submodule entry" ;;
+      *)      mode_note="" ;;
+    esac
+    case $path in
+      */*) [[ $path == plugins/*.plugin ]] || continue ;;&   # below a folder: only plugin files count
+      claude-box-*)
+        if [[ ! $path =~ $script_re ]]; then
+          printf -v p '# unexpected top-level file (host scripts: claude-box-<a-z>) – not installed: %q' "$path"; notes+=("$p")
+        elif [[ $status == D && $oldmode != 100* ]]; then
+          notes+=("# $path (deleted) was no regular file before this change – never installable, nothing to remove")
+        elif [[ $status == D ]]; then
+          notes+=("# $path is deleted by this change – /usr/local/bin/$path stays installed; remove it by hand if that is intended")
+        elif [[ -n $mode_note ]]; then
+          notes+=("# $path is $mode_note in this change – not installable, see the warning below")
+        elif [[ ! $path =~ ^claude-box-(setup|start|review|team|shell)$ ]]; then
+          new_scripts+=("$path")   # not one of the known host scripts (G5 Franks@sonnet.6)
+        else
+          scripts+=("$path")
+          [[ $path != claude-box-setup ]] || setup=1
+          [[ $path != claude-box-team ]] || team=1
+        fi ;;
+      plugins/*.plugin)
+        if [[ ! $path =~ $plugin_re ]]; then
+          printf -v p '# not a plugin file setup accepts (name: a-z 0-9 -, at most 32, no folder) – not installed: %q' "$path"; notes+=("$p")
+        elif [[ $status == D && $oldmode != 100* ]]; then
+          # a deleted symlink or submodule entry was never installable: no rm (an installed file of
+          # that name did not come from this repo)
+          notes+=("# $path (deleted) was no regular file before this change – never installable, nothing to remove")
+        elif [[ $status == D ]]; then
+          gone_plugins+=("${BASH_REMATCH[1]}")
+        elif [[ -n $mode_note ]]; then
+          notes+=("# $path is $mode_note in this change – not installable, see the warning below")
+        else
+          plugins+=("${BASH_REMATCH[1]}")
+          # new to the host: added, or before this change not a regular file (never installable)
+          [[ $status != A && $oldmode == 100* ]] || new_plugins+=("${BASH_REMATCH[1]}")
+        fi ;;
+    esac
+  done <"$workdir/hints"
+  # Every printed command names its sources by ABSOLUTE path in your reviewed copy ($q =
+  # $repo, %q-quoted) and runs git with -C: pasted from any cwd – also from a sandbox-writable
+  # /srv/claude-work/<project> – it never installs or compares the files of that directory.
+  local q src; printf -v q %q "$repo"
+  # Merge guard (G5 Franks@opus.3): this block is printed by 'log', BEFORE the merge. Pasted then,
+  # install would copy the unmerged tree and cmp would compare that same old HEAD (a vacuous
+  # pass). So EVERY command line starts with $g: it runs only if the reviewed commit is in your
+  # copy's HEAD, and otherwise prints a ✗ line and does nothing. A guard per line, not one leading
+  # guard line: lines get pasted one by one, and a failed first line does not stop the next.
+  [[ $commit =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || abort "✗ ABORT: install_hints: not a commit hash: $commit"
+  local g="{ git -C $q merge-base --is-ancestor $commit HEAD || ! echo '✗ not merged yet – run the merge command first' >&2; } && "
+  local base name_new
+  base=$(gitn rev-parse --verify --quiet "refs/heads/$BASIS^{commit}") \
+    || abort "✗ ABORT: install_hints: cannot read $BASIS"
+  # At most $cap names per class (G5 Franks@sonnet fix list, as for the notes below): NEW host
+  # scripts, installed plugins (install source list, cmp, map hint, rollback) and deleted plugins
+  # (hint and rm). The rest get one '#' line each class with the count and a git command that lists
+  # the full change; nothing is printed – so nothing installed or removed – for them. The known
+  # scripts are at most 5 (setup start review team shell). A new-plugin map hint is printed only for
+  # a plugin that is installed above it.
+  local cap=20 more_new=0 more_plug=0 more_gone=0 keep=() list
+  list="git -C $q diff --name-only --no-renames $base...$commit"
+  if (( ${#new_scripts[@]} > cap )); then more_new=$(( ${#new_scripts[@]} - cap )); new_scripts=("${new_scripts[@]:0:cap}"); fi
+  if (( ${#plugins[@]} > cap )); then
+    more_plug=$(( ${#plugins[@]} - cap )); plugins=("${plugins[@]:0:cap}")
+    for name_new in "${new_plugins[@]}"; do
+      for name in "${plugins[@]}"; do [[ $name != "$name_new" ]] || { keep+=("$name_new"); break; }; done
+    done
+    new_plugins=("${keep[@]}")
+  fi
+  if (( ${#gone_plugins[@]} > cap )); then more_gone=$(( ${#gone_plugins[@]} - cap )); gone_plugins=("${gone_plugins[@]:0:cap}"); fi
+  echo "After the merge (from $repo):"
+  if (( ${#scripts[@]} + ${#new_scripts[@]} + ${#plugins[@]} + ${#gone_plugins[@]} + ${#notes[@]} == 0 )); then
+    echo "  nothing to install – no host script or plugin file changed"
+    return 0
+  fi
+  echo "  # each command line checks first that ${commit:0:12} is merged (pasted before the merge: only a ✗ line)"
+  # The lines use bash syntax ({ …; }, ! cmd, <(…), $?, case) – G5 D-opus.9: fish would reject them (not measured)
+  echo "  # paste into bash (bash syntax – not for fish or sh; zsh not tested)"
+  if (( ${#scripts[@]} )); then
+    # $q is joined by a loop, never put into a printf FORMAT: %q output can hold backslashes, which
+    # a format turns into escapes ('\\' -> '\', '\n' -> a newline) – the path would change
+    src=""; for p in "${scripts[@]}"; do src+=" $q/$p"; done
+    echo "  ${g}sudo install -m 755$src /usr/local/bin/"
+    for p in "${scripts[@]}"; do echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"; done
+  fi
+  # A host script outside the known set: it would run as you or as root on the host – one install
+  # line each, after a warning, so it can be skipped on its own
+  for p in "${new_scripts[@]}"; do
+    echo "  # NEW host script – read it in full before installing: $p"
+    echo "  ${g}sudo install -m 755 $q/$p /usr/local/bin/"
+    echo "  ${g}cmp <(git -C $q show HEAD:$p) /usr/local/bin/$p"
+  done
+  # The 'list:' lines (G5 Franks@opus.1, Franks@sonnet.2) say what the command really prints: a
+  # pathspec '*' also matches '/', and the list has no name check – so ALL paths of that kind in
+  # the change, incl. the $cap shown, refused names and non-regular entries (symlinks, submodules).
+  (( ! more_new )) || echo "  # … and $more_new more NEW host scripts not shown (not installed) – list (ALL added/changed/type-changed claude-box-* paths of the change: also the $cap above, the known scripts, paths below claude-box-* folders, refused names, symlinks and submodule entries): $list --diff-filter=AMT -- 'claude-box-*'"
+  if (( ${#plugins[@]} )); then
+    echo "  # plugin files: install only those a project uses (/etc/claude-box/project-plugins)"
+    src=""; for name in "${plugins[@]}"; do src+=" $q/plugins/$name.plugin"; done
+    echo "  ${g}sudo install -o root -g root -m 644$src /etc/claude-box/plugins/"
+    for name in "${plugins[@]}"; do
+      echo "  ${g}cmp <(git -C $q show HEAD:plugins/$name.plugin) /etc/claude-box/plugins/$name.plugin"
+    done
+    (( ! more_plug )) || echo "  # … and $more_plug more plugin files not shown (not installed) – list (ALL not deleted plugins/*.plugin paths of the change: also the $cap above, paths in subfolders, refused names, symlinks and submodule entries): $list --diff-filter=d -- 'plugins/*.plugin'"
+  fi
+  for name in "${new_plugins[@]}"; do
+    echo "  # new plugin '$name': no project gets it until it is mapped – as root, add '$name' to a project's"
+    echo "  #   line in /etc/claude-box/project-plugins ('project: … $name'; if it replaces a plugin deleted"
+    echo "  #   below, in that plugin's place) before the setup run below"
+  done
+  for name in "${gone_plugins[@]}"; do
+    echo "  # plugins/$name.plugin is deleted by this change. If a project uses it: first, as root, remove '$name'"
+    echo "  #   from its line in /etc/claude-box/project-plugins (the whole line if it was the only plugin – the"
+    echo "  #   project then uses the base image); the setup run below rebuilds, and only if it succeeds AND no"
+    echo "  #   project line still maps '$name' the installed file is removed (one command, joined by &&):"
+  done
+  # The mapping regex, in two pieces around the name list: the same text for the check in the rm
+  # chain below and for the '<name>' template of the hidden names (G5 RT3 Franks@opus.1, @sonnet.1:
+  # the chain's regex names only the $cap shown, so it must not be offered as the check for the rest)
+  # The template sets n=<name> first (G5 RT4 Franks@sonnet.1, @opus.1): pasted unfilled, 'n=<name>;'
+  # is a bash syntax error ('<name' is a redirection, then '>' meets ';'), so nothing runs and no
+  # "1 = not mapped" is printed; a name inside the single-quoted regex would run and print 1. The
+  # regex is double-quoted for $n, so its '$' (line end) is printed as '\$'. An empty n (n=;) makes
+  # the group '()', which matches any 'proj: …' line: rc 0 "mapped" – fail-safe. The rc legend is
+  # a comment line of its own (G5 RT4 Franks@sonnet.2): the command line pastes whole, no '(' error.
+  local re_pre='^[^#]*[[:space:]:](' re_post=')([[:space:]]|$)' re_post_dq=')([[:space:]]|\$)'
+  if (( more_gone )); then
+    echo "  # … and $more_gone more deleted plugin files not shown (not removed below). Before any rm of one of them by"
+    echo "  #   hand: first, as root, unmap it as above, then check that no project line still maps it – with its"
+    echo "  #   name in place of <name> (only rc 1 = not mapped):"
+    echo "  #   n=<name>; command grep -Eq -- \"$re_pre\$n$re_post_dq\" /etc/claude-box/project-plugins; echo \$?"
+    echo "  #   (1 = not mapped; 0 = mapped; 2 = cannot read)"
+    echo "  #   Not every listed path was installable: the list holds"
+    echo "  #   ALL deleted plugins/*.plugin paths of the change – also the $cap above, paths in subfolders, refused"
+    echo "  #   names, and deleted symlinks and submodule entries (never installable, nothing to remove) – list: $list --diff-filter=D -- 'plugins/*.plugin'"
+  fi
+  local cmd="" rm="" alt
+  if (( ${#gone_plugins[@]} )); then
+    # The rm runs only if no mapping line still names a deleted plugin (G5 D-opus.2: setup succeeds
+    # with the old file still mapped, the rm then breaks every later setup run and that project's
+    # start). The test follows setup's own parser, plugins_snapshot in claude-box-setup (main 76dbdac):
+    #   [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    #   local re_map='^([A-Za-z0-9_][A-Za-z0-9._-]*):(( [a-z0-9][a-z0-9-]{0,31})+)$'
+    # i.e. a mapped name is a whole word after the ':' (single spaces) on a line that is no
+    # comment; neither a project nor a plugin name can hold '#'. The grep is looser on purpose
+    # (any blank or ':' before the name, any blank or the line end after it, '#' nowhere before
+    # it): a false "still mapped" only skips the rm, a missed mapping would remove a used file.
+    # Names here passed plugin_re (a-z 0-9 -), so they are literal in the regex. grep rc 1 (no
+    # match) is the only "not mapped"; rc 0 says "still mapped", rc 2 (file missing or unreadable)
+    # also keeps the file. The grep runs WITHOUT sudo (G5 D-opus.7, Franks@opus.1, Franks@sonnet.1):
+    # sudo itself exits 1 when its password prompt fails or is cancelled – the ticket can expire
+    # during the long setup run before it – and that 1 would read as "not mapped". Plain grep has
+    # only its own status. 'command grep' (G5 RT2 Franks@opus.3): the check runs in YOUR interactive
+    # shell, where an alias or a function named grep (a wrapper that returns 1) would stand in for
+    # grep – 'command' skips both. Documented residual (not accepted by the user; on the fix list) (G5 RT3 Franks@opus.3a, D-124): 'command'
+    # is a builtin, but bash expands an alias and finds a function before a builtin, so one NAMED
+    # 'command' in your shell would still stand in for it (the mock's own stub shows this); '\command' would stop only an alias.
+    # Readable as you: setup creates the file root:root 644
+    # (claude-box-setup main 76dbdac:1773, box/setup-devices-log e10ddcc:2126:
+    #   chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
+    # ) in $CONF, made 755 (76dbdac:1684). 0600 is not a valid state (G5 RT4 Franks@opus.3):
+    # start aborts unless the file is readable by you (README, root_policy of project-plugins).
+    # ASSUMPTION: the file is as setup made it; if it is missing or unreadable anyway, grep gives
+    # rc 2 and the file is kept – fail-safe.
+    # rc 2 (G5 RT2 Franks@sonnet.1): pasting the line again does not help while the file stays
+    # unreadable – the text names the manual remedy (check as root, then rm by hand; or chmod 644,
+    # which start needs anyway, then paste the line again).
+    # G5 RT3 Franks@opus.2: the root check is printed as a visible output, no -q and no status test
+    # (an improvised 'sudo grep -q … &&' would bring back sudo's own rc 1). G5 RT4 Franks@opus.2,
+    # @sonnet.3: it is a COUNT (grep -c), so "not mapped" is a visible 0, never silence: a failed or
+    # cancelled sudo prompt prints nothing on stdout (its error on stderr), and the text says that
+    # nothing or an error is "unknown", not "not mapped".
+    local files; files=$(printf ' /etc/claude-box/plugins/%s.plugin' "${gone_plugins[@]}")
+    alt=$(IFS='|'; echo "${gone_plugins[*]}")
+    rm=" && { command grep -Eq -- '$re_pre$alt$re_post' /etc/claude-box/project-plugins; case \$? in 1) ;; 0) ! echo '✗ still mapped in /etc/claude-box/project-plugins: ${gone_plugins[*]} – unmap first, then paste this line again' >&2 ;; *) ! echo '✗ cannot read /etc/claude-box/project-plugins (missing or unreadable) – kept: ${gone_plugins[*]}; check as root that no project line maps them: sudo grep -cE -- '\''$re_pre$alt$re_post'\'' /etc/claude-box/project-plugins (0 = not mapped; a number > 0 = mapped; nothing or an error = unknown (sudo or the file failed)) – then remove by hand: sudo rm --$files; or, as start needs the mapping readable by you (setup creates it 644): sudo chmod 644 /etc/claude-box/project-plugins, then paste this line again' >&2 ;; esac; }"
+    rm+=" && sudo rm --$files"
+  fi
+  if (( setup )); then
+    if (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
+      cmd="sudo claude-box-setup$rm        # setup changed: rebuilds the image and the plugin images"
+    else
+      cmd="sudo claude-box-setup        # setup changed: rebuilds the image"
+    fi
+  elif (( ${#plugins[@]} + ${#gone_plugins[@]} )); then
+    cmd="sudo claude-box-setup --plugins-only$rm        # plugin files changed: rebuilds the plugin images"
+  fi
+  [[ -z $cmd ]] || echo "  $g$cmd"
+  # Rollback of a CHANGED plugin (G5 S-opus.2b): a newly installed plugin version also stops the
+  # project's old image (start refuses it) – if the rebuild fails, this puts back the version the
+  # host had: the file as in $BASIS when 'log' ran (= HEAD^1 of the merge commit). No
+  # 'git show | sudo tee' (G5 D-opus.8, Franks@sonnet fix list): a pasted shell has no pipefail, so
+  # a failed git show (e.g. from a root shell: "dubious ownership"; or $BASIS no longer has the
+  # file) would truncate the installed plugin to 0 bytes and still run setup. git show writes a
+  # temp file first; only if that succeeds does install replace the plugin (owner and mode set as in
+  # the install line above) and setup run; the temp file is removed in every case.
+  # ASSUMPTION: the installed copy came from $BASIS (installed after the last merge, as these hints
+  # say). The temp file comes from a FIXED absolute template in /tmp (G5 RT2 Franks@opus.2), never
+  # from $TMPDIR: a TMPDIR the sandbox could write (no sticky bit) would let it swap the file
+  # between 'git show' and 'sudo install' – root would then install a plugin the sandbox wrote.
+  # /tmp is sticky, the file is yours and mode 0600 (mktemp). ASSUMPTION: /tmp is a sticky,
+  # root-owned folder on the host (standard; TODO: confirm with stat on Ubuntu and CachyOS).
+  # No '--' before "$t": mktemp prints an absolute path (never an option), and the install
+  # options are the same as in the plugin install line above.
+  for name in "${plugins[@]}"; do
+    for name_new in "${new_plugins[@]}"; do [[ $name != "$name_new" ]] || continue 2; done
+    echo "  # rollback '$name' if that rebuild fails (the version before this merge, ${base:0:12}):"
+    echo "  #   t=\$(mktemp /tmp/claude-box-rollback.XXXXXX) && git -C $q show $base:plugins/$name.plugin >\"\$t\" && sudo install -o root -g root -m 644 \"\$t\" /etc/claude-box/plugins/$name.plugin && sudo claude-box-setup --plugins-only; rm -f -- \"\$t\""
+  done
+  if (( team )); then
+    echo "  # claude-box-team changed: teams built before keep the old builder's files (a build with the"
+    echo "  #   same spec is 'up to date'). To regenerate a team you use, as you (not root):"
+    echo "  #   claude-box-team build <SPEC.md> --rebuild        (then: claude-box-team list)"
+    echo "  #   A change to the MANIFEST format also needs the matching verify_team change in claude-box-start"
+    echo "  #   (its own copy of verify_team) – check both in this review."
+  fi
+  # At most 20 notes (G5 Franks@sonnet.8: a change with thousands of odd names would otherwise bury the
+  # block; printf -v above, so no fork per name either)
+  for p in "${notes[@]:0:20}"; do echo "  $p"; done
+  (( ${#notes[@]} <= 20 )) || echo "  # … and $(( ${#notes[@]} - 20 )) more not shown (see the overall change)"
+}
+
 case $cmd in
   fetch)
     src=$WORK_ROOT/$project/review.bundle
@@ -229,19 +474,11 @@ case $cmd in
     # First entirely into a file (under 'set -e': any git error aborts instead of showing
     # half a view), then display sanitized.
     show() {
-      local merges count base behind path scripts=() setup=0
+      local merges count base behind
       merges=$(gitn rev-list --count --merges "$BASIS..$commit")
       count=$(gitn rev-list --count "$BASIS..$commit")
       base=$(gitn merge-base "$BASIS" "$commit")
       behind=$(gitn rev-list --count "$base..$BASIS")
-      # Which host scripts the change touches – decides what to do after the merge.
-      # Only top-level names count: the copies in /usr/local/bin come from there.
-      while IFS= read -r -d '' path; do
-        case $path in
-          claude-box-setup) scripts+=("$path"); setup=1 ;;
-          claude-box-start|claude-box-review) scripts+=("$path") ;;
-        esac
-      done < <(gitn diff -z --name-only --no-renames --ignore-submodules=none "$BASIS...$commit" --)
       # 0) SUMMARY: what comes, on which base, what it means for the host. Commit
       #    subjects/authors are sandbox data – sanitized below like everything else.
       echo "===== SUMMARY box/$branch ====="
@@ -254,16 +491,8 @@ case $cmd in
         echo "  result can differ from $BASIS...box/$branch. Better: $0 send $project, rebase"
         echo "  in the sandbox, fetch again."
       fi
-      echo "After the merge (from $repo):"
-      if (( ${#scripts[@]} == 0 )); then
-        echo "  nothing to install – no host script changed"
-      else
-        echo "  sudo install -m 755 ${scripts[*]} /usr/local/bin/"
-        for path in "${scripts[@]}"; do
-          echo "  cmp <(git show HEAD:$path) /usr/local/bin/$path"
-        done
-        if (( setup )); then echo "  sudo claude-box-setup        # setup changed: rebuilds the image"; fi
-      fi
+      # What to install after the merge: host scripts and plugin files (install_hints)
+      install_hints "$commit"
       echo
       if ! check_sensitive "$commit"; then echo; fi
       if (( merges > 0 )); then

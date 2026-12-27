@@ -77,6 +77,53 @@ Mitigation, enforced by `claude-box-review`:
 3. **You** review the full diff and run `sudo claude-box-setup` to install — never merge or
    install from inside the sandbox.
 
+**What to install after a merge.** The summary of `claude-box-review log PROJECT BRANCH` ends with
+an *After the merge* block. Every command in it names its sources by absolute path in your
+reviewed copy (`/srv/claude-reviewed/<project>/…`) and runs git as `git -C <that copy>`, so it
+does the same from any directory you paste it in – never from a sandbox-writable cwd. Every
+command line starts with a merge guard, `git -C <copy> merge-base --is-ancestor <commit> HEAD`:
+pasted before the merge it does nothing but print `✗ not merged yet` (a guard per line, because
+pasted lines run one by one). The lines use bash syntax (`{ …; }`, `! cmd`, `<(…)`, `$?`): paste
+them into bash – the block says so right after the guard note; fish or `sh` would reject them, zsh is not
+tested. What it prints: for a changed top-level host script
+(any `claude-box-<a-z>`) `sudo install -m 755 <copy>/claude-box-… /usr/local/bin/` plus a `cmp`
+line for each, and `sudo claude-box-setup` if setup changed; a script outside the known set
+(`setup start review team shell`) gets its own install line after `# NEW host script – read it in
+full before installing`. For a changed or new `plugins/<name>.plugin`:
+`sudo install -o root -g root -m 644 <copy>/plugins/<name>.plugin /etc/claude-box/plugins/` (only
+plugins a project uses), a `cmp` against the installed copy and `sudo claude-box-setup
+--plugins-only` (or the one full setup run, if setup changed too); a new plugin (or a rename,
+which shows as delete + add) gets a `#` hint to add its name to a project's line in
+`/etc/claude-box/project-plugins`; a changed plugin gets a `#` rollback line that puts back the
+pre-merge version and rebuilds: `git -C <copy> show <base>:plugins/<name>.plugin` into a temp file
+`/tmp/claude-box-rollback.XXXXXX` (a fixed template in the sticky /tmp, never `$TMPDIR`), then `sudo install -o root -g root -m 644` of that file and setup, joined by `&&` – a failed
+`git show` changes nothing and runs no setup (no `| sudo tee`, which would empty the installed file).
+For a deleted plugin file: remove the plugin from its project's line in
+`/etc/claude-box/project-plugins` first, then one command: setup, then a check that no
+non-comment line still maps the name (`command grep`, no sudo – a failed sudo prompt can never
+read as "not mapped", and an alias or shell function named grep is skipped; setup creates the file root-owned, mode 644), then
+`sudo rm -- /etc/claude-box/plugins/<name>.plugin` – the file goes only if setup succeeded AND
+the name is no longer mapped (otherwise `✗ still mapped … – unmap first`; an unreadable or
+missing mapping file also keeps it: `✗ cannot read … – kept`, with the manual remedy: check as root
+with the printed count `sudo grep -cE -- '…' /etc/claude-box/project-plugins` (0 = not mapped; a
+number > 0 = mapped; nothing or an error = unknown: sudo or the file failed), then `sudo rm -- <file>` by hand; or, as start needs the mapping readable by you (setup creates it
+644), `sudo chmod 644 /etc/claude-box/project-plugins`, then paste the line again). A deleted plugin or
+script that was a symlink or submodule entry was never installable: only a `#` note. A changed
+`claude-box-team` gets a note: teams built before keep the
+old builder's files until `claude-box-team build <SPEC.md> --rebuild` (as you), and a change to the
+MANIFEST format needs the matching `verify_team` change in `claude-box-start` (check both). File names come from the sandbox: a `plugins/….plugin` path whose name setup would refuse
+(`[a-z0-9][a-z0-9-]{0,31}`), a top-level `claude-box-*` name outside `claude-box-[a-z]+`, a
+symlink, a submodule entry and a deleted script are never put into a command – they are
+listed as `#` lines, shell-quoted (at most 20, then `… and N more`). Valid names are capped the
+same way per class (NEW host scripts, installed plugins, deleted plugins: at most 20 each); for the
+rest nothing is installed or removed, one `# … and N more …` line gives a `git -C <copy> diff
+--name-only …` command that lists ALL paths of that kind in the change – also the 20 shown, refused
+names, symlinks and submodule entries (scripts: `--diff-filter=AMT`, so no deleted ones). For
+deleted plugins that line also says: before any `rm` by hand, unmap the plugin first and check that
+no project line still maps it, with a printed `n=<name>; command grep -Eq -- "…($n)…" …; echo $?` template
+(put the name in for `<name>`; only 1 = not mapped – the setup line's check names only the 20 shown;
+pasted unfilled, `n=<name>;` is a bash syntax error, so nothing runs and no false "1" is printed). Test: `bash tests/review-mock.sh`.
+
 ## Setup runs
 
 - `sudo claude-box-setup` (no options) runs every step and builds the proxy, base and plugin
