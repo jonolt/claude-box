@@ -52,6 +52,8 @@ case $# in
              if [ -n "$tp" ]; then
                echo "a T11b run may still be going (bash/sh running T11b.sh, this folder${bk:+ or $bk} as an argument, or claude-box-setup):"
                printf '%s\n' "$tp" | head -5 | sed 's/^/  /'
+               # the matching rules stay (D-233); name the likely harmless cause (HT-F4 C, D-F1.new1b)
+               echo "if one of these is an editor or viewer (less, vim, tail …) on claude-box-setup or on a file in this folder, close it and run Send again"
                need_add "no-T11b-run-going(wait-until-it-has-ended,-then-Send-again)"
              fi
            fi ;;

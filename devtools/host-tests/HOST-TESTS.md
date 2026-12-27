@@ -236,7 +236,9 @@ their sha256), user claude, sudo.
   RESTORE.txt but no RESULT line, so plain Send skips it; send it on its own with `bash
   $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`) once that
   run has ended: Send refuses while a T11b run may still be going (see Send, Expect), and prints RESTORE.txt's
-  `signal …` line (or `no signal recorded – make sure the T11b run has ended`).
+  `signal …` line (or `no signal recorded – make sure the T11b run has ended`). If the listed process is an
+  editor or viewer (`less`, `vim`, `tail` …) on claude-box-setup or on a file in that folder, close it and run
+  Send again (Send says so).
 - **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
   test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
 
@@ -317,7 +319,9 @@ their sha256), user claude, sudo.
   on NUL) that is bash or sh with an argument whose basename is `T11b.sh` (also `bash T11b.sh` from t/; `less`,
   `vim` or `tail` on the file do not count), or that has this folder or the backup folder named in RESTORE.txt
   (`/root/ht-T11.…`) as an argument (root's `sudo bash -s -- <folder> …`), or that has an argument whose
-  basename is `claude-box-setup` (any setup run: wait until it has ended). If other users' processes cannot be
+  basename is `claude-box-setup` (any setup run: wait until it has ended). An editor or viewer counts too, so
+  Send then adds: `if one of these is an editor or viewer (less, vim, tail …) on claude-box-setup or on a file in
+  this folder, close it and run Send again`. If other users' processes cannot be
   seen (/proc mounted with hidepid) it refuses too: `cannot see other users' processes (/proc hidepid?) –
   cannot tell whether T11b has ended` (`needs: see-other-users-processes(…)`). It prints RESTORE.txt's
   `signal …` line, or `no signal recorded – make sure the T11b run has ended`.
