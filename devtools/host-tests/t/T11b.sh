@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# T11b Revoking the serial port does not read the USB (DFU) file – it breaks /etc/claude-box/usb-dfu
+# on purpose (backup first, restore at the end or on hangup/Ctrl-C/TERM).
+# Run: bash <reviewed copy>/devtools/host-tests/t/T11b.sh
+set -u
+. "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
+
+need_cmd sudo claude-box-setup
+if [ -z "$need" ]; then
+  sudo sh -c 'test -f /etc/claude-box/usb-dfu && test ! -L /etc/claude-box/usb-dfu' || need_add "/etc/claude-box/usb-dfu(enable-a-USB-device-first)"
+  sudo sh -c 'test -f /etc/claude-box/usb-serial' || need_add "/etc/claude-box/usb-serial(enable-a-serial-port-first)"
+fi
+ht_tree
+ht_begin T11b
+
+sudo bash -s -- "$o" <<'ROOT' || fail "root-part(see FAIL lines)"
+O=$1
+f=/etc/claude-box/usb-dfu
+sf=/etc/claude-box/usb-serial
+rb=0; broken=0; hb=; hr=; B=
+cd / || exit 1
+# The results folder must be the caller's (not root's) T11b folder: RESTORE.txt is written there.
+ou=$(stat -c %u -- "$O" 2>/dev/null) || ou=
+case $O in
+  */host-results/T11b-*) [ -d "$O" ] && [ ! -L "$O" ] && [ -n "$ou" ] && [ "$ou" != 0 ] || { echo "FAIL results-folder-check (nothing changed)"; exit 1; } ;;
+  *) echo "FAIL results-folder-check (nothing changed)"; exit 1 ;;
+esac
+
+# Serial entries, read as claude-box-setup fb36913 reads its stored list (entries(), line 207;
+# tr -d '[:blank:]\r', line 2743) and checked as it checks --usb-serial values (SERIAL_RE,
+# line 1635; at most SERIAL_MAX=4, line 1634). Any other line: refuse before changing anything.
+SERIAL_RE='^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._:-]{1,64})?$'
+mapfile -t ents < <(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$sf" | tr -d '[:blank:]\r')
+echo "serial entries enabled before the test:"; printf '  %s\n' "${ents[@]}"
+if [ "${#ents[@]}" -lt 1 ] || [ "${#ents[@]}" -gt 4 ]; then echo "FAIL serial-entry-count(${#ents[@]}) (nothing changed)"; exit 1; fi
+re="sudo claude-box-setup"
+for e in "${ents[@]}"; do
+  [[ $e =~ $SERIAL_RE ]] || { echo "FAIL serial-entry-format('$e' is not VID:PID[:SERIAL]) (nothing changed)"; exit 1; }
+  re="$re --usb-serial $e"
+done
+
+B=$(mktemp -d /root/ht-T11.XXXXXX) || { echo "FAIL backup-folder (nothing changed)"; exit 1; }
+echo "created (root): $B"
+cp -p -- "$f" "${B:?}/usb-dfu" || { echo "FAIL backup-copy (nothing changed; left for you: $B)"; exit 1; }
+hf=$(sha256sum < "$f" | cut -d' ' -f1)
+hb=$(sha256sum < "${B:?}/usb-dfu" | cut -d' ' -f1)
+echo "backup sha256: $hb"
+{ [ -n "$hb" ] && [ "$hf" = "$hb" ]; } || { echo "FAIL backup-hash (nothing changed; left for you: $B)"; exit 1; }
+restore_cmd="sudo cp -p -- '$B/usb-dfu' '$f' && sudo sha256sum -- '$f'   # want $hb"
+# RESTORE.txt in the results folder, written before the break (new file, then given to its owner)
+if ! ( set -C; printf '%s\n' "backup of $f: $B/usb-dfu (sha256 $hb)" "restore: $restore_cmd" \
+         "re-enable serial (after the test): $re" > "${O:?}/RESTORE.txt" ) ||
+   ! chown -h -- "$ou" "${O:?}/RESTORE.txt"; then
+  echo "FAIL restore-note (nothing changed; left for you: $B)"; exit 1
+fi
+echo "RESTORE COMMAND (also in $O/RESTORE.txt): $restore_cmd"
+echo "re-enable serial (after the test): $re"
+
+restore_now() {   # restore from the backup; rc 0 only if the hash equals the backup's
+  cp -p -- "${B:?}/usb-dfu" "$f" || return 1
+  hr=$(sha256sum < "$f" | cut -d' ' -f1)
+  [ "$hr" = "$hb" ]
+}
+on_sig() {        # hangup, Ctrl-C, TERM, or a dead output pipe: restore first, then report, exit non-zero
+  trap '' HUP INT TERM PIPE
+  local m
+  if [ "$broken" = 1 ]; then
+    if restore_now; then broken=0; m="signal $1: $f restored from $B (sha256 $hr = backup); backup kept"
+    else m="FAIL signal $1: restore failed – run: $restore_cmd"; fi
+  else
+    m="signal $1: $f was not changed"
+  fi
+  printf '%s\n' "$m" >> "${O:?}/RESTORE.txt" 2>/dev/null
+  echo "$m" 2>/dev/null
+  exit "$2"
+}
+trap 'on_sig HUP 129' HUP; trap 'on_sig INT 130' INT; trap 'on_sig TERM 143' TERM; trap 'on_sig PIPE 141' PIPE
+
+broken=1
+printf 'broken-by-T11b\n' > "$f" || { echo "FAIL break"; rb=1; }
+if [ "$rb" = 0 ]; then
+  claude-box-setup --usb-serial off < /dev/null 2>&1 | tee -- "${B:?}/setup.out"
+  r=${PIPESTATUS[0]}
+  echo "setup rc=$r"
+  [ "$r" = 0 ] || { echo "FAIL setup-rc"; rb=1; }
+  # the 6b/6c lines as printed by claude-box-setup fb36913 (lines 2567 and 2840)
+  grep -qF "6b ✓ USB: not changed" "${B:?}/setup.out" || { echo "FAIL 6b-not-changed-line"; rb=1; }
+  grep -qF "6c ✓ serial: no enablement (rule and /etc/claude-box/usb-serial removed)" "${B:?}/setup.out" || { echo "FAIL 6c-removed-line"; rb=1; }
+  [ ! -e /etc/claude-box/usb-serial ] || { echo "FAIL usb-serial-still-there"; rb=1; }
+fi
+if restore_now; then broken=0; else echo "FAIL restore"; rb=1; fi
+trap - HUP INT TERM PIPE
+echo "restored sha256: $hr"
+if [ "$broken" = 0 ] && [ "$rb" = 0 ]; then
+  case $B in
+    /root/ht-T11.??????) rm -rf -- "${B:?}" && echo "removed (root): $B" || { echo "FAIL cleanup"; rb=1; } ;;
+    *) echo "NOT REMOVED: '$B'"; rb=1 ;;
+  esac
+  printf '%s\n' "restored at the end (sha256 equal); backup removed: $B" >> "${O:?}/RESTORE.txt"
+else
+  [ "$broken" = 0 ] || echo "FAIL restored-hash"
+  echo "left for you: $B (backup of $f; restore: $restore_cmd; remove when done: sudo rm -rf -- '$B')"
+  printf '%s\n' "end of run: bad result, backup kept: $B" >> "${O:?}/RESTORE.txt"
+fi
+exit "$rb"
+ROOT
+ht_end

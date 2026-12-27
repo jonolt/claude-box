@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# T8 Printed recovery lines: parse only – never run – and the copy pipe on test files.
+# Run: bash <reviewed copy>/devtools/host-tests/t/T8.sh
+# The fixtures are read from THIS tree (devtools/host-tests/lines/*.parse-only) and only parsed (-n).
+set -u
+. "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
+
+need_cmd sudo zsh fish timeout head mkfifo sha256sum
+ht_tree
+L="${HT_DIR%/t}/lines"
+# fixture hashes are a need: checked before anything is created
+printf '%s\n' \
+  "72d9795a670792d6dc43cffcd592b8b30ac2e6b078a7c181b3ca3993bca9cba3  ${L:?}/reinstall.parse-only" \
+  "a0771920a04f17dbe8fcd318f58b021f0b15803fe59a3c90cd170d29a77a8bbd  ${L:?}/move-aside.parse-only" \
+  "2a55627ace43ff1a06ea61b78835cf13ae027fdf4a72668331936acc0a3ab948  ${L:?}/cleanup.parse-only" |
+  sha256sum -c --quiet - >/dev/null 2>&1 || need_add "fixtures-with-the-sha256-in-T8.sh($L)"
+ht_begin T8
+echo "fixture hashes OK ($L)"
+
+echo "=== parse only (-n) – the fixtures are never run"
+for t in reinstall:bash:0 reinstall:zsh:0 reinstall:fish:127 move-aside:bash:0 move-aside:zsh:0 move-aside:fish:127 cleanup:bash:0 cleanup:zsh:0 cleanup:fish:0; do
+  f=${t%%:*}; rest=${t#*:}; sh=${rest%%:*}; w=${rest#*:}
+  po=$(env -i PATH="$PATH" HOME=/nonexistent "$sh" -n "${L:?}/$f.parse-only" 2>&1)
+  r=$?
+  echo "$f $sh parse rc=$r (want $w) $(printf '%s' "$po" | head -c 300 | tr '\n' ' ')"
+  [ "$r" = "$w" ] || fail "parse-$f-$sh"
+done
+
+echo "=== root's tools"
+sudo sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; echo "root timeout: $(command -v timeout) $(timeout --version | head -1)"; echo "root sh: $(readlink -f /bin/sh)"'
+rd=$(stat -c '%a %U' /root 2>&1); echo "root dir: $rd"
+[ "$rd" = "700 root" ] || fail root-dir
+
+echo "=== copy pipe on test files (targets are new root-owned files inside the scratch folder)"
+if ht_scratch; then
+  s=$HT_SCRATCH
+  P="${s:?}/plugins"
+  mkdir -- "$P" || fail plugins-folder
+  head -c 70000 /dev/urandom > "${P:?}/good.plugin" || fail make-good
+  head -c 2200000 /dev/urandom > "${P:?}/big.plugin" || fail make-big
+  ln -s /dev/zero "${P:?}/zero.plugin" || fail make-zero
+  mkfifo "${P:?}/fifo.plugin" || fail make-fifo
+  for t in good:"COPY OK" big:"not installed" zero:"not installed" fifo:"not installed"; do
+    n=${t%%:*}; want=${t#*:}
+    if [ -f "${P:?}/$n.plugin" ] && [ ! -L "${P:?}/$n.plugin" ]; then
+      h=$(sha256sum < "${P:?}/$n.plugin" | cut -d' ' -f1)
+    else
+      h=$(printf x | sha256sum | cut -d' ' -f1)
+    fi
+    tt=$(sudo mktemp "${s:?}/t.XXXXXX") || { fail "mktemp-$n"; continue; }
+    SECONDS=0
+    if [ -f "${P:?}/$n.plugin" ] && [ ! -L "${P:?}/$n.plugin" ] &&
+       timeout 10 head -c 1048576 -- "${P:?}/$n.plugin" | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$tt" &&
+       echo "$h  $tt" | sudo sha256sum -c - >/dev/null 2>&1; then
+      res="COPY OK"
+    else
+      res="not installed"
+    fi
+    echo "$n: $res (${SECONDS}s)"
+    [ "$res" = "$want" ] || fail "copy-$n"
+  done
+fi
+ht_end

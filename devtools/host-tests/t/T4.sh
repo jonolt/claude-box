@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# T4 `stat -L` on a /proc fd, as root. Run: bash <reviewed copy>/devtools/host-tests/t/T4.sh
+set -u
+. "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
+
+need_cmd sudo
+ht_tree
+ht_begin T4
+
+sudo bash -s <<'ROOT' || fail "root-part(see FAIL lines)"
+rb=0
+cd / || exit 1
+d=$(mktemp -d /root/ht-T4.XXXXXX) || { echo "FAIL root-mktemp"; exit 1; }
+echo "created (root): $d"
+exec 5</var/log
+a=$(stat -L -c '%u %a' -- /proc/self/fd/5)
+echo "var/log fd: $a"
+exec 6>>"${d:?}/f"
+chmod 600 -- "${d:?}/f"
+b=$(stat -L -c '%u %a' -- /proc/self/fd/6)
+echo "root 0600 file fd: $b"
+exec 5<&- 6>&-
+stat --version | head -1
+[ "$a" = "0 775" ] || { echo "FAIL var-log-fd"; rb=1; }
+[ "$b" = "0 600" ] || { echo "FAIL file-fd"; rb=1; }
+if [ "$rb" = 0 ]; then
+  case $d in
+    /root/ht-T4.??????) rm -rf -- "${d:?}" && echo "removed (root): $d" || { echo "FAIL cleanup"; rb=1; } ;;
+    *) echo "NOT REMOVED: '$d'"; rb=1 ;;
+  esac
+else
+  echo "left for you: $d (remove: sudo rm -rf -- '$d')"
+fi
+exit "$rb"
+ROOT
+ht_end
