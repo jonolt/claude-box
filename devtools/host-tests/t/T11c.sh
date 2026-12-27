@@ -11,9 +11,15 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 LOGD=/var/log/claude-box
 
-# setup_procs – claude-box-setup processes still running (argv[0..2] named claude-box-setup)
-setup_procs() {
-  ps -eo pid=,args= | awk '{ for (i = 2; i <= 4 && i <= NF; i++) { n = $i; sub(/.*\//, "", n); if (n == "claude-box-setup") { print; next } } }'
+# setup_procs – claude-box-setup processes still running: argv[0] basename bash, sh, sudo or claude-box-setup and
+# an argv element with basename claude-box-setup (lib.sh ht_procs setup: /proc/<pid>/cmdline split on NUL, not
+# ps text, so another process's argv with a newline in it cannot match; HT-F3 B)
+setup_procs() { ht_procs setup; }
+# procs_seen – needs: other users' processes are visible (root's sudo claude-box-setup), else hidepid hides them
+procs_seen() {
+  ht_procs_visible && return 0
+  echo "cannot see other users' processes (/proc hidepid?) – cannot tell whether claude-box-setup is running"
+  need_add "see-other-users-processes(/proc-hidepid?:cannot-tell-whether-claude-box-setup-is-running)"
 }
 
 # FAIL reasons of check, for a re-check (HT-F2 B). Harness (no result yet; check may run again):
@@ -50,7 +56,8 @@ case ${1:-} in
 start)
   HT_NO_BACK=start  # a passed start's last line: do NOT switch the reviewed copy until 'check' has run;
                     # a failed start (needs or RESULT: FAIL): 'run start again' and the normal switch-back line
-  need_cmd sudo ps awk
+  need_cmd sudo
+  procs_seen
   ht_tree
   HT_RESULT_FILE=start.txt ht_begin T11c
   p=$(setup_procs); [ -z "$p" ] || { echo "$p"; fail setup-already-running; }
@@ -63,7 +70,8 @@ start)
   ;;
 check)
   O=${2:-}
-  need_cmd sudo ps awk
+  need_cmd sudo
+  procs_seen
   u=$(id -u claude 2>/dev/null) || { u=; need_add user-claude; }
   case $O in
     "${HOME:?}"/host-results/T11c-*.??????) { [ -d "$O" ] && [ ! -L "$O" ] && [ -f "$O/logs-before.txt" ]; } || need_add "results-folder-of-T11c-start($O)" ;;

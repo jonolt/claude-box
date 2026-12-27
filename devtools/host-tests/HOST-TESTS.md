@@ -230,7 +230,7 @@ their sha256), user claude, sudo.
   commands. The backup folder is kept on any FAIL or signal (`left for you:`). A run cut off by a signal has
   RESTORE.txt but no RESULT line, so plain Send skips it; send it on its own with `bash
   $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`) once that
-  run has ended: Send refuses while any process has `t/T11b.sh` in its command line, and prints RESTORE.txt's
+  run has ended: Send refuses while a T11b run may still be going (see Send, Expect), and prints RESTORE.txt's
   `signal …` line (or `no signal recorded – make sure the T11b run has ended`).
 - **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
   test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
@@ -239,7 +239,11 @@ their sha256), user claude, sudo.
 - **Checks:** a setup run cut off by a closed terminal ends its run log with setup's end line (`<time>
   claude-box-setup end, <n> s, ABORT <rc>`, optionally `– INCOMPLETE: …`; setup fb36913 lines 1457-1459;
   a hangup exits 130, lines 105-106) and leaves no `:new`/`-new-` build images.
-- **Needs:** sudo, ps, awk; user claude; installed setup; podman as claude.
+- **Needs:** sudo; user claude; installed setup; podman as claude; other users' processes visible (/proc
+  without hidepid: else `cannot see other users' processes (/proc hidepid?) – cannot tell whether
+  claude-box-setup is running`, `needs: see-other-users-processes(…)`). "claude-box-setup is running" = a
+  process (read from /proc/<pid>/cmdline, split on NUL) whose argv[0] is bash, sh, sudo or claude-box-setup and
+  that has an argument whose basename is claude-box-setup.
 - **Re-run when:** after installing a setup change that touches the run log or the base build
 - **Run:** (1) `bash $R/devtools/host-tests/t/T11c.sh start` (records the existing run logs, prints the folder);
   (2) in a SECOND terminal `sudo claude-box-setup --base-only`; once the "image … built" lines start, close
@@ -297,7 +301,13 @@ their sha256), user claude, sudo.
   `Send.sh --interrupted <folder>` sends exactly one folder: a T11b folder with RESTORE.txt and no RESULT line
   (a run cut off by a signal; a trailing `/` on `<folder>` is fine), as `<name>.interrupted`, with the same .partial / compare / refuse rules; any
   other folder is refused (`needs: interrupted-…`), and so is any folder while a T11b run may still be going
-  (a process with `t/T11b.sh` in its command line: `needs: no-T11b-run-going(…)`). It prints RESTORE.txt's
+  (`needs: no-T11b-run-going(…)`, the processes are listed): a process (read from /proc/<pid>/cmdline, split
+  on NUL) that is bash or sh with an argument whose basename is `T11b.sh` (also `bash T11b.sh` from t/; `less`,
+  `vim` or `tail` on the file do not count), or that has this folder or the backup folder named in RESTORE.txt
+  (`/root/ht-T11.…`) as an argument (root's `sudo bash -s -- <folder> …`), or that has an argument whose
+  basename is `claude-box-setup` (any setup run: wait until it has ended). If other users' processes cannot be
+  seen (/proc mounted with hidepid) it refuses too: `cannot see other users' processes (/proc hidepid?) –
+  cannot tell whether T11b has ended` (`needs: see-other-users-processes(…)`). It prints RESTORE.txt's
   `signal …` line, or `no signal recorded – make sure the T11b run has ended`.
 - **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`
   (an earlier send, not this run, left a different copy – file list, sizes or content): the lines say what is wrong, then give two numbered

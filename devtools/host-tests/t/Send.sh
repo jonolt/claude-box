@@ -12,17 +12,7 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 in=/srv/claude-work-inbox
 
-need_cmd setfacl find stat sort mv cp tail grep sed date tr wc
-# t11b_procs – the processes whose command line contains t/T11b.sh (read from /proc/<pid>/cmdline, so this
-# check cannot match itself the way pgrep -f on a pattern would); prints "<pid> <command line>"
-# ASSUMPTION: /proc is mounted without hidepid, so your own T11b.sh processes are visible (Ubuntu/CachyOS default).
-t11b_procs() {
-  local f c
-  for f in /proc/[0-9]*/cmdline; do
-    c=$(tr '\0' ' ' < "$f" 2>/dev/null) || continue
-    case $c in *t/T11b.sh*) f=${f#/proc/}; printf '%s %s\n' "${f%/cmdline}" "${c% }" ;; esac
-  done
-}
+need_cmd setfacl find stat sort mv cp tail grep sed date
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
 isrc= smsg=
 case $# in
@@ -38,19 +28,32 @@ case $# in
                                               grep -q '^RESULT: ' -- "$isrc/result.txt"; }; then
              need_add "interrupted-folder-has-no-RESULT-line($isrc/result.txt-has-one:-send-it-without---interrupted)"
            fi
-           # the T11b run must have ended: no process with t/T11b.sh in its command line (any folder: a second
-           # T11b run is refused too); RESTORE.txt's "signal …" line (T11b on_sig) is shown, not required
+           # the T11b run must have ended (lib.sh ht_procs t11b, from /proc/<pid>/cmdline split on NUL): no bash/sh
+           # running a T11b.sh (any folder: a second T11b run is refused too), no process with this folder or the
+           # backup folder named in RESTORE.txt as an argument (root's `sudo bash -s -- <folder> …` side), no
+           # claude-box-setup process. RESTORE.txt's "signal …" line (T11b on_sig) is shown, not required.
+           bk=
            if [ -f "$isrc/RESTORE.txt" ]; then
              sl=$(grep -E '^(FAIL )?signal ' -- "$isrc/RESTORE.txt" 2>/dev/null | tail -n 1)
              if [ -n "$sl" ]; then smsg="RESTORE.txt signal line: $sl"
              else smsg="RESTORE.txt: no signal recorded – make sure the T11b run has ended"; fi
              echo "$smsg"
+             # "backup of /etc/claude-box/usb-dfu: /root/ht-T11.XXXXXX/usb-dfu (sha256 …)" (T11b.sh, RESTORE.txt line 1)
+             while IFS= read -r l; do
+               case $l in "backup of "*": /root/ht-T11."??????"/usb-dfu (sha256 "*) bk=${l#*: }; bk=${bk%%/usb-dfu (sha256 *}; break ;; esac
+             done < "$isrc/RESTORE.txt" 2>/dev/null
+             case $bk in /root/ht-T11.??????) echo "backup folder (RESTORE.txt): $bk" ;; *) bk= ;; esac
            fi
-           tp=$(t11b_procs)
-           if [ -n "$tp" ]; then
-             echo "a T11b run may still be going (processes with t/T11b.sh in their command line):"
-             printf '%s\n' "$tp" | head -5 | sed 's/^/  /'
-             need_add "no-T11b-run-going(wait-until-it-has-ended,-then-Send-again)"
+           if ! ht_procs_visible; then
+             echo "cannot see other users' processes (/proc hidepid?) – cannot tell whether T11b has ended"
+             need_add "see-other-users-processes(/proc-hidepid?:cannot-tell-whether-T11b-has-ended)"
+           else
+             tp=$(ht_procs t11b "$isrc" ${bk:+"$bk"})
+             if [ -n "$tp" ]; then
+               echo "a T11b run may still be going (bash/sh running T11b.sh, this folder${bk:+ or $bk} as an argument, or claude-box-setup):"
+               printf '%s\n' "$tp" | head -5 | sed 's/^/  /'
+               need_add "no-T11b-run-going(wait-until-it-has-ended,-then-Send-again)"
+             fi
            fi ;;
          *) need_add "interrupted-folder-is-~/host-results/T11b-<date>.XXXXXX($isrc)" ;;
        esac
@@ -203,7 +206,7 @@ send_one() {
 
 if [ -n "$isrc" ]; then
   echo "interrupted T11b run: sending only $isrc (RESTORE.txt there, no RESULT line) as ${isrc##*/}.interrupted"
-  echo "$smsg; no process with t/T11b.sh in its command line"
+  echo "$smsg; no T11b process seen (no bash/sh running T11b.sh, none with this folder or its backup folder as an argument, no claude-box-setup)"
   send_one "$isrc" "${isrc##*/}.interrupted"
   ht_end
 fi

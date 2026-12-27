@@ -62,6 +62,71 @@ ht_back() {
 need_add() { need="$need $1"; }
 need_cmd() { local c; for c in "$@"; do command -v -- "$c" >/dev/null 2>&1 || need_add "$c"; done; }
 
+# processes (Send --interrupted, T11c): read from $HT_PROC/<pid>/cmdline split on NUL – never ps text (an argv
+# element may hold a newline), never pgrep on a pattern that matches itself. HT_PROC is /proc on the host
+# (a dry run's copy points it at a stub folder to show the hidepid case).
+HT_PROC=/proc
+# ht_procs_visible – 0 if other users' processes can be seen: $HT_PROC/1/cmdline (root's init) is readable and
+# not empty. With hidepid=1 another user's cmdline is unreadable, with hidepid=2 /proc/<pid> is not there.
+# ASSUMPTION: PID 1 is root's init (true on a host; not inside a container)
+ht_procs_visible() {
+  local a=()
+  { mapfile -d '' -t a < "$HT_PROC/1/cmdline"; } 2>/dev/null || return 1
+  [ "${#a[@]}" -gt 0 ]
+}
+# ht_base_is NAME ARG – 0 if ARG is NAME or ends in /NAME and holds no blank or newline (a shell's -c script
+# text or an argument that only mentions NAME does not count).
+# ASSUMPTION: the paths of T11b.sh and claude-box-setup hold no blank (/srv/claude-reviewed/…, /usr/local/bin/…)
+ht_base_is() { [[ $2 != *[[:space:]]* ]] && [ "${2##*/}" = "$1" ]; }
+# ht_procs MODE [PATH…] – one line "<pid> <argv joined by blanks, a newline in it shown as \n>" per matching
+# process; this process and its ancestors are never listed. MODE:
+#   t11b PATH…  "a T11b run may still be going": argv[0] basename bash or sh and an argv element with basename
+#               T11b.sh (so also `bash T11b.sh` from t/; less/vim/tail on the file do not count); or an argv
+#               element that is one of PATH or below it (PATH/…: the results folder, root's backup folder – root's
+#               `sudo bash -s -- <folder> …`); or an argv element with basename claude-box-setup
+#   setup       "claude-box-setup is running": argv[0] basename bash, sh, sudo or claude-box-setup and an argv
+#               element with basename claude-box-setup
+ht_procs() {
+  local mode=$1 f p a=() x z q hit skip=' ' s=$BASHPID k v
+  shift
+  # this process and its ancestors (a command substitution's subshell has its parent's command line)
+  while [ -n "$s" ] && [ "$s" != 0 ]; do
+    case $skip in *" $s "*) break ;; esac
+    skip="$skip$s "; q=
+    { while read -r k v; do [ "$k" = PPid: ] && { q=$v; break; }; done < "$HT_PROC/$s/status"; } 2>/dev/null
+    s=$q
+  done
+  skip="$skip$$ "
+  for f in "$HT_PROC"/[0-9]*/cmdline; do
+    p=${f%/cmdline}; p=${p##*/}
+    case $skip in *" $p "*) continue ;; esac
+    a=()
+    { mapfile -d '' -t a < "$f"; } 2>/dev/null || continue
+    [ "${#a[@]}" -gt 0 ] || continue
+    hit= z=${a[0]##*/}
+    case $mode in
+      t11b)
+        for x in "${a[@]}"; do
+          if { [ "$z" = bash ] || [ "$z" = sh ]; } && ht_base_is T11b.sh "$x"; then hit=1; break; fi
+          if ht_base_is claude-box-setup "$x"; then hit=1; break; fi
+          for q in "$@"; do
+            [ -n "$q" ] || continue
+            case $x in "$q"|"$q"/*) hit=1; break 2 ;; esac
+          done
+        done ;;
+      setup)
+        case $z in
+          bash|sh|sudo|claude-box-setup)
+            for x in "${a[@]}"; do if ht_base_is claude-box-setup "$x"; then hit=1; break; fi; done ;;
+        esac ;;
+      *) return 2 ;;
+    esac
+    [ -n "$hit" ] || continue
+    x="${a[*]}"; printf '%s %s\n' "$p" "${x//$'\n'/\\n}"
+  done
+  return 0
+}
+
 # git without your global/system config, hooks, fsmonitor or attributes file, and without
 # optional index writes (claude-box-review's gitn, plus --no-optional-locks)
 ht_git() {

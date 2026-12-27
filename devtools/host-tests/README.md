@@ -74,7 +74,7 @@ accepts that one tree; result.txt then says `tree override` and the result does 
 | T10 first session in UXTerm | UXTerm; installed claude-box-start; a project | once per terminal type; start's terminal handling changes |
 | T11a full setup run, labels | sudo; user claude; installed setup/start; podman as claude | right after installing a setup/start change |
 | T11b serial revoke skips usb-dfu | T11a's needs; an enabled USB (DFU) device and serial port | after installing a setup change that touches steps 6b/6c |
-| T11c terminal closed during a base build | sudo, ps, awk; user claude; installed setup; podman as claude | after installing a setup change that touches the run log or the base build |
+| T11c terminal closed during a base build | sudo; user claude; other users' processes visible (no /proc hidepid); installed setup; podman as claude | after installing a setup change that touches the run log or the base build |
 | Send results | writable /srv/claude-work-inbox; setfacl | after tests, to send their folders |
 
 All scripts also need git, sha256sum and the context above (How to run, Rules).
