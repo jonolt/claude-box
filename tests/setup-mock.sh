@@ -414,6 +414,18 @@ check "texts (BO-12 item 2): no setup/README text promises a kept plugin image o
   "! grep -qE \"only while the image's pins label equals|pins equal the base image's, its mapping|pins-equal plugin images\" '$SETUP' \
    && ! grep -qF \"and the base image's pins) does\" '$HERE/../README.md'"
 
+# ---- 4d. BO-12 item 3 (G6 Bishop B.3, H2): setup's as_claude does not hand fd 9 (the setup lock) to
+# the program; TMPDIR is reset next to PATH (G6 F-sonnet F.3, S-sonnet.5)
+{ extract "$SETUP" log_fds_close; extract "$SETUP" as_claude; } >"$TMP/asc.sh"
+( source "$TMP/asc.sh"; U=$(id -un)
+  id() { echo 1000; }
+  sudo() { ls /proc/$BASHPID/fd; }
+  exec 9>"$TMP/lock9"; as_claude podman info ) >"$TMP/asc.out" 2>&1
+check "fd 9 (BO-12 item 3): as_claude's program does not get setup's lock fd 9 (control: fd 1 is there)" "$TMP/asc.out" eval \
+  "grep -qx 1 '$TMP/asc.out' && ! grep -qx 9 '$TMP/asc.out'"
+check "TMPDIR (BO-12 item 3): 'export TMPDIR=/tmp' right after the PATH reset" - eval \
+  "[[ \$(grep -A3 -xF 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin' '$SETUP' | grep -cx 'export TMPDIR=/tmp') == 1 ]] && (( \$(grep -c '^export TMPDIR=' '$SETUP') == 1 ))"
+
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).

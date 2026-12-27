@@ -112,6 +112,9 @@ trap on_signal INT TERM HUP
 # as root. (On some distros, incl. Arch/CachyOS, sudo keeps the caller's PATH;
 # #!/usr/bin/env bash would even resolve 'bash' itself through it.)
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# TMPDIR too (G6 F-sonnet F.3, S-sonnet.5): sudo may keep the caller's TMPDIR, and mktemp (the
+# build contexts, temp files of steps 5–7) would then create root's files in a folder you control
+export TMPDIR=/tmp
 unset BASH_ENV ENV CDPATH
 
 U=claude                              # the sandbox user
@@ -178,10 +181,13 @@ CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
 #               DBUS_SESSION_BUS_ADDRESS – session bus of "claude"; without it Podman cannot
 #               use systemd cgroups and prints warnings
 #   log_fds_close – the run log's saved terminal fds and its file fd are not handed to podman (SETUP RUN LOG)
+#   9>&-      – nor setup's lock fd 9 (/run/claude-box-setup.lock, opened before step 1): a podman
+#               process that outlives setup (conmon, a build container) would hold the lock and block
+#               the next setup run (G6 Bishop B.3, H2); start's as_claude closes 5–9 the same way
 as_claude() {
   local uid; uid=$(id -u "$U")
   ( cd /tmp && log_fds_close && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" )
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" ) 9>&-
 }
 # log_fds_close – in a subshell before running a program: close the run log's copies of the
 # terminal ({log_out}, {log_err}) and its file fd ({log_fd}, writable – a program running as
