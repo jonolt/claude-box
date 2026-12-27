@@ -17,7 +17,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PLUGIN=$HERE/../plugins/esp-idf.plugin
 SETUP=$HERE/../claude-box-setup
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'chmod -R u+w -- "$TMP" 2>/dev/null; rm -rf -- "$TMP"' EXIT
 npass=0 nfail=0
 pass() { echo "PASS $1"; npass=$((npass + 1)); }
@@ -84,9 +84,9 @@ w "$TMP/w6" flash monitor
 check "wrapper: flash monitor -> hint, runs" "$TMP/w6" eval '[[ $rc == 0 ]] && grep -qF "$HINT_TEXT" "$TMP/w6.err" && grep -q FAKE "$TMP/w6.out"'
 # with a terminal (script(1) gives a pty for stdin and stdout)
 if command -v script >/dev/null 2>&1; then
-  ( cd "$TMP" && PATH=$TMP/bin:$PATH script -qec "$TMP/idf menuconfig" /dev/null ) >"$TMP/w7" 2>&1 </dev/null
+  ( cd "$TMP" && SHELL=$(type -P bash) PATH=$TMP/bin:$PATH script -qec "$TMP/idf menuconfig" /dev/null ) >"$TMP/w7" 2>&1 </dev/null
   check "wrapper: menuconfig with a terminal is passed on" "$TMP/w7" eval 'grep -qF "FAKE-IDF-PY 1:menuconfig" "$TMP/w7" && ! grep -qF "$GUARD_TEXT" "$TMP/w7"'
-  ( cd "$TMP" && PATH=$TMP/bin:$PATH script -qec "$TMP/idf monitor" /dev/null ) >"$TMP/w8" 2>&1 </dev/null
+  ( cd "$TMP" && SHELL=$(type -P bash) PATH=$TMP/bin:$PATH script -qec "$TMP/idf monitor" /dev/null ) >"$TMP/w8" 2>&1 </dev/null
   check "wrapper: monitor with a terminal -> no hint" "$TMP/w8" eval 'grep -qF "FAKE-IDF-PY 1:monitor" "$TMP/w8" && ! grep -qF "$HINT_TEXT" "$TMP/w8"'
 else
   echo "SKIP wrapper with a terminal (no script(1))"

@@ -18,7 +18,7 @@ shopt -s inherit_errexit
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 START=$HERE/../claude-box-start
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'rm -rf -- "$TMP"' EXIT
 npass=0 nfail=0
 
@@ -38,6 +38,10 @@ inbox() {  # inbox DIR – runs the block with INBOX_ROOT=DIR/inbox; output in $
     source "$TMP/inbox.sh" ) >"$TMP/inbox.out" 2>&1
 }
 check "inbox: block extracted" - eval "[[ -s '$TMP/inbox.sh' ]] && grep -q 'cannot be reached by' '$TMP/inbox.sh'"
+# the two greps above must have found warn's counter and definition (G2 Gary G4: a silently empty
+# extract would make every note fail with 'warn: command not found' instead of naming the cause)
+check "inbox: warn counter and one-line definition extracted" - eval \
+  "[[ \$(grep -cxF 'warnings=0' '$TMP/inbox.sh') == 1 && \$(grep -cE '^warn\(\) \{.*\}\$' '$TMP/inbox.sh') == 1 ]]"
 mkdir -p "$TMP/ib1"
 CL_SEES=1 inbox "$TMP/ib1"
 check "inbox: missing for both -> 'does not exist or cannot be reached'" "$TMP/inbox.out" \

@@ -139,8 +139,11 @@ warnings=0
 warn() { printf '%s\n' "$@"; warnings=$((warnings + 1)); }
 # drain_typeahead – discard input that is already waiting (typed during the checks above, e.g.
 # an Enter pressed during the self-test, which would otherwise answer the pause unseen): reads
-# lines until none arrives within 0.5 s (longer than a key-repeat interval, so a held or
-# repeatedly pressed Enter is drained, not taken as the answer). Stops at end of input or a read
+# lines until none arrives within 0.5 s (longer than a key-repeat interval, so the repeats of a
+# held or repeatedly pressed Enter are drained, not taken as the answer). NOT covered (G2
+# D-sonnet.3, open): a key held down from just before the drain – the first repeat comes after the
+# keyboard's initial repeat delay, often about as long as this window ([MEMORY], unmeasured), so it
+# may land after the drain and confirm. Stops at end of input or a read
 # error too – the real read in warn_pause then sees the same end and aborts (fail closed). After
 # 1000 lines that kept arriving it aborts ("input keeps arriving") instead of going on to the real
 # read (fail closed: never a confirmation taken from a stream that does not stop).
@@ -191,14 +194,14 @@ root_policy() {
 # the project has two entries in $PROJECT_IMAGES; when it is mapped but has no verified image (no
 # build of it has passed yet – a failed REBUILD keeps the last verified entry); when it has an entry
 # but no mapping line (unmapped by hand, setup not re-run); when its build record has no valid image
-# line (as setup's manifest_image reads it), does not name that image or lists other plugins than its
+# line (as setup's manifest_image reads it; a NUL byte in it counts as none), does not name that image or lists other plugins than its
 # mapping line now (the line changed, and no setup run has rebuilt the project since – e.g. it
 # stopped at an earlier project); and when a plugin file of the line is gone, fails root_policy or
 # no longer has the sha256 in the record (root edited, deleted or made it unreadable; setup rebuilds or aborts).
 # Remedies that run setup: setup stops at the first mapped project that fails, so the projects after
 # it are not rebuilt, and unmapping waits for the whole run (no project is unmapped) – the texts say so.
 project_image_entry() {
-  local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 i pf h
+  local proj=$1 line n=0 id="" mapped=0 p plist="" mf rid="" rlist="" img_seen=0 nul=0 i pf h
   local -a rsha=() reinst=()
   local -A seen=()
   local LC_ALL=C   # the ranges in re_map as in setup
@@ -244,31 +247,61 @@ project_image_entry() {
   if (( mapped )) && [[ -z $id ]]; then
     abort "✗ ABORT: project '$proj' is mapped to plugins in $PROJECT_PLUGINS but has no verified image" \
           "in $PROJECT_IMAGES (not built yet, or no build of it has passed yet – a failed rebuild keeps" \
-          "the last verified image) – nothing started" \
+          "the entry of the last verified build) – nothing started" \
           "build it: sudo claude-box-setup --plugins-only   (or remove its line to use the base image)" \
           "setup stops at the first mapped project that fails – if one does, fix it or remove its line first"
+  fi
+  # The mapping file missing altogether (neither -e nor -L, as setup tests it): setup unmaps nothing
+  # and does not recreate it while plugin images exist – a setup run would not drop the entry
+  if (( ! mapped )) && [[ -n $id && ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]]; then
+    abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES, but $PROJECT_PLUGINS does not exist" \
+          "nothing started (neither image is chosen silently). Setup does not recreate that file while plugin images" \
+          "exist, and a run without it unmaps nothing (it would not drop this entry): put it back from your reviewed" \
+          "copy, then start again. (An EMPTY file with the line '# unmap-all' unmaps every project – setup then removes all plugin images not" \
+          "in use; mapping them again means full rebuilds.)"
   fi
   if (( ! mapped )) && [[ -n $id ]]; then
     abort "✗ ABORT: project '$proj' has a verified image in $PROJECT_IMAGES but no line in $PROJECT_PLUGINS" \
           "(unmapped by hand, setup not re-run) – nothing started (neither image is chosen silently)" \
           "run: sudo claude-box-setup --plugins-only – it drops the entry once every mapped project builds" \
           "(setup stops at the first mapped project that fails – fix it or remove its line first)." \
-          "A MISSING $PROJECT_PLUGINS unmaps nothing: put it back without this project's line. (An EMPTY file" \
-          "unmaps every project – setup then removes all plugin images not in use; mapping them again means full rebuilds.)"
+          "A MISSING $PROJECT_PLUGINS unmaps nothing: put it back without this project's line. (An EMPTY file with" \
+          "the line '# unmap-all' unmaps every project – setup then removes all plugin images not in use; mapping them again means full rebuilds.)"
   fi
   if [[ -n $id ]]; then
     # The build record setup wrote with this entry (plugin_go_live: record, then $PROJECT_IMAGES):
     # its image must be this ID and its plugins exactly the mapping line's, in order.
     mf=$PROJECT_MANIFESTS/$proj
+    # The mode fix it prints is guarded like the plugin-file one below (D-29/D-34 follow-up: chown
+    # and chmod follow symlinks, and this abort also fires for a group/other-writable folder, where
+    # $mf may be planted): inspect first; folder fixed before the file is checked; chown -h.
+    # The printed lines are bash (x=$(…), [ ], { }): the abort says so once, before the first one,
+    # (G5-RT2 D-opus.11; claude-box-review prints no such note). Measured (D-183, Ubuntu,
+    # team/host/2026-12-26-ubuntu-A-shell-parse.txt): fish 4.2.1 rejects the 'x=$(…)' lines (rc 127,
+    # nothing runs; the mode-fix line parses), zsh 5.9 and bash 5.3.9 parse them (only a toy line was
+    # run, in zsh – the printed lines themselves were not run there). sh untested. That was measured
+    # on the 41e3811-era lines; the current ones (the reinstall pipe form, the move-aside lines with
+    # '&& echo "moved to: $d"') were not re-parsed (NOT host-measured, H5; G6 R-opus.2).
     root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
       || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
                "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
                "setup writes it with mode 644 (its folder 755); if it is gone: sudo claude-box-setup --plugins-only" \
                "(setup stops at the first mapped project that fails – fix it or remove its line first)" \
-               "if it is there (e.g. restored with another mode): make it a regular file, owner root, mode 644 –" \
-               "sudo chown root:root $PROJECT_MANIFESTS $mf && sudo chmod 755 $PROJECT_MANIFESTS && sudo chmod 644 $mf   (a symlink: replace it by the file)"
+               "paste into bash (or zsh) – not fish or sh" \
+               "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
+               "if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:" \
+               "  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\" && echo \"moved to: \$d\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
+               "else run (it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails;" \
+               "then it lists the current state):" \
+               "[ -d $PROJECT_MANIFESTS ] && [ ! -L $PROJECT_MANIFESTS ] && [ \"\$(stat -c %u -- $PROJECT_MANIFESTS)\" = 0 ] && sudo chmod 755 $PROJECT_MANIFESTS && sudo chown -h root:root $PROJECT_MANIFESTS && [ -f $mf ] && [ ! -L $mf ] && [ \"\$(stat -c %u:%h -- $mf)\" = 0:1 ] && sudo chown -h root:root $mf && sudo chmod 644 $mf || echo 'not (fully) changed – the current state:'; ls -ld -- $PROJECT_MANIFESTS $mf"
     # The image line exactly as setup's manifest_image reads it: the FIRST line starting 'image: '
     # counts, and it must have the strict form with a tag "$PLUGIN_IMAGE_PREFIX-*:<project>".
+    # A record with a NUL byte anywhere has no valid image line, in both scripts (R4-NUL, D-14):
+    # bash's read drops NUL bytes, setup's grep would treat the file as binary – so both check for
+    # one first ('read -d ""' succeeds only when it finds a NUL) and refuse the record. Setup writes
+    # none; only a hand edit can add one. ($PROJECT_IMAGES and $PROJECT_PLUGINS are read with the
+    # same bash read loop in both scripts, so their NUL handling is the same by construction.)
+    nul=0; IFS= read -r -d '' _ < "$mf" && nul=1
     while IFS= read -r line || [[ -n $line ]]; do
       if (( ! img_seen )) && [[ $line == 'image: '* ]]; then
         img_seen=1
@@ -281,6 +314,7 @@ project_image_entry() {
         if [[ $line =~ ^plugin:\ [a-z0-9-]+\ [^\ ]+\ sha256\ ([0-9a-f]{64})$ ]]; then rsha+=("${BASH_REMATCH[1]}"); else rsha+=(""); fi
       fi
     done < "$mf"
+    (( ! nul )) || rid=""
     [[ -n $rid ]] \
       || abort "✗ ABORT: project '$proj': its build record $mf has no valid image line (truncated or edited?)" \
                "nothing started (no fallback to the base image) – rebuild: sudo claude-box-setup --plugins-only" \
@@ -319,24 +353,81 @@ project_image_entry() {
         #   root_policy at the top) – else $PLUGIN_DIR itself could be swapped after the guard.
         # - Reinstall: only from the reviewed copy (setup's REVIEWED_ROOT, only you, no claude), never
         #   the work folder (the sandbox writes it); the recorded sha256 is checked before install.
+        #   The folder comes first (G2 Franks.1/D-sonnet.1, S-sonnet.3): a missing one is created
+        #   (mkdir by root: root's, 755), then the same folder guard and fix as the mode fix – else an
+        #   install into a group-writable or missing folder would fail root_policy again (a loop).
         #   Without a recorded sha256 there is nothing to check against: no install line at all.
+        #   The sha256 is checked on the copy root installs, not on the source (G5 D-opus.6, a
+        #   confirmed defect: checking plugins/$p.plugin and then installing it by path read it twice,
+        #   and a writer of the cwd could swap it in between): the source is read ONCE into a
+        #   fresh root-owned temp file in /root (sudo mktemp: mode 600, random name; /root is root's
+        #   alone, so nobody else can change or swap the copy), root hashes THAT copy, and only on a match
+        #   renames it into the plugin folder (mv -T: never into a folder or a symlinked one at that
+        #   name); else the copy is removed again and nothing is installed. So the source may stay
+        #   relative: a swap before the copy fails the check, one after it is not read any more – the
+        #   installed bytes are the checked bytes either way. The text still sends you to the
+        #   reviewed copy (it says which version is meant). Setup and start never read
+        #   /root/claude-box-reinstall.* (setup names /root only in lists of refused paths, start not
+        #   at all apart from these printed hints). ASSUMPTION: /root on another filesystem than $PLUGIN_DIR (e.g. a btrfs
+        #   subvolume) makes the mv a copy as root from the root-only temp file – not atomic (a
+        #   start meanwhile sees a partial file and aborts on the sha256), still only checked bytes.
+        #   Measured on Ubuntu (D-183, team/host/2026-12-26-ubuntu-A-rt12.txt): /root and /etc on the
+        #   same ext4 LV (no cross-filesystem mv there); a cross-filesystem mv -T (/root -> tmpfs)
+        #   works. CachyOS (btrfs subvolumes) not measured.
+        #   The copy itself (G5-RT2 D-opus.10, BO-9; G6 Bishop B.1, BO-12): YOUR shell reads the
+        #   source – only if it is a regular file and not a symlink ([ -f ] && [ ! -L ]), with a
+        #   time limit, at most 1 MiB (head -c 1048576) – and pipes it to 'sudo sh -c cat >"$t"':
+        #   root only writes its own temp file and never opens a path in a folder you (or the
+        #   sandbox, in a wrong folder) control, so a swapped symlink cannot make ROOT read
+        #   anything (before BO-12 root's sh ran the test and head on the path itself). NOT
+        #   host-measured (H5): this pipe form under sudo-rs, in bash and in zsh. The size cap: the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
+        #   BO-9), so 1 MiB is ~20x the largest, and a larger source gives a truncated copy, which
+        #   then fails the sha256. A symlink to /dev/zero or a FIFO in the cwd therefore fails
+        #   before anything is read; one swapped in between the test and head (a racing writer of
+        #   the cwd) writes at most 1 MiB, and a FIFO there ends after 10 s (timeout) – never a full
+        #   root filesystem or an endless hang. (The old 'sudo install' followed the symlink and
+        #   copied the device without end, D-opus.10.) A Ctrl-C at a sudo prompt can leave the
+        #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*, inside
+        #   'sudo sh -c' so ROOT's sh expands the glob (BO-10 F.1: your shell cannot list /root, so
+        #   'sudo ls -l /root/…*' gets the literal name in bash – "No such file", rm -f removes
+        #   nothing – and stops with "no matches found" in zsh; NOT host-measured: /root's mode and
+        #   both shells' runs are not recorded, H5, G6 R-opus.3).
+        #   ASSUMPTION: test, head -c and timeout as you, sh, cat and chmod as root behave as POSIX/GNU on the hosts
+        #   (box: GNU 9.7, measured by the mock only; on Ubuntu root's chmod is uutils 0.10.0, head and
+        #   timeout not recorded – this copy form is NOT host-measured; a failure is fail-closed:
+        #   "not installed").
+        #   mv -T: measured on Ubuntu (D-183): root's mv there is GNU coreutils 9.7; mv -T onto a
+        #   folder fails (rc 1, nothing moved into it), onto a symlink replaces the link; sudo-rs
+        #   passes the piped "<hex>  $t" to uutils sha256sum -c also while it prompts (run 2). The
+        #   rest of the line (mktemp, sha256sum, stat, chown, chmod) is uutils 0.10.0 there and ran
+        #   in that test with the OLD copy form (sudo install). CachyOS not measured.
         if [[ -n ${rsha[i]-} ]]; then
           reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
-                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it installs only if the sha256 matches:" \
-                  "echo \"${rsha[i]}  plugins/$p.plugin\" | sha256sum -c - && sudo install -m 644 plugins/$p.plugin $PLUGIN_DIR/")
+                  "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
+                  "if missing, checks and fixes the folder, YOUR shell reads the file and root writes it into a root-only temp file in" \
+                  "/root (root never opens your path), and moves that copy into" \
+                  "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
+                  "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" \
+                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { [ -f plugins/$p.plugin ] && [ ! -L plugins/$p.plugin ] && timeout 10 head -c 1048576 -- plugins/$p.plugin | sudo sh -c 'cat >\"\$1\" && chmod 644 \"\$1\"' sh \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
+                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'" \
+                  "'not installed' because your reviewed copy has moved past this version? find the commit whose file has this sha256 and run the line from a checkout of it: README, 'Installing a plugin file' (G6 D-opus.5)")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
-                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…)," \
-                  "then: sudo claude-box-setup --plugins-only")
+                  "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \
+                  "a missing folder first: sudo mkdir -m 755 -- $PLUGIN_DIR), then: sudo claude-box-setup --plugins-only")
         fi
         abort "✗ ABORT: project '$proj': plugin file $p is unreadable, removed or changed since its image was built" \
-              "nothing started (no fallback to the base image). Needed, as setup installs them:" \
-              "$pf – a regular file (no symlink), owner root, mode 644, readable by you;" \
-              "its folder $PLUGIN_DIR owner root, mode 755; the file's sha256 as in $mf:" \
+              "nothing started (no fallback to the base image). Start checks them as setup does, and needs:" \
+              "$pf – a regular file (no symlink), owner root, writable by nobody else, readable by you (installed with mode 644);" \
+              "its folder $PLUGIN_DIR – a folder (no symlink), owner root, writable by nobody else, readable by you" \
+              "(setup creates it with mode 755); the file's sha256 as in $mf:" \
               "${rsha[i]:-(none – record truncated or edited?)}" \
               "If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry." \
+              "paste into bash (or zsh) – not fish or sh" \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
-              "if either is a symlink or not root's file: remove it and reinstall (see 'Removed by mistake' below); else run" \
+              "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" \
+              "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\" && echo \"moved to: \$d\"   then reinstall (see 'Removed by mistake'" \
+              "below – it creates a missing folder); else run" \
               "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
               "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
               "Changed on purpose (a new reviewed version installed): sudo claude-box-setup --plugins-only" \
@@ -353,18 +444,26 @@ project_image_entry() {
 
 # plugin_image_use PROJECT – the podman side of T7b, after project_image_entry set proj_iid
 # (non-empty): the base image ($image_id) must carry a claude-box.pins label, the recorded ID must
-# still exist under exactly that ID, and its pins label must equal the base image's. Only then do
+# still exist under exactly that ID, and its pins label must equal the base image's; then the same
+# for the claude-box.base-inputs label (setup's base_inputs_hash: the base build's input files that
+# a plugin image takes too – a base change without a pin bump). A plugin image without that label
+# (built by a setup older than it) is refused like one with other pins: fail closed. Only then do
 # image_id and image_name switch to the plugin image; any failure aborts (no fallback). podman's
 # own error goes to the terminal (not hidden). A label value '<no value>' counts as missing:
 # ASSUMPTION: some podman versions render a missing label so in {{index .Labels …}} ([MEMORY]) –
 # two images without the label would otherwise compare equal. Host check (Podman 5.7.0, inspected by
 # name, base image; README "T7b label rendering"): a missing label renders as "", not '<no value>'.
 plugin_image_use() {
-  local proj=$1 base_pins piid ppins
+  local proj=$1 base_pins piid ppins base_bi pbi
+  # added to every label refusal below (G6 D-opus.2, D-sonnet.1, D-sonnet.5): a running setup has the
+  # new base live before its step 7 rebuilt the plugin images; a start newer than the installed setup
+  # expects labels that setup does not write yet
+  local -a lwait=("If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry."
+                  "claude-box-start and claude-box-setup from different versions? install this version's claude-box-setup first, then run it")
   base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id") \
     && [[ -n $base_pins && $base_pins != '<no value>' ]] \
     || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label, or podman cannot read it (message above, if any)" \
-             "nothing started – rebuild it: sudo claude-box-setup"
+             "nothing started – rebuild it: sudo claude-box-setup" "${lwait[@]}"
   piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid") \
     || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing or unreadable" \
              "(podman's message above) – nothing started (no fallback to the base image)" \
@@ -382,7 +481,22 @@ plugin_image_use() {
              "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
              "nothing started – rebuild it: sudo claude-box-setup --plugins-only" \
              "if a setup run stopped at another mapped project, this one was not rebuilt – fix that project or" \
-             "remove its line in $PROJECT_PLUGINS first, then run setup again"
+             "remove its line in $PROJECT_PLUGINS first, then run setup again" "${lwait[@]}"
+  base_bi=$(as_claude podman image inspect -f '{{index .Labels "claude-box.base-inputs"}}' "$image_id") \
+    && [[ -n $base_bi && $base_bi != '<no value>' ]] \
+    || abort "✗ ABORT: the base image $IMAGE has no claude-box.base-inputs label, or podman cannot read it (message above, if any)" \
+             "(built by a setup older than that label?) – nothing started – rebuild it: sudo claude-box-setup" "${lwait[@]}"
+  pbi=$(as_claude podman image inspect -f '{{index .Labels "claude-box.base-inputs"}}' "$proj_iid") \
+    || abort "✗ ABORT: project '$proj': cannot read the labels of its plugin image ${proj_iid:0:12} (podman's message above)" \
+             "nothing started (no fallback to the base image)"
+  [[ -n $pbi && $pbi != '<no value>' && $pbi == "$base_bi" ]] \
+    || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} was built from other base files than the base image" \
+             "(Containerfile, managed settings, box-entry: the base changed without a pin bump – e.g. after --base-only –" \
+             "or the image is older than this check and has no claude-box.base-inputs label)" \
+             "image: ${pbi@Q}" "base:  ${base_bi@Q}" \
+             "nothing started – rebuild it: sudo claude-box-setup --plugins-only" \
+             "if a setup run stopped at another mapped project, this one was not rebuilt – fix that project or" \
+             "remove its line in $PROJECT_PLUGINS first, then run setup again" "${lwait[@]}"
   image_id=$proj_iid image_name="plugin image of project $proj"
 }
 
@@ -852,12 +966,28 @@ if [[ -n ${KONSOLE_VERSION:-} ]]; then
      && $konsole_title != "$title" ]] || konsole_title='%d : %n'
 fi
 printf '\033[22;0t\033]0;%s\007\033]30;%s\007' "$title" "$title"
+# restore_terminal also undoes the modes a crashed TUI leaves on (D-89: Claude Code 2.1.332 died
+# with SIGSEGV and left the tab in SGR mouse-tracking mode – mouse moves printed "35;52;64M…"):
+# mouse tracking 1000/1002/1003, SGR (1006) and urxvt (1015) mouse encoding, bracketed paste (2004),
+# the alternate screen (1047: leave it without restoring a cursor) and a hidden cursor (25). Only when stdout is a terminal (never into
+# a pipe or log file); start already aborts without a terminal (above), this guards the EXIT trap.
+# No 'stty sane' (deliberately): the host tty's line settings belong to podman's -t client, which
+# set them raw and restores them on its own exit; 'sane' would also overwrite the user's own
+# settings (erase char, -ixon, …), and a saved 'stty -g' depends on the host's stty (uutils
+# coreutils on Ubuntu, not measured for stty). The garbage seen in D-89 was escape-level only.
+# 1047l, not 1049l (D-112, measured in Konsole 25.12.3): 1049l on the normal screen restores a stale
+# saved cursor (the end lines then overwrite earlier output); 1047l does not move the cursor there.
+# OPEN (Franks W8-4 new.1, not measured): D-112 tested the normal screen only. If the session ends
+# ON the alternate screen, 1047l keeps the alternate screen's cursor position, so the end line may
+# print mid-screen. Does Claude Code use the alternate screen at all? Unknown; user check in the
+# README (Session end and crashes). No change until that is answered.
 restore_terminal() {
+  if [[ -t 1 ]]; then printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1015l\033[?2004l\033[?1047l\033[?25h'; fi
   [[ -n $konsole_title ]] && printf '\033]30;%s\007' "$konsole_title"
   printf '\033[23;0t'
   return 0
 }
-trap restore_terminal EXIT
+trap 'restore_terminal || true' EXIT
 for c in flock ip awk stat sed find; do
   command -v "$c" >/dev/null || abort "✗ ABORT: '$c' is missing"
 done
@@ -881,8 +1011,9 @@ image_id=$(as_claude podman image inspect -f '{{.Id}}' "$IMAGE") && [[ $image_id
 # T7b: a project with plugins runs in its verified plugin image, by the ID setup recorded – never
 # by name, never the base image instead. It must still exist under exactly that ID and carry the
 # base image's pins (Debian, Claude Code version, installer): an image built before a pin bump (an
-# edit of setup's PINS, applied with setup --update) is refused until setup rebuilt it. The pins
-# label is the only freshness check: a base change without a pin bump is not seen (README).
+# edit of setup's PINS, applied with setup --update) is refused until setup rebuilt it; and its
+# base-inputs label (the base's Containerfile, managed settings, box-entry) must equal the base
+# image's, so a base change without a pin bump is refused too (plugin_image_use; G6 T.4).
 image_name=$IMAGE
 project_image_entry "$project"
 if [[ -n $proj_iid ]]; then
@@ -1073,7 +1204,8 @@ if (( usb )); then
   # enabled VID:PID. Taken BEFORE the first device search so that both searches run under it.
   exec 6>>"$lockdir/claude-box.usb.lock"
   flock -xn 6 \
-    || abort "✗ ABORT: --usb: another --usb session is already using the device" \
+    || abort "✗ ABORT: --usb: another --usb session is already using the device (or another --usb start is still" \
+               "running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "Only ONE session with --usb may run at a time (even for different projects) –" \
                "a second access during flashing can brick the device." \
                "End the running --usb session, then start again."
@@ -1091,7 +1223,8 @@ if (( serial )); then
   # port garble each other's data and can interrupt a flash. fd 5, held until the container ends.
   exec 5>>"$lockdir/claude-box.serial.lock"
   flock -xn 5 \
-    || abort "✗ ABORT: --serial: another --serial session is already using the port(s)" \
+    || abort "✗ ABORT: --serial: another --serial session is already using the port(s) (or another --serial start" \
+               "is still running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "End the running --serial session, then start again."
   find_serial
   for i in "${!serial_nodes[@]}"; do
@@ -1154,7 +1287,8 @@ done < <(entries "$CONF/forwards")
 if [[ -n $project ]]; then
   exec 7>>"$lockdir/claude-box.projekt.$project.lock"
   flock -xn 7 \
-    || abort "✗ ABORT: a sandbox session is already running for project '$project'" \
+    || abort "✗ ABORT: a sandbox session is already running for project '$project' (or another start of it is" \
+               "still running – e.g. waiting at its warning prompt: it holds the lock from here on)" \
                "Only ONE session per project is allowed at a time – shared working tree" \
                "$WORK_ROOT/$project and the same git repo; two at once corrupt it." \
                "End the running session, or start a different project."
@@ -1194,6 +1328,9 @@ if (( first )); then
   done < <(as_claude find "$claude_run" -mindepth 1 -maxdepth 1 -type d -name 'claude-box-session.*' 2>/dev/null || true)
 fi
 cleanup() {
+  # Runs with errexit OFF: the EXIT trap calls it as 'cleanup || true', and bash ignores set -e
+  # inside a function called on the left of '||' (nounset still applies). Guard every step
+  # explicitly ('|| true', 'if', '&&') – never rely on set -e to stop before a later step.
   # Session file (step 8) first – it describes a session that is over now.
   if [[ -n $session_dir ]] && session_dir_ok "$session_dir"; then
     as_claude rm -rf -- "$session_dir" || true
@@ -1228,7 +1365,33 @@ cleanup_start_lock() {
   fi
   return 1
 }
-trap 'restore_terminal; cleanup' EXIT
+# session_end_line – the last line of a start whose session ran (session_rc set after the final
+# podman run, empty before: an abort prints nothing here). Runs in the EXIT trap after
+# restore_terminal and cleanup, so it comes after the terminal reset and any cleanup line.
+# 139/137: podman's 128+signal (D-89: both 2026-12-24 crashes were 139, host journal).
+# 143: SIGTERM – with --init an external 'podman stop' ends the session with 143 (D-110, measured
+# on Ubuntu, podman 5.7.0, with a 'sleep' stand-in, not Claude Code: if Claude Code handles SIGTERM
+# itself the code may differ). 125: podman's own error (e.g. a failing option or mount), not claude's.
+# 126/127: the container command could not be run / was not found (e.g. a broken image).
+# ASSUMPTION: podman's 126/127 convention is from memory (Franks W8-4 new.5), not measured here.
+session_rc=
+session_end_line() {
+  [[ -n $session_rc ]] || return 0
+  case $session_rc in
+    0)   echo "Session ended: exit 0" ;;
+    139) echo "Session ended: exit 139 (SIGSEGV – Claude Code crashed; scroll up and save the terminal output before closing the tab; restart with --recover to keep the home and its transcripts)" ;;
+    137) echo "Session ended: exit 137 (SIGKILL – memory limit or killed)" ;;
+    143) echo "Session ended: exit 143 (SIGTERM – the container was stopped)" ;;
+    125) echo "Session ended: exit 125 (podman itself failed – see the message above)" ;;
+    126|127) echo "Session ended: exit $session_rc (the container could not start claude – check the image)" ;;
+    *)   echo "Session ended: exit $session_rc" ;;
+  esac
+  return 0
+}
+# Best-effort (W8-3, Franks W8-2 finding 3): each step '|| true', so a failing tty write in
+# restore_terminal (tab closed: EIO) or in the end line cannot stop the trap under set -e and skip
+# cleanup (session dir, proxy stop) or the end line; the script still exits with the session's code.
+trap 'restore_terminal || true; cleanup || true; session_end_line || true' EXIT
 
 proxy_running() { [[ $(as_claude podman inspect -f '{{.State.Running}}' "$PROXY" 2>/dev/null) == true ]]; }
 if ! proxy_running; then
@@ -1642,12 +1805,24 @@ fi
   if [[ -n $team ]]; then printf '\n---\n\n'; as_claude cat -- "$session_dir/preamble.md"; fi
 } | as_claude tee "$session_dir/CLAUDE.md" >/dev/null \
   || abort "✗ ABORT: cannot write the session file $session_dir/CLAUDE.md"
+# The session's exit code is kept (not left to set -e: '&& … || …' below) and named by the EXIT
+# trap's session_end_line; the trap also runs restore_terminal and cleanup on every exit code. The
+# script then exits with the session's code (as before, when set -e passed podman's status on),
+# so a caller still sees a crash. No line between 'flock -u 8' and the podman run (warn-mock d).
+# --init (D-103): podman's catatonit is PID 1 and reaps orphaned zombies. Without it PID 1 is
+# claude itself, which does not: 492 zombies of the 512-process limit (PIDS) were counted in a
+# session (2026-12-25); forks fail at the limit – a suspected cause of the exit-139 crashes. The
+# proxy already runs with --init (so catatonit is installed wherever start works). Keys incl.
+# Ctrl-C reach claude through the tty (it reads them in raw mode), not as signals from podman;
+# start never stops or signals this container itself.
+# Measured (D-110, Ubuntu, podman 5.7.0, sh as stand-in for claude): with --init a SIGSEGV still
+# ends as 139, also with --read-only, so session_end_line keeps its 139 hint.
 # Release the start lock (held since the first-session decision): other starts may go on now.
 # Known remaining window (pre-existing): a start that takes the lock now sees this session's
 # shared lock and decides "not first" (no wipe), while this container's box-entry (setup) may
 # still be wiping the shared home (BOX_WIPE=1) – its container can start during that wipe.
 flock -u 8
-as_claude podman run --rm -it --pull=never --tz=local \
+as_claude podman run --rm -it --init --pull=never --tz=local \
   --network "$NET" \
   "${term_env[@]}" \
   -e HTTPS_PROXY="http://$PROXY_IP:8888" -e HTTP_PROXY="http://$PROXY_IP:8888" \
@@ -1667,4 +1842,5 @@ as_claude podman run --rm -it --pull=never --tz=local \
   -v "$session_dir/CLAUDE.md:/etc/claude-code/CLAUDE.md:ro,nosuid,nodev,noexec" \
   -w /work \
   -v claude-box-home:/home/box \
-  "$image_id" /usr/local/bin/claude
+  "$image_id" /usr/local/bin/claude && session_rc=0 || session_rc=$?
+exit "$session_rc"
