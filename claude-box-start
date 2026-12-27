@@ -287,7 +287,7 @@ project_image_entry() {
                "paste into bash (or zsh) – not fish or sh" \
                "if it is there (e.g. restored with another mode) – inspect first: ls -ld -- $PROJECT_MANIFESTS $mf" \
                "if either is a symlink or not root's: move it aside – nothing is deleted, the folder keeps every other project's record:" \
-               "  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
+               "  d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\" && echo \"moved to: \$d\"   then: sudo claude-box-setup --plugins-only (it writes the folder and the records anew);" \
                "else run (it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails;" \
                "then it lists the current state):" \
                "[ -d $PROJECT_MANIFESTS ] && [ ! -L $PROJECT_MANIFESTS ] && [ \"\$(stat -c %u -- $PROJECT_MANIFESTS)\" = 0 ] && sudo chmod 755 $PROJECT_MANIFESTS && sudo chown -h root:root $PROJECT_MANIFESTS && [ -f $mf ] && [ ! -L $mf ] && [ \"\$(stat -c %u:%h -- $mf)\" = 0:1 ] && sudo chown -h root:root $mf && sudo chmod 644 $mf || echo 'not (fully) changed – the current state:'; ls -ld -- $PROJECT_MANIFESTS $mf"
@@ -356,7 +356,7 @@ project_image_entry() {
         #   Without a recorded sha256 there is nothing to check against: no install line at all.
         #   The sha256 is checked on the copy root installs, not on the source (G5 D-opus.6, a
         #   confirmed defect: checking plugins/$p.plugin and then installing it by path read it twice,
-        #   and a writer of the cwd could swap it in between): root copies the source ONCE into a
+        #   and a writer of the cwd could swap it in between): the source is read ONCE into a
         #   fresh root-owned temp file in /root (sudo mktemp: mode 600, random name; /root is root's
         #   alone, so nobody else can change or swap the copy), hashes THAT copy, and only on a match
         #   renames it into the plugin folder (mv -T: never into a folder or a symlinked one at that
@@ -371,9 +371,13 @@ project_image_entry() {
         #   Measured on Ubuntu (D-183, team/host/2026-12-26-ubuntu-A-rt12.txt): /root and /etc on the
         #   same ext4 LV (no cross-filesystem mv there); a cross-filesystem mv -T (/root -> tmpfs)
         #   works. CachyOS (btrfs subvolumes) not measured.
-        #   The copy itself (G5-RT2 D-opus.10, BO-9): root reads the source only if it is a regular
-        #   file and not a symlink ([ -f ] && [ ! -L ] in root's sh), with a time limit, and at most
-        #   1 MiB (head -c 1048576): the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
+        #   The copy itself (G5-RT2 D-opus.10, BO-9; G6 Bishop B.1, BO-12): YOUR shell reads the
+        #   source – only if it is a regular file and not a symlink ([ -f ] && [ ! -L ]), with a
+        #   time limit, at most 1 MiB (head -c 1048576) – and pipes it to 'sudo sh -c cat >"$t"':
+        #   root only writes its own temp file and never opens a path in a folder you (or the
+        #   sandbox, in a wrong folder) control, so a swapped symlink cannot make ROOT read
+        #   anything (before BO-12 root's sh ran the test and head on the path itself). NOT
+        #   host-measured (H5): this pipe form under sudo-rs and in zsh. The size cap: the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
         #   BO-9), so 1 MiB is ~20x the largest, and a larger source gives a truncated copy, which
         #   then fails the sha256. A symlink to /dev/zero or a FIFO in the cwd therefore fails
         #   before anything is read; one swapped in between the test and head (a racing writer of
@@ -384,7 +388,7 @@ project_image_entry() {
         #   'sudo sh -c' so ROOT's sh expands the glob (BO-10 F.1: your shell cannot list /root, so
         #   'sudo ls -l /root/…*' got the literal name in bash – "No such file", rm -f removed
         #   nothing – and stopped with "no matches found" in zsh).
-        #   ASSUMPTION: sh, test, head -c, timeout and chmod as root behave as POSIX/GNU on the hosts
+        #   ASSUMPTION: test, head -c and timeout as you, sh, cat and chmod as root behave as POSIX/GNU on the hosts
         #   (box: GNU 9.7, measured by the mock only; on Ubuntu root's chmod is uutils 0.10.0, head and
         #   timeout not recorded – this copy form is NOT host-measured; a failure is fail-closed:
         #   "not installed").
@@ -396,10 +400,11 @@ project_image_entry() {
         if [[ -n ${rsha[i]-} ]]; then
           reinst=("Removed by mistake: reinstall the same version from your REVIEWED copy – in its folder $REVIEWED_ROOT/<repo>" \
                   "(<repo> = your repo's folder there; never in $WORK_ROOT/…, which the sandbox can write), run – it creates the folder" \
-                  "if missing, checks and fixes the folder, copies the file into a root-only temp file in /root, and moves that copy into" \
+                  "if missing, checks and fixes the folder, YOUR shell reads the file and root writes it into a root-only temp file in" \
+                  "/root (root never opens your path), and moves that copy into" \
                   "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
                   "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" \
-                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && timeout 10 head -c 1048576 \"\$1\" >\"\$2\" && chmod 644 \"\$2\"' sh plugins/$p.plugin \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
+                  "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { [ -f plugins/$p.plugin ] && [ ! -L plugins/$p.plugin ] && timeout 10 head -c 1048576 -- plugins/$p.plugin | sudo sh -c 'cat >\"\$1\" && chmod 644 \"\$1\"' sh \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
                   "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
@@ -416,7 +421,7 @@ project_image_entry() {
               "paste into bash (or zsh) – not fish or sh" \
               "Unreadable / wrong mode – inspect first: ls -ld -- $PLUGIN_DIR $pf" \
               "if either is a symlink or not root's: move it aside – nothing is deleted (the folder: every plugin file in it then needs" \
-              "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\"   then reinstall (see 'Removed by mistake'" \
+              "reinstalling): d=\$(sudo mktemp -d /root/claude-box-aside.XXXXXX) && sudo mv -- <it> \"\$d/\" && echo \"moved to: \$d\"   then reinstall (see 'Removed by mistake'" \
               "below – it creates a missing folder); else run" \
               "(it checks the folder, fixes it, then checks the file and fixes it; it stops at the first check that fails; then it lists the current state):" \
               "[ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && [ -f $pf ] && [ ! -L $pf ] && [ \"\$(stat -c %u:%h -- $pf)\" = 0:1 ] && sudo chown -h root:root $pf && sudo chmod 644 $pf || echo 'not (fully) changed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \

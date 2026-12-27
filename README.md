@@ -313,17 +313,22 @@ under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never 
 everyone, writable by root alone; run by root, this is the same as the
 `sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). **Reinstalling** a file a project's image was built from (it was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
-in the same reviewed folder, root copies the file once into a root-only temp file, checks the
+in the same reviewed folder, your shell reads the file once and root writes it into a root-only
+temp file (root never opens your path; G6 Bishop B.1), checks the
 sha256 recorded in `/etc/claude-box/project-manifests/<project>` (`plugin: <name> <version> sha256 <hex>`)
 on **that copy**, and only then moves it into place –
-`t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { sudo sh -c '[ -f "$1" ] && [ ! -L "$1" ] && timeout 10 head -c 1048576 "$1" >"$2" && chmod 644 "$2"' sh plugins/<name>.plugin "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
-Root copies only a regular file that is not a symlink, at most 1 MiB (plugin files are KB-sized;
+`t=$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { [ -f plugins/<name>.plugin ] && [ ! -L plugins/<name>.plugin ] && timeout 10 head -c 1048576 -- plugins/<name>.plugin | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$t" && echo "<hex>  $t" | sudo sha256sum -c - && sudo mv -f -T -- "$t" /etc/claude-box/plugins/<name>.plugin || { sudo rm -f -- "$t"; false; }; }`.
+(This pipe form is NOT host-measured yet – H5: sudo-rs, bash and zsh.) Only a regular file that is
+not a symlink is read, at most 1 MiB (plugin files are KB-sized;
 a larger one is cut and then fails the sha256), within 10 s: a `plugins/<name>.plugin` that is a
 symlink to `/dev/zero` or a FIFO fails at once instead of filling `/` as root or hanging (G5-RT2
 D-opus.10). If the line is interrupted (Ctrl-C at a sudo prompt), a root-only copy may be left
 in `/root`: `sudo sh -c 'ls -l /root/claude-box-reinstall.*'`, remove with
 `sudo sh -c 'rm -f /root/claude-box-reinstall.*'` (start prints this too; the quotes let root's
-shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/…*` removes nothing). Start's abort texts mark their printed lines with
+shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/…*` removes nothing).
+Start's move-aside lines (a plugin file, its folder or a build record that is a symlink or not
+root's) print `moved to: <folder>`; to find such folders later:
+`sudo sh -c 'ls -la /root/claude-box-aside.*'` (nothing is deleted there automatically). Start's abort texts mark their printed lines with
 `paste into bash (or zsh) – not fish or sh`, as `claude-box-review` does (D-opus.11; fish 4.2.1
 refuses the `x=$(…)` lines, zsh 5.9 runs them – measured on Ubuntu, D-183).
 Checking the source first and then installing it by path would read it twice – a writer of the
