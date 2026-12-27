@@ -74,6 +74,8 @@ on_sig() {        # hangup, Ctrl-C, TERM, or a dead output pipe: restore first, 
   echo "$m" 2>/dev/null
   exit "$2"
 }
+# ASSUMPTION: on a closed terminal this root bash gets HUP (relayed by sudo) or SIGPIPE on its next write;
+# either way on_sig restores. Not verified with the host's sudo-rs; the dry run sent HUP to the whole group.
 trap 'on_sig HUP 129' HUP; trap 'on_sig INT 130' INT; trap 'on_sig TERM 143' TERM; trap 'on_sig PIPE 141' PIPE
 
 broken=1

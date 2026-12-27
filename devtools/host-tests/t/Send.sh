@@ -43,6 +43,7 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
      [ "$(listing "$src")" = "$(listing "$part")" ]; then
     if [ -e "$dst" ] || [ -L "$dst" ]; then
       echo "FAIL $dst appeared during the copy; the copy stays as $part"; fail "race-$n"
+    # ASSUMPTION: the host's mv (GNU 9.7 on the Ubuntu host) honours -n with -T; checked after the rename anyway
     elif mv -n -T -- "$part" "$dst" && [ ! -e "$part" ] && [ -d "$dst" ]; then
       echo "sent: $dst"
     else

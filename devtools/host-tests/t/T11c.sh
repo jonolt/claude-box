@@ -60,6 +60,8 @@ check)
     # claude-box-setup fb36913: line 1 is printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' (line 1404),
     # the last line printf '%s claude-box-setup end, %s s, %s\n' with 'done' or 'ABORT <rc>' and an optional
     # ' – INCOMPLETE: <why>' (lines 1457-1459); a hangup is 'exit 130' (on_signal, lines 105-106).
+    # ASSUMPTION: the host's date -Iseconds prints 2026-12-27T10:00:00+01:00 like GNU date (uutils not checked).
+    # ASSUMPTION: a hangup ends setup with ABORT 130; another ABORT rc is only noted (still PASS), 'done' is FAIL.
     dt='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([+-][0-9]{2}:[0-9]{2}|Z)'
     [[ $first =~ ^$dt\ claude-box-setup\ start,\ sha256\ [0-9a-f]{64}\ \(.*\),\ options:.*--base-only ]] || fail first-line-not-this-run
     if [[ $last =~ ^$dt\ claude-box-setup\ end,\ [0-9]+\ s,\ ABORT\ ([0-9]+)( –\ INCOMPLETE:\ .*)?$ ]]; then
