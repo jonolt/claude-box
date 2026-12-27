@@ -118,10 +118,12 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   send. `tee wait rc=127` = bash cannot tell (setup then reports INCOMPLETE). `FAIL writes-outside`: the
   `changed outside: new|removed|changed: <path>` lines (all in `outside-changes.txt`) name what changed
   outside the desktop places during the run – a suite, or another program; send, the team decides which.
-  `FAIL find-<place>-<before|after>`: find failed (its errors: `find-errors.txt`; e.g. a folder in ~ you
+  `FAIL find-<place>-<before|after>`: find failed (its errors: `local-only/find-errors.txt`; e.g. a folder in ~ you
   cannot read, or a find without `-printf`). `FAIL listing-empty-…`: the ~ listing has no line.
 - **What the writes-outside check covers, and what not:** a before/after listing (files: type, size, mtime,
-  owner uid, name; folders: type, mtime, owner uid, name; `before-*.txt`, `after-*.txt` in the results folder)
+  owner uid, name; folders: type, mtime, owner uid, name; `local-only/before-*.txt`, `local-only/after-*.txt` in
+  the results folder: they name everything in your home to depth 2, so they stay on the host – Send never copies
+  `local-only/`)
   of ~ (depth 2, without this results folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1,
   without the scratch). Not seen: a change deeper than that depth that adds, removes or renames nothing at the
   listed depth – e.g. a file at ~/a/b/c edited in place. Desktop noise is noted, not failed (`note: changed
@@ -138,8 +140,10 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   fb36913 uses such a name). Anything else new, removed or changed – in /tmp, /var/tmp, /dev/shm anything else
   owned by you – = FAIL writes-outside (e.g. another program of yours that adds files in /tmp or /dev/shm during
   the run: close it).
-- **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite, the listings,
-  `find-errors.txt`, `outside-notes.txt` / `outside-changes.txt` if any); on FAIL also `/tmp/ht-T7.XXXXXX`
+- **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite, `outside-notes.txt` /
+  `outside-changes.txt` if any – these are what Send sends –, and `local-only/` with the listings and
+  `find-errors.txt`, which Send does not send; look into them on the host, or paste a part yourself if the team
+  asks); on FAIL also `/tmp/ht-T7.XXXXXX`
   (an extracted copy of fb36913 and one HOME and TMPDIR per suite).
 
 ## T8 Printed recovery lines: parse only – never run – and the copy pipe
@@ -340,7 +344,8 @@ their sha256), user claude, sudo.
   found its record incomplete), or whose last line starts `RESULT:` but is not one of the full forms `RESULT:
   PASS`, `RESULT: FAIL (…)`, `RESULT: MANUAL (result in <file>)` or has no newline at its end (e.g. a truncated
   `RESULT: FAI` on a full disk), gives `not valid, skipped: <name>`; so does a T11c start.txt ending in
-  `INVALID: …`. Each new folder is copied into
+  `INVALID: …`. A folder's `local-only/` subfolder (T7's listings of your home, /tmp, …) is never copied; the
+  file list and the folder sha256 skip it too. Each new folder is copied into
   `.partial-<name>`, given `setfacl -R -m u:claude:rX`, compared (file list, sizes, and the folder sha256 of the
   copy against the source's) and only then renamed to `<name>`.
 - **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …, the same

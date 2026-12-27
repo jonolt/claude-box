@@ -252,11 +252,14 @@ ht_begin() {
   echo "bash: $BASH_VERSION"
 }
 
-# ht_folder_sha DIR – sha256 of the sorted sha256sum lines of every file below DIR (RESULTS.md
-# "folder sha256"); the same as: cd DIR && find . -type f -exec sha256sum -- {} + | LC_ALL=C sort | sha256sum
+# ht_folder_sha DIR – sha256 of the sorted sha256sum lines of every file below DIR except DIR/local-only/ (RESULTS.md
+# "folder sha256": over what Send sends; HT-F5 B4); the same as:
+#   cd DIR && find . -path ./local-only -prune -o -type f -exec sha256sum -- {} + | LC_ALL=C sort | sha256sum
+# HT_LOCAL: a results folder's subfolder that stays on the host – Send never copies it (T7's listings of your home)
+HT_LOCAL=local-only
 ht_folder_sha() {
   local l
-  l=$(set -o pipefail; cd -- "${1:?}" && find . -type f -exec sha256sum -- {} + | LC_ALL=C sort) ||
+  l=$(set -o pipefail; cd -- "${1:?}" && find . -path "./$HT_LOCAL" -prune -o -type f -exec sha256sum -- {} + | LC_ALL=C sort) ||
     { echo "unknown (a file could not be read)"; return 1; }
   printf '%s\n' "$l" | sha256sum | cut -c1-64
 }

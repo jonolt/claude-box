@@ -69,9 +69,10 @@ HT_ANY_HEAD=1      # Send runs no test code from the tree; run it BEFORE the swi
 ht_tree
 ht_begin Send
 
-# listing DIR – type, size (files only) and relative name of everything below DIR, sorted
+# listing DIR – type, size (files only) and relative name of everything below DIR except DIR/local-only (lib.sh
+# HT_LOCAL: never sent; HT-F5 B4), sorted
 listing() {
-  ( cd -- "${1:?}" && find . -mindepth 1 -exec stat -c '%F|%s|%n' -- {} + ) |
+  ( cd -- "${1:?}" && find . -mindepth 1 -path "./$HT_LOCAL" -prune -o -exec stat -c '%F|%s|%n' -- {} + ) |
     sed 's/^directory|[0-9]*|/directory||/' | LC_ALL=C sort
 }
 
@@ -162,6 +163,12 @@ finished() {
   return 0
 }
 
+# copy_sent SRC DST – copy every top-level entry of SRC into DST except SRC/local-only (HT_LOCAL: T7's listings of
+# your home, /tmp, … stay on the host; HT-F5 B4). The folder sha256 and listing() skip it the same way.
+copy_sent() {
+  ( shopt -s nullglob dotglob; cd -- "${1:?}" || exit 1
+    for e in *; do [ "$e" = "$HT_LOCAL" ] && continue; cp -R -- "$e" "${2:?}/" || exit 1; done )
+}
 # send_one SRC NAME – copy SRC into <inbox>/.partial-NAME, compare, rename to <inbox>/NAME; never
 # overwrites or removes anything in the inbox
 send_one() {
@@ -192,7 +199,7 @@ send_one() {
   if ! mkdir -- "$part"; then
     echo "FAIL mkdir $part (not created by this run; nothing changed)"; fail "mkdir-$n"; return 1
   fi
-  if cp -R -- "$src/." "$part/" && setfacl -R -m u:claude:rX -- "$part" &&
+  if copy_sent "$src" "$part" && setfacl -R -m u:claude:rX -- "$part" &&
      [ "$(listing "$src")" = "$(listing "$part")" ] && [ "$(ht_folder_sha "$part")" = "$fs" ]; then
     if [ -e "$dst" ] || [ -L "$dst" ]; then
       echo "FAIL $dst appeared during the copy; the copy stays as $part"; fail "race-$n"

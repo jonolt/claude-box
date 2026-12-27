@@ -9,8 +9,9 @@ travel with regular branches.
   (lines/ sha256 as in T8.sh) and the start rev it mirrors; T11a: the installed setup/start (their sha256 as
   T11a prints them); T11b: the setup sha256 on its `setup: <path> sha256 <hash>` line (the file both root runs
   used); T11c: setup's own sha256 in the first line of its run log; all others: `host`.
-- **folder sha256:** over every file in the results folder: `cd <folder> && find . -type f -exec sha256sum --
-  {} + | LC_ALL=C sort | sha256sum`. The value recorded is the one **Send prints** (`sent:` / `already in the
+- **folder sha256:** over every file in the results folder that Send sends, i.e. all but the `local-only/`
+  subfolder (T7's listings of the user's home, /tmp, …, which stay on the host): `cd <folder> && find . -path
+  ./local-only -prune -o -type f -exec sha256sum -- {} + | LC_ALL=C sort | sha256sum`. The value recorded is the one **Send prints** (`sent:` / `already in the
   inbox:`), which is also the inbox copy's; the script's own last line can be older (T9/T10 notes, T11c check
   folders are added later).
 - **result:** from the RESULT line of result.txt; for T11c the row lists the result of EVERY `check-<n>`

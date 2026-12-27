@@ -40,19 +40,21 @@ HT_TMPS="$HT_TMP /var/tmp $HT_SHM"
 places=("home 2 ${HOME:?}") tmpl=' '
 for p in $HT_TMPS; do l=$(printf '%s' "${p#/}" | tr / -); places+=("$l 1 $p"); tmpl="$tmpl$l "; done
 [ -n "${XDG_RUNTIME_DIR:-}" ] && places+=("runtime 1 $XDG_RUNTIME_DIR")
-# snap PHASE – for each place: <results>/PHASE-<label>.txt; find's stderr appended to <results>/find-errors.txt;
-# a non-zero find status = FAIL find-<label>-PHASE
+# snap PHASE – for each place: <results>/local-only/PHASE-<label>.txt; find's stderr appended to
+# <results>/local-only/find-errors.txt; a non-zero find status = FAIL find-<label>-PHASE. local-only/ (lib.sh
+# HT_LOCAL) holds every name of your home, /tmp, … – it stays on the host: Send never copies it (HT-F5 B4); Send
+# sends result.txt, the <suite>.out files, outside-changes.txt and outside-notes.txt.
 snap() {
   local pl lab dep pth st
   for pl in "${places[@]}"; do
     lab=${pl%% *}; dep=${pl#* }; pth=${dep#* }; dep=${dep%% *}
     if [ ! -d "$pth" ] || [ -L "$pth" ]; then echo "not listed ($1): $pth (not a folder)"; continue; fi
     find "$pth" -mindepth 1 -maxdepth "$dep" \( -path "${o:?}" -o -path "${s:?}" \) -prune -o \
-      \( -type d -printf 'd - %T@ %U %p\n' \) -o -printf '%y %s %T@ %U %p\n' 2>> "${o:?}/find-errors.txt" |
-      LC_ALL=C sort > "${o:?}/$1-$lab.txt"
+      \( -type d -printf 'd - %T@ %U %p\n' \) -o -printf '%y %s %T@ %U %p\n' 2>> "${L:?}/find-errors.txt" |
+      LC_ALL=C sort > "${L:?}/$1-$lab.txt"
     st=${PIPESTATUS[0]}
     if [ "$st" != 0 ]; then
-      echo "find status $st for $pth ($1; all find errors: find-errors.txt, its last lines:)"; tail -n 3 -- "${o:?}/find-errors.txt"
+      echo "find status $st for $pth ($1; all find errors: $HT_LOCAL/find-errors.txt, its last lines:)"; tail -n 3 -- "${L:?}/find-errors.txt"
       fail "find-$lab-$1"
     fi
   done
@@ -121,9 +123,9 @@ one() {
 compare() {
   local lab=$1 ty sz mt u p k nb=0
   local -A B=() A=()
-  [ -f "${o:?}/before-$lab.txt" ] && [ -f "${o:?}/after-$lab.txt" ] || return 0
-  while read -r ty sz mt u p; do B[$p]="$ty $sz $mt $u"; done < "${o:?}/before-$lab.txt"
-  while read -r ty sz mt u p; do A[$p]="$ty $sz $mt $u"; done < "${o:?}/after-$lab.txt"
+  [ -f "${L:?}/before-$lab.txt" ] && [ -f "${L:?}/after-$lab.txt" ] || return 0
+  while read -r ty sz mt u p; do B[$p]="$ty $sz $mt $u"; done < "${L:?}/before-$lab.txt"
+  while read -r ty sz mt u p; do A[$p]="$ty $sz $mt $u"; done < "${L:?}/after-$lab.txt"
   for k in "${!B[@]}"; do
     if [ -z "${A[$k]+x}" ]; then one "$lab" "$k" removed "${B[$k]}" ''
     elif [ "${A[$k]}" != "${B[$k]}" ]; then one "$lab" "$k" changed "${B[$k]}" "${A[$k]}"; fi
@@ -131,12 +133,16 @@ compare() {
   for k in "${!A[@]}"; do [ -n "${B[$k]+x}" ] || one "$lab" "$k" new '' "${A[$k]}"; done
   return "$nb"
 }
-if ht_scratch; then
+L=${o:?}/$HT_LOCAL
+if ! mkdir -m 700 -- "$L"; then
+  fail local-only-folder
+elif ht_scratch; then
+  echo "listings (stay on the host, Send does not copy them): $L"
   s=$HT_SCRATCH; snap before
   for pl in "${places[@]}"; do
-    lab=${pl%% *}; [ -f "${o:?}/before-$lab.txt" ] && echo "listed before: $(wc -l < "${o:?}/before-$lab.txt") entries in ${pl#* * }"
+    lab=${pl%% *}; [ -f "${L:?}/before-$lab.txt" ] && echo "listed before: $(wc -l < "${L:?}/before-$lab.txt") entries in ${pl#* * }"
   done
-  [ -s "${o:?}/before-home.txt" ] || fail listing-empty-before
+  [ -s "${L:?}/before-home.txt" ] || fail listing-empty-before
   mkdir -- "${s:?}/tree" || fail tree-folder
   ht_git archive "$want" | tar -x -C "${s:?}/tree"
   ps="${PIPESTATUS[0]} ${PIPESTATUS[1]}"; echo "archive|tar status: $ps"
@@ -178,7 +184,7 @@ if ht_scratch; then
   tr=$(bash -c 'exec > >(tee -p -a "$1"); : < <(true); : < <(true); echo x; exec >&2; sleep 0.3; wait $!; echo $?' _ "${s:?}/tee.out" 2>&1 | tail -1)
   echo "tee wait rc=$tr"; [ "$tr" = 0 ] || fail tee-wait
   snap after
-  [ -s "${o:?}/after-home.txt" ] || fail listing-empty-after
+  [ -s "${L:?}/after-home.txt" ] || fail listing-empty-after
   wo=
   for pl in "${places[@]}"; do compare "${pl%% *}" || wo="$wo ${pl%% *}"; done
   if [ -s "${o:?}/outside-notes.txt" ]; then
@@ -186,7 +192,7 @@ if ht_scratch; then
     LC_ALL=C sort -- "${o:?}/outside-notes.txt" | head -5
   fi
   if [ -n "$wo" ]; then
-    echo "changed outside (in:$wo; all lines in outside-changes.txt, full listings before-*.txt / after-*.txt):"
+    echo "changed outside (in:$wo; all lines in outside-changes.txt, full listings $HT_LOCAL/before-*.txt / after-*.txt):"
     LC_ALL=C sort -- "${o:?}/outside-changes.txt" | head -20
     fail writes-outside
   fi

@@ -49,7 +49,8 @@ and creates nothing. Context needs: run as yourself (not root), from the reviewe
 again (`FAIL tree-changed` / `tree-switched`); a script never writes into the tree. Each run writes a NEW folder
 `~/host-results/<Tn>-<date>.XXXXXX`; `result.txt` starts with the folder and the HEAD, records the script and
 lib.sh sha256, date, tree, detached, git status, bash version, and ends with exactly one `RESULT: PASS` or
-`RESULT: FAIL (<steps>)` line. Nothing that existed before is written to. Each folder a test creates elsewhere
+`RESULT: FAIL (<steps>)` line. Files that name what is in your home (T7's listings) go into its `local-only/`
+subfolder: Send never copies it, and the folder sha256 skips it. Nothing that existed before is written to. Each folder a test creates elsewhere
 is removed with one guarded `rm -rf` (T6 also removes its one per-run image tag), only when every step passed
 and result.txt was read back complete; otherwise a `left for you: <folder> (remove: <command>)` line names it.
 If tee failed or result.txt does not end with the printed RESULT line (full disk), the terminal shows
