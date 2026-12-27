@@ -282,8 +282,12 @@ their sha256), user claude, sudo.
 ### T11c Closing the terminal during a base build
 - **Checks:** a setup run cut off by a closed terminal ends its run log with setup's end line (`<time>
   claude-box-setup end, <n> s, ABORT <rc>`, optionally `– INCOMPLETE: …`; setup fb36913 lines 1457-1459;
-  a hangup exits 130, lines 105-106) and leaves no `:new`/`-new-` build images.
-- **Needs:** sudo; user claude; installed setup; podman as claude; other users' processes visible (/proc
+  a hangup exits 130, lines 105-106) after the build had started (setup's line `  ✓ image
+  localhost/claude-box-proxy:new built (base …)`, line 2923, comes before the interrupt; setup prints no line of
+  its own when the base build starts, line 2934), and leaves no `:new`/`-new-` build images and no new container
+  (`podman ps -a --external`, incl. buildah's working containers) or dangling image (as claude, compared with
+  the lists start recorded).
+- **Needs:** sudo; user claude; installed setup; podman as claude (start and check); other users' processes visible (/proc
   without hidepid: else `cannot see other users' processes (/proc hidepid?) – cannot tell whether
   claude-box-setup is running`, `needs: see-other-users-processes(…)`). "claude-box-setup is running" = a
   process (read from /proc/<pid>/cmdline, split on NUL) whose argv[0] is bash, sh, sudo or claude-box-setup and
@@ -303,7 +307,8 @@ their sha256), user claude, sudo.
   new subfolder `<folder>/check-1`, `check-2`, …; start's files are only read. After a `RESULT: PASS` or a FAIL
   with any other reason (a result of the cut-off run: `setup-still-running-after-300s`, `no-new-run-log`,
   `more-than-one-new-run-log`, `first-line-not-this-run`, `abort-<rc>-hangup-not-seen`,
-  `run-not-cut-off-ended-done`, `last-line-not-an-end-line`, `new-images-left`, or a reason not listed here)
+  `run-not-cut-off-ended-done`, `last-line-not-an-end-line`, `new-images-left`, `no-build-start-before-interrupt`,
+  `new-containers-left`, `new-dangling-images-left`, or a reason not listed here)
   check refuses: `check-<n> FAILed (<reason>): that is the result of this run; run start again for a new run`
   (`needs: no-earlier-result(…)`), so a re-check cannot turn a real FAIL into a PASS. The same holds for any
   attempt that had printed a complete `FAIL <reason>` line with a result reason, whatever follows it (D-234):
@@ -312,19 +317,25 @@ their sha256), user claude, sudo.
   `check-<n> FAILed (<reason>; no complete RESULT line at the end: INVALID or cut off after it)`. A
   `check-<n>/result.txt` that cannot be read refuses too (`check-<n> unreadable: … cannot be read`, `needs:
   readable-earlier-attempt(…)`): make it readable, then check again.
-- **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
+- **Expect:** start: `podman before: <n> containers (ps -a --external), <n> dangling images`. Check: `new run logs: 1
+  setup-….log`, its first line with `options: --base-only`, `build start: line <n> ('✓ image
+  localhost/claude-box-proxy:new built', before line <m> …)`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
-  `new images: none`, `RESULT: PASS`. PASS needs ABORT 130, or another ABORT rc together with a `✗ interrupted`
-  line in the log (setup's hangup handler, lines 105-106).
+  `new images: none`, `new containers: none`, `new dangling images: none`, `RESULT: PASS`. PASS needs ABORT 130,
+  or another ABORT rc together with a `✗ interrupted` line in the log (setup's hangup handler, lines 105-106), and
+  the build-start line before the first `✗ interrupted` line (without one: before the end line).
 - **If not:** `FAIL no-new-run-log` / `more-than-one-new-run-log`, `last-line-not-an-end-line` (the lines after
   the last end line are printed), `run-not-cut-off-ended-done` (the window was closed too late),
   `abort-<rc>-hangup-not-seen` (the end line is there, but the run was not shown to be ended by the hangup: it
   may have aborted by itself before the window was closed), `setup-still-running-after-300s`, `podman-query`,
-  `new-images-left` (do not remove them by hand before the team has looked). Send. A harness FAIL (`list-logs`,
+  `new-images-left`, `new-containers-left`, `new-dangling-images-left` (the lists are printed; do not remove them
+  by hand before the team has looked), `no-build-start-before-interrupt` (the window was closed before the base
+  build: during steps 1–6 or the proxy build, or Ctrl-C early – run start again and close it later). Send. A harness FAIL (`list-logs`,
   `read-log`, `podman-query`, `podman-no-images`, `tree-…`, `git-status-end`): fix it, run check again.
-- **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, one `check-<n>/result.txt` per
-  check attempt) and setup's run log. Send sends the folder once the newest `check-<n>/result.txt` ends with
+- **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, `podman-before/ctrs.txt` and
+  `dangling.txt`, one `check-<n>/` per check attempt with `result.txt`, `ctrs.txt`, `dangling.txt`) and setup's
+  run log. Send sends the folder once the newest `check-<n>/result.txt` ends with
   its RESULT line; a later check attempt makes the inbox copy differ (Send then prints its two choices). The
   RESULTS.md row lists the result of every `check-<n>`.
 

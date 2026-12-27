@@ -10,6 +10,20 @@
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 LOGD=/var/log/claude-box
+# pq ARGS… – podman as claude (claude cannot enter your home: cd / first), stdin /dev/null
+pq() { ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman "$@" ) </dev/null; }
+# podman_state DIR – what a cut-off build can leave besides :new names (HT-F5 B7): every container incl. buildah's
+# working containers (podman ps -a --external, the form setup uses, fb36913 line 2018) and the dangling images,
+# as claude, one "<ID> <name>" / "<ID>" line each, sorted, into DIR/ctrs.txt and DIR/dangling.txt
+podman_state() {
+  pq ps -a --external --no-trunc --format '{{.ID}} {{.Names}}' > "${1:?}/ctrs.txt.u" &&
+    LC_ALL=C sort -u -- "${1:?}/ctrs.txt.u" > "${1:?}/ctrs.txt" &&
+    pq images --filter dangling=true --no-trunc --format '{{.ID}}' > "${1:?}/dangling.txt.u" &&
+    LC_ALL=C sort -u -- "${1:?}/dangling.txt.u" > "${1:?}/dangling.txt"
+  local r=$?
+  rm -f -- "${1:?}/ctrs.txt.u" "${1:?}/dangling.txt.u"
+  return "$r"
+}
 
 # setup_procs – claude-box-setup processes still running: argv[0] basename bash, sh, sudo or claude-box-setup and
 # an argv element with basename claude-box-setup (lib.sh ht_procs setup: /proc/<pid>/cmdline split on NUL, not
@@ -26,7 +40,8 @@ procs_seen() {
 #   list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end, and needs.
 # Result (the outcome of the cut-off run; check refuses a new attempt, run start again for a new run):
 #   setup-still-running-after-300s no-new-run-log more-than-one-new-run-log first-line-not-this-run
-#   abort-<rc>-hangup-not-seen run-not-cut-off-ended-done last-line-not-an-end-line new-images-left,
+#   abort-<rc>-hangup-not-seen run-not-cut-off-ended-done last-line-not-an-end-line new-images-left
+#   no-build-start-before-interrupt new-containers-left new-dangling-images-left (HT-F5 B7),
 #   and ANY other reason not in the harness list (unknown = result).
 check_harness=' list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end '
 # earlier_result FOLDER – prints "check-<n> FAILed (<reasons>…)" / "check-<n> PASSed" for the first earlier attempt
@@ -80,32 +95,36 @@ case ${1:-} in
 start)
   HT_NO_BACK=start  # a passed start's last line: do NOT switch the reviewed copy until 'check' has run;
                     # a failed start (needs or RESULT: FAIL): 'run start again' and the normal switch-back line
-  need_cmd sudo
+  need_cmd sudo sort
   procs_seen
+  u=$(id -u claude 2>/dev/null) || { u=; need_add user-claude; }
+  if [ -z "$need" ]; then pq --version >/dev/null 2>&1 || need_add podman-as-claude; fi
   ht_tree
   HT_RESULT_FILE=start.txt ht_begin T11c
   p=$(setup_procs); [ -z "$p" ] || { echo "$p"; fail setup-already-running; }
   # the run logs that exist now (names only); 'check' looks for the one new name
   sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD" > "${o:?}/logs-before.txt" || fail list-logs
   echo "run logs before: $(wc -l < "${o:?}/logs-before.txt")"
+  # the containers and dangling images that exist now (as claude); check lists the new ones (HT-F5 B7)
+  mkdir -- "${o:?}/podman-before" && podman_state "${o:?}/podman-before" || fail podman-query
+  echo "podman before: $(grep -c "" "${o:?}/podman-before/ctrs.txt" 2>/dev/null) containers (ps -a --external), $(grep -c "" "${o:?}/podman-before/dangling.txt" 2>/dev/null) dangling images"
   echo "next: in a SECOND terminal run 'sudo claude-box-setup --base-only'; once the 'image … built' lines start, close that window;"
   echo "then here: bash $HT_SELF check $o"
   ht_end
   ;;
 check)
   O=${2:-}
-  need_cmd sudo
+  need_cmd sudo sort comm
   procs_seen
   u=$(id -u claude 2>/dev/null) || { u=; need_add user-claude; }
   case $O in
-    "${HOME:?}"/host-results/T11c-*.??????) { [ -d "$O" ] && [ ! -L "$O" ] && [ -f "$O/logs-before.txt" ]; } || need_add "results-folder-of-T11c-start($O)" ;;
+    "${HOME:?}"/host-results/T11c-*.??????) { [ -d "$O" ] && [ ! -L "$O" ] && [ -f "$O/logs-before.txt" ] &&
+                                             [ -f "$O/podman-before/ctrs.txt" ] && [ -f "$O/podman-before/dangling.txt" ]; } ||
+                                           need_add "results-folder-of-T11c-start($O;with-podman-before/:-a-start-of-this-T11c.sh)" ;;
     *) need_add "results-folder-of-T11c-start(give-the-folder-printed-by-start)" ;;
   esac
   [ -f "$O/start.txt" ] && tail -n 1 -- "$O/start.txt" | grep -q '^RESULT: PASS$' || need_add "start-passed(start.txt-of-$O-must-end-with-RESULT:-PASS)"
-  if [ -z "$need" ]; then
-    ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman --version ) >/dev/null 2>&1 ||
-      need_add podman-as-claude
-  fi
+  if [ -z "$need" ]; then pq --version >/dev/null 2>&1 || need_add podman-as-claude; fi
   ht_tree
   # start and check must run the same commit and the same T11c.sh (start.txt lines 2 and 4)
   if [ -z "$need" ]; then
@@ -170,9 +189,23 @@ check)
     # ASSUMPTION: the host's date -Iseconds prints 2026-12-27T10:00:00+01:00 like GNU date (uutils not checked).
     # PASS (D-217): ABORT 130, or another ABORT rc with a '✗ interrupted' line in the log; 'done' or any other
     # end is FAIL. After a hangup the INCOMPLETE suffix is the likely case (tee's copy to the closed terminal fails).
+    # AND (HT-F5 B7) the build had started: setup's proxy line '  ✓ image localhost/claude-box-proxy:new built (base …)'
+    # (fb36913 line 2923, PROXY_IMAGE line 121; the base image's podman build follows it, line 2934) comes before
+    # the first '✗ interrupted' line (or, without one, before the end line). Setup prints no line of its own
+    # when the base build starts. ASSUMPTION: a close after that line falls into the base build (seconds later).
     dt='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([+-][0-9]{2}:[0-9]{2}|Z)'
     endre="^$dt claude-box-setup end, [0-9]+ s, "
     [[ $first =~ ^$dt\ claude-box-setup\ start,\ sha256\ [0-9a-f]{64}\ \(.*\),\ options:.*--base-only ]] || fail first-line-not-this-run
+    bl=$(printf '%s\n' "$lg" | grep -n -m 1 -F '  ✓ image localhost/claude-box-proxy:new built (base ' | cut -d: -f1)
+    il=$(printf '%s\n' "$lg" | grep -n -m 1 -x '✗ interrupted' | cut -d: -f1)
+    [ -n "$il" ] || il=$(printf '%s\n' "$lg" | grep -c '')   # the end line's number (no wc: HT-F3 A)
+    if [ -n "$bl" ] && [ "$bl" -lt "$il" ]; then
+      echo "build start: line $bl ('✓ image localhost/claude-box-proxy:new built', before line $il: the interrupt or the end)"
+    else
+      echo "build start: no '  ✓ image localhost/claude-box-proxy:new built' line before line $il (the interrupt or the end):"
+      echo "  the run was cut off before the base build (steps 1-6, or the proxy build): close the window later next time"
+      fail no-build-start-before-interrupt
+    fi
     if [[ $last =~ ^$dt\ claude-box-setup\ end,\ [0-9]+\ s,\ ABORT\ ([0-9]+)( –\ INCOMPLETE:\ .*)?$ ]]; then
       rc=${BASH_REMATCH[2]}
       echo "end line: ABORT $rc${BASH_REMATCH[3]:+ (with INCOMPLETE – the likely case after a hangup)}"
@@ -214,6 +247,16 @@ check)
   else
     echo "new images: unknown (podman listed no images, or could not be queried)"
     fail podman-no-images
+  fi
+  echo "=== containers (ps -a --external) and dangling images new since start (as claude)"
+  if podman_state "${C:?}"; then
+    nc=$(LC_ALL=C comm -13 -- "${O:?}/podman-before/ctrs.txt" "${C:?}/ctrs.txt")
+    nd=$(LC_ALL=C comm -13 -- "${O:?}/podman-before/dangling.txt" "${C:?}/dangling.txt")
+    echo "new containers: ${nc:-none}"; echo "new dangling images: ${nd:-none}"
+    [ -z "$nc" ] || fail new-containers-left
+    [ -z "$nd" ] || fail new-dangling-images-left
+  else
+    echo "containers / dangling images: could not be queried"; fail podman-query
   fi
   ht_end
   ;;
