@@ -156,7 +156,8 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   line; (4) right away: File -> Save Output As… -> `<folder>/konsole-screen.txt`; (5) yes/no for each Expect
   item into `<folder>/notes.txt` (a new file). `<folder>` = the `results:` folder T9.sh printed. T9.sh ends
   with `RESULT: MANUAL (result in notes.txt)`: the result is your notes.txt, not result.txt. Send skips the
-  folder (`manual notes missing, skipped: …`) until notes.txt exists and is not empty.
+  folder (`manual files missing: <names>, skipped: …`) until both files it asks for, konsole-screen.txt and
+  notes.txt, exist and are not empty.
 - **Expect:** konsole-screen.txt has the BEFORE-SESSION output and the "Session ended" line; the prompt works,
   the mouse prints no escape garbage, the cursor is visible (all noted yes in notes.txt).
 - **If not:** note what failed; `reset` restores the terminal. Send.
@@ -179,7 +180,9 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   Answers into `<folder>/uxterm-check.txt` (a new file). `<folder>` = the `results:` folder T10.sh printed;
   replace `<folder>` with it (pasted literally, the line fails and writes nothing). T10.sh ends with `RESULT:
   MANUAL (result in uxterm-check.txt)`: the result is your uxterm-check.txt, not result.txt. Send skips the
-  folder (`manual notes missing, skipped: …`) until uxterm-check.txt exists and is not empty.
+  folder (`manual files missing: <names>, skipped: …`) until both files it asks for, uxterm-check.txt and
+  start-command.txt, exist and are not empty (if step 7 finds no line, write your start command into
+  start-command.txt by hand).
 - **Expect:** yes for 1-6 in uxterm-check.txt, start-command.txt written.
 - **If not:** note what failed. Send.
 - **Leaves behind:** only the results folder.
@@ -279,8 +282,9 @@ their sha256), user claude, sudo.
   records main's HEAD) – that is fine.
 - **Re-run when:** after tests, to send their folders
 - **Run:** `bash $R/devtools/host-tests/t/Send.sh` – after the tests are finished. T9/T10 folders (`RESULT:
-  MANUAL (result in <notes file>)`) are sent only once their notes file exists and is not empty, else `manual
-  notes missing, skipped: <name>`. Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
+  MANUAL (result in <notes file>)`) are sent only once every file their Run steps ask you to save exists, is a
+  plain file and is not empty – T9: konsole-screen.txt, notes.txt; T10: uxterm-check.txt, start-command.txt –
+  else `manual files missing: <names>, skipped: <name>`. Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
   skipped: <name>`; e.g. T11c between start and check – for T11c the newest `check-<n>/result.txt` counts); a `result.txt` ending in `INVALID: …` (the run itself
   found its record incomplete), or whose last line starts `RESULT:` but is not one of the full forms `RESULT:
   PASS`, `RESULT: FAIL (…)`, `RESULT: MANUAL (result in <file>)` or has no newline at its end (e.g. a truncated

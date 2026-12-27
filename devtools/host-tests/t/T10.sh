@@ -10,5 +10,5 @@ HT_MANUAL=uxterm-check.txt       # RESULT: MANUAL (result in uxterm-check.txt) â
 ht_tree
 ht_begin T10
 echo "save this test's files into: $o"
-echo "the result of T10 is your uxterm-check.txt in that folder (Send skips the folder until it exists and is not empty)"
+echo "the result of T10 is your uxterm-check.txt in that folder (Send skips the folder until uxterm-check.txt and start-command.txt exist and are not empty)"
 ht_end

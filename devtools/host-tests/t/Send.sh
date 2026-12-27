@@ -97,12 +97,21 @@ rstate() {
   esac
   if [[ $l =~ $ht_result_re ]] && [ "$(tail -c 1 -- "$1" | wc -l)" = 1 ]; then echo ok; else echo "bad $l"; fi
 }
+# the files the T9 / T10 Run steps ask you to save into the folder (HOST-TESTS.md T9 steps 4-5, T10 step 7
+# and "Answers into"): each must exist, be a regular file (not a symlink) and not be empty
+manual_files() {
+  case $1 in
+    T9-*) echo "konsole-screen.txt notes.txt" ;;
+    T10-*) echo "uxterm-check.txt start-command.txt" ;;
+  esac
+}
+
 # finished SRC – 0 if SRC is a finished run that may be sent; else prints why it is skipped and returns 1.
 # The record is SRC/result.txt; for T11c the newest SRC/check-<n>/result.txt (check may run more than
 # once), and start.txt must end with its RESULT line too (a failed start with no check: start.txt).
 # A record whose last line is INVALID, or a RESULT line that is not a full form or lacks its newline: "not valid".
 finished() {
-  local src=$1 n=${1##*/} rf=$1/result.txt d k=0 last mf st
+  local src=$1 n=${1##*/} rf=$1/result.txt d k=0 last mf st f miss
   case $n in
     T11c-*)
       st=$(rstate "$src/start.txt")
@@ -125,13 +134,19 @@ finished() {
     invalid*) echo "not valid, skipped: $n (${rf#"$src"/}: ${st#invalid })"; return 1 ;;
     *) echo "not valid, skipped: $n (${rf#"$src"/}: last line '${st#bad }' is not a full RESULT line with its newline)"; return 1 ;;
   esac
-  # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once that notes file exists and is not empty
+  # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once the notes file and every other file the
+  # Run steps ask for (manual_files) exist and are not empty
   case $last in
     'RESULT: MANUAL'*)
       mf=$(printf '%s\n' "$last" | sed -n 's/^RESULT: MANUAL (result in \([A-Za-z0-9._-]*\))$/\1/p')
       if [ -z "$mf" ]; then echo "not valid, skipped: $n (a MANUAL RESULT line without a notes file name)"; return 1; fi
-      if ! { [ -f "$src/$mf" ] && [ ! -L "$src/$mf" ] && [ -s "$src/$mf" ]; }; then
-        echo "manual notes missing, skipped: $n ($mf is missing or empty; write it, then run Send again)"; return 1
+      miss=
+      for f in $(manual_files "$n") "$mf"; do
+        case " $miss " in *" $f "*) continue ;; esac
+        { [ -f "$src/$f" ] && [ ! -L "$src/$f" ] && [ -s "$src/$f" ]; } || miss="$miss $f"
+      done
+      if [ -n "$miss" ]; then
+        echo "manual files missing: ${miss# }, skipped: $n (missing, empty or not a plain file; save them, then run Send again)"; return 1
       fi ;;
   esac
   return 0

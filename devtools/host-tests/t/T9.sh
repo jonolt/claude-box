@@ -10,5 +10,5 @@ HT_MANUAL=notes.txt       # RESULT: MANUAL (result in notes.txt) – Send sends 
 ht_tree
 ht_begin T9
 echo "save this test's files into: $o"
-echo "the result of T9 is your notes.txt in that folder (Send skips the folder until it exists and is not empty)"
+echo "the result of T9 is your notes.txt in that folder (Send skips the folder until konsole-screen.txt and notes.txt exist and are not empty)"
 ht_end
