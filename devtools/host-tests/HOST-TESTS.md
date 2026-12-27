@@ -613,9 +613,9 @@ else
     [ "$ps" = "0 0" ] || fail archive
     L="${s:?}/fx/devtools/host-tests/lines"
     printf '%s\n' \
-      "72d9795a670792d6dc43cffcd592b8b30ac2e6b078a7c181b3ca3993bca9cba3  $L/reinstall.parse-only" \
-      "a0771920a04f17dbe8fcd318f58b021f0b15803fe59a3c90cd170d29a77a8bbd  $L/move-aside.parse-only" \
-      "2a55627ace43ff1a06ea61b78835cf13ae027fdf4a72668331936acc0a3ab948  $L/cleanup.parse-only" |
+      "72d9795a670792d6dc43cffcd592b8b30ac2e6b078a7c181b3ca3993bca9cba3  ${L:?}/reinstall.parse-only" \
+      "a0771920a04f17dbe8fcd318f58b021f0b15803fe59a3c90cd170d29a77a8bbd  ${L:?}/move-aside.parse-only" \
+      "2a55627ace43ff1a06ea61b78835cf13ae027fdf4a72668331936acc0a3ab948  ${L:?}/cleanup.parse-only" |
       sha256sum -c --quiet - && echo "fixture hashes OK" || fail fixture-hashes
 
     echo "=== parse only (-n) – the fixtures are never run"
