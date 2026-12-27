@@ -21,10 +21,14 @@ them only from your REVIEWED copy, after `claude-box-review log`, like any other
 2. `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch --detach <hash>`
 3. `bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/<Tn>.sh` – from any folder, always with `bash`,
    as yourself (not with sudo). Compare the `HEAD:` line it prints first with the hash you noted in step 1.
-   Do not switch the copy while a test runs (a switch is detected: `FAIL tree-switched`).
-4. Back: `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main`
+   Do not switch the copy while a test runs (a switch is detected: `FAIL tree-switched`). Run all the tests
+   you want this way (T11c: start AND check before any switch).
+4. Send the results (`bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/Send.sh`) – any time: Send needs
+   no detached HEAD, so it also runs after step 5.
+5. Back: `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main`
    (`claude-box-review merge` refuses on a detached copy, claude-box-review:317-318). Every script reminds you
-   in its last line (`now switch back: …`).
+   in its last line (`when your tests are done (Send works before or after this): switch back: …`); only
+   T11c start says instead `do NOT switch the reviewed copy until 'check' has run`.
 
 **Short form (recommended):** put these two functions into your OWN `~/.bashrc` (never shipped or sourced from
 the box). The caveats of step 1 apply unchanged:
@@ -32,12 +36,12 @@ the box). The caveats of step 1 apply unchanged:
 cbr-test() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch --detach "$1"; }
 cbr-main() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main; }
 ```
-Then: `cbr-test <full hash from claude-box-review log>`, run the test, `cbr-main`. A planned
+Then: `cbr-test <full hash from claude-box-review log>`, run the tests, (Send any time), `cbr-main`. A planned
 `claude-box-review switch` subcommand (HANDOFF open point 26) will replace them.
 
 **Rules (all scripts, `t/lib.sh`):** needs are checked first; a missing one prints `RESULT: FAIL (needs: …)`
 and creates nothing. Context needs: run as yourself (not root), from the reviewed copy
-`/srv/claude-reviewed/claude-box` (real path), with a detached HEAD (step 2) and a clean tree (`git status
+`/srv/claude-reviewed/claude-box` (real path), with a detached HEAD (step 2; not for Send) and a clean tree (`git status
 --porcelain` empty). At the end the tree's status, its HEAD and the sha256 of the script and lib.sh are checked
 again (`FAIL tree-changed` / `tree-switched`); a script never writes into the tree. Each run writes a NEW folder
 `~/host-results/<Tn>-<date>.XXXXXX`; `result.txt` starts with the folder and the HEAD, records the script and
@@ -47,7 +51,7 @@ is removed with one guarded `rm -rf` (T6 also removes its one per-run image tag)
 and result.txt was read back complete; otherwise a `left for you: <folder> (remove: <command>)` line names it.
 If tee failed or result.txt does not end with the printed RESULT line (full disk), the terminal shows
 `RESULT FILE INCOMPLETE – result.txt is not valid evidence` and the exit status is 1. After the RESULT line the
-terminal (only) shows `removed: …`, `folder sha256: …` (RESULTS.md) and `now switch back: …`. An interrupt
+terminal (only) shows `removed: …`, `folder sha256: …` and the switch-back line. An interrupt
 removes nothing. Send results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
 accepts that one tree; result.txt then says `tree override` and the result does not count.
 

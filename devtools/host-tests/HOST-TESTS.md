@@ -3,7 +3,8 @@ One section per test. **How to run, the rules and the overview table: README.md 
 `Run:` line below is run from your reviewed copy after the switch in README step 2; `$R` stands for
 `/srv/claude-reviewed/claude-box`. Each run prints `results: <folder>` (a new `~/host-results/<Tn>-<date>.XXXXXX`)
 and `HEAD: <hash>` (compare it with the hash from `claude-box-review log`); `result.txt` in it ends with one
-RESULT line; the terminal then shows `folder sha256: …` and `now switch back: …`. Recorded results: RESULTS.md.
+RESULT line; the terminal then shows `folder sha256: …` and `when your tests are done (Send works before or after
+this): switch back: …` (order: run the tests, Send any time, switch back). Recorded results: RESULTS.md.
 
 ## T1 Setup record
 - **Checks:** which host, kernel, shell, terminal and desktop the other results come from; claude's uid; the
@@ -216,8 +217,9 @@ their sha256), user claude, sudo.
 - **Run:** (1) `bash $R/devtools/host-tests/t/T11c.sh start` (records the existing run logs, prints the folder);
   (2) in a SECOND terminal `sudo claude-box-setup --base-only`; once the "image … built" lines start, close
   that window; (3) back in the first: `bash $R/devtools/host-tests/t/T11c.sh check <folder>`. Check waits until
-  no claude-box-setup process is left (at most 300 s). Do not switch the reviewed copy between start and check:
-  check refuses (`needs: same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt.
+  no claude-box-setup process is left (at most 300 s). Do not switch the reviewed copy between start and check
+  (start's last line says so: `do NOT switch the reviewed copy until 'check' has run`): check refuses (`needs:
+  same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
@@ -233,7 +235,8 @@ their sha256), user claude, sudo.
 ## Send results
 - **Checks:** nothing; copies each folder under ~/host-results into /srv/claude-work-inbox under its own name,
   readable for claude. Never overwrites or removes anything in the inbox.
-- **Needs:** /srv/claude-work-inbox writable by you; setfacl.
+- **Needs:** /srv/claude-work-inbox writable by you; setfacl. No detached HEAD: Send runs no test code from the
+  tree, so it works before or after the switch back (`cbr-main`).
 - **Re-run when:** after tests, to send their folders
 - **Run:** `bash $R/devtools/host-tests/t/Send.sh` – only after the tests are finished (T9/T10: after their
   notes files are written). Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,

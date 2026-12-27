@@ -6,7 +6,7 @@
 #
 #   needs    need_cmd / need_add collect what is missing; ht_tree checks the context: not root,
 #            the tree is the reviewed copy /srv/claude-reviewed/claude-box (real path), its HEAD is
-#            detached, `git status --porcelain` is empty. ht_begin then prints
+#            detached (not for Send: HT_ANY_HEAD=1), `git status --porcelain` is empty. ht_begin then prints
 #            "RESULT: FAIL (needs: …)" and exits 1 – before anything is created.
 #   results  ht_begin makes a NEW folder ~/host-results/<test>-<YYYYmmdd-HHMMSS>.XXXXXX (mktemp -d)
 #            and copies everything the script prints into <folder>/result.txt (tee -a).
@@ -21,7 +21,7 @@
 #            sha256 of the script and lib.sh: any change = FAIL tree-changed / tree-switched.
 #   result   ht_end prints exactly one line "RESULT: PASS" or "RESULT: FAIL (<steps>)" (the last line
 #            of result.txt), then checks tee's status and reads result.txt back; on the terminal
-#            only, after it: "removed: <scratch>", "folder sha256: …" and the switch-back line.
+#            only, after it: "removed: <scratch>", "folder sha256: …" and the switch-back line (ht_back).
 #            Exit 0 or 1.
 #   paths    every path built from a variable is written "${VAR:?}/…", so an empty variable stops
 #            the command instead of acting on "/…".
@@ -30,7 +30,10 @@
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 
 HT_WANT_TREE=/srv/claude-reviewed/claude-box
-HT_BACK="now switch back: cbr-main (or: git -C $HT_WANT_TREE -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main)"
+# the last line of a run: the order is run the tests, (Send any time: it needs no detached HEAD), switch back.
+# HT_NO_BACK=1 (T11c start, a needs-FAIL of T11c check) prints HT_NOBACK instead.
+HT_BACK="when your tests are done (Send works before or after this): switch back: cbr-main (or: git -C $HT_WANT_TREE -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main)"
+HT_NOBACK="do NOT switch the reviewed copy until 'check' has run"
 HT_SELF=$(readlink -f -- "$0")
 HT_DIR=$(dirname -- "$HT_SELF")
 HT_LIB=$(readlink -f -- "${BASH_SOURCE[0]}")
@@ -40,6 +43,12 @@ need='' bad=0 failed='' o='' HT_NAME='' HT_TREE='' HT_REAL='' HT_OVERRIDE='' HT_
 HT_ST0='' HT_SCRATCH='' HT_TEE='' HT_RF=''
 
 fail() { bad=1; failed="$failed $1"; echo "FAIL $1"; }
+# ht_back – the last line: HT_NOBACK with HT_NO_BACK=1; nothing to switch back on a branch (only Send runs there)
+ht_back() {
+  if [ -n "${HT_NO_BACK:-}" ]; then echo "$HT_NOBACK"
+  elif [ "$HT_DETACHED" = no ]; then echo "the reviewed copy is on a branch (not detached): nothing to switch back"
+  else echo "$HT_BACK"; fi
+}
 need_add() { need="$need $1"; }
 need_cmd() { local c; for c in "$@"; do command -v -- "$c" >/dev/null 2>&1 || need_add "$c"; done; }
 
@@ -72,7 +81,9 @@ ht_tree() {
   fi
   HT_HEAD=$(ht_git rev-parse --verify -q 'HEAD^{commit}') || { HT_HEAD=''; need_add git-HEAD; return 0; }
   if b=$(ht_git symbolic-ref -q --short HEAD); then
-    HT_DETACHED=no; need_add "detached-HEAD(on-branch-$b,first:cbr-test-<hash-from-claude-box-review-log>)"
+    HT_DETACHED=no
+    # HT_ANY_HEAD=1: Send runs no test code from the tree, so it also runs after the switch back
+    [ -n "${HT_ANY_HEAD:-}" ] || need_add "detached-HEAD(on-branch-$b,first:cbr-test-<hash-from-claude-box-review-log>)"
   else
     HT_DETACHED=yes
   fi
@@ -87,7 +98,7 @@ ht_begin() {
   HT_NAME=${1:?}
   if [ -n "$need" ]; then
     echo "RESULT: FAIL (needs:$need)"
-    if [ "$HT_DETACHED" = yes ] && { [ "$HT_REAL" = "$HT_WANT_TREE" ] || [ -n "$HT_OVERRIDE" ]; }; then echo "$HT_BACK"; fi
+    if [ "$HT_DETACHED" = yes ] && { [ "$HT_REAL" = "$HT_WANT_TREE" ] || [ -n "$HT_OVERRIDE" ]; }; then ht_back; fi
     exit 1
   fi
   if [ -n "${2:-}" ]; then
@@ -157,7 +168,7 @@ ht_end() {
     fi
     [ -n "$rm_s" ] || echo "left for you: $HT_SCRATCH (remove: rm -rf -- '$HT_SCRATCH')"
   fi
-  echo "$HT_BACK"
+  ht_back
   if [ "$bad" = 0 ]; then line="RESULT: PASS"; else line="RESULT: FAIL (${failed# })"; fi
   echo "$line"
   # the terminal (tee's own stdout), opened only now so that no test child inherits it
@@ -180,7 +191,7 @@ ht_end() {
       bad=1
     fi
     echo "folder sha256: $(ht_folder_sha "$o") ($o)"
-    echo "$HT_BACK"
+    ht_back
   } >&"$t" 2>&1
   exec {t}>&-
   [ "$bad" = 0 ] && exit 0

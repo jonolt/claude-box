@@ -15,6 +15,7 @@ setup_procs() {
 
 case ${1:-} in
 start)
+  HT_NO_BACK=1      # the last line says: do NOT switch the reviewed copy until 'check' has run
   need_cmd sudo ps awk
   ht_tree
   HT_RESULT_FILE=start.txt ht_begin T11c
@@ -47,7 +48,7 @@ check)
     [ -n "$h0" ] && [ "$h0" = "$HT_HEAD" ] || need_add "same-HEAD-as-start(start:${h0:-none},now:$HT_HEAD;switch-back-to-the-start-commit-or-run-start-again)"
     [ -n "$s0" ] && [ "$s0" = "$HT_SHA" ] || need_add "same-T11c.sh-as-start(start:${s0:-none},now:$HT_SHA)"
   fi
-  ht_begin T11c "$O"
+  HT_NO_BACK=1 ht_begin T11c "$O"     # a needs-FAIL here: check has not run yet, do not switch
 
   echo "=== waiting until no claude-box-setup process is left (at most 300 s)"
   i=0

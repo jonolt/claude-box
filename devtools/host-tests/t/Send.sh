@@ -11,6 +11,7 @@ in=/srv/claude-work-inbox
 
 need_cmd setfacl find stat sort mv cp tail grep date
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
+HT_ANY_HEAD=1      # Send runs no test code from the tree: it also runs after the switch back (on main)
 ht_tree
 ht_begin Send
 
