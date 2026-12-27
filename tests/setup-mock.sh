@@ -721,7 +721,7 @@ check "tests (BO-12 item 8, triage ALERT 2): all 7 suites stop when mktemp -d fa
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).
-LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_dir_open log_prune log_create log_start log_unlogged log_end on_exit_all step_ts)
+LOG_FUNCS=(abort on_signal root_policy log_dir_ok log_dir_open log_prune log_create log_start log_tee_start log_tee_revive log_unlogged log_end on_exit_all step_ts)
 : >"$TMP/log.sh"
 for f in "${LOG_FUNCS[@]}"; do
   extract "$SETUP" "$f" >"$TMP/fn" && [[ -s $TMP/fn ]] || { echo "FAIL extract: not found: setup:$f"; exit 1; }

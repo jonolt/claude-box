@@ -102,7 +102,11 @@ set -euo pipefail   # abort immediately on any error instead of carrying on
 # waits for was not killed by the signal itself (e.g. 'timeout' without --foreground, which keeps
 # its own process group, or a command that catches SIGINT and exits 0). With the trap, bash runs
 # on_signal as soon as that child has ended.
-on_signal() { trap '' INT; echo "✗ interrupted" >&2 || true; exit 130; }
+# SIGPIPE is ignored from on_signal on (the run ends here; on_exit_all ignores it too), never for the
+# whole run: if the run log's tee has died (H4, D-250: a Ctrl-C killed it under bash 5.3.9), the echo
+# into its pipe then fails instead of killing setup with SIGPIPE (rc 141, cleanup skipped);
+# log_tee_revive (SETUP RUN LOG) starts a new tee and the message is written again.
+on_signal() { trap '' INT PIPE; if ! echo "✗ interrupted" >&2 2>/dev/null; then [[ -z ${log_file:-} ]] || log_tee_revive || true; echo "✗ interrupted" >&2 2>/dev/null || true; fi; exit 130; }
 trap on_signal INT TERM HUP
 
 # Setup runs as root. Enforce a fixed, root-only-writable search path
@@ -1293,16 +1297,19 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
 # caller no longer splits them); setup's children see a pipe, not a terminal, as stdout (as with
 # the '| tee' used before); stdin and the controlling terminal are unchanged, so 'timeout
 # --foreground' and Ctrl-C reach podman as before. tee ignores INT/TERM/HUP (a Ctrl-C reaches the
-# whole foreground group – tee must outlive it to log the abort and the cleanup), and -p: when the
+# whole foreground group – tee must outlive it to log the abort and the cleanup; set by a fresh bash
+# before the exec, log_tee_start: D-250), and -p: when the
 # terminal side is gone (hangup, '| head'), tee keeps writing the file instead of dying, so setup
 # is not killed by SIGPIPE either. The exit status is setup's own (the trap does not change it).
 # Failure modes: a tee that dies anyway (killed by root) makes setup's next write fail with
-# SIGPIPE – setup then aborts, on_exit cleans up (it ignores SIGPIPE); a child still holding the
+# SIGPIPE – setup then aborts, on_exit cleans up (it ignores SIGPIPE); a tee found dead in
+# on_signal or the EXIT trap is replaced (log_tee_revive), so the interrupt message, the cleanup
+# and the last line still reach terminal and log, which is marked INCOMPLETE; a child still holding the
 # pipe at the end (a killed podman's leftover) keeps tee alive – log_end waits at most 5 s, then
 # writes the last line anyway (later output may follow it).
 LOG_DIR=/var/log/claude-box
 LOG_KEEP=20
-log_file="" log_tee="" log_t0="" log_out="" log_err="" log_fd="" log_dfd="" log_why="" log_nolog=""
+log_file="" log_tee="" log_lost="" log_t0="" log_out="" log_err="" log_fd="" log_dfd="" log_why="" log_nolog=""
 exit_hooks=()   # functions the EXIT trap runs, in order, before the log's last line (on_exit_all)
 # log_dir_ok – create the folder if missing; rc 0 if parent and folder are as above (by path),
 # 1 if not (unsafe: setup aborts), 2 if the folder is missing and cannot be created (e.g. a
@@ -1409,11 +1416,35 @@ log_start() {
   exec {log_dfd}<&-; log_dfd=""   # the folder fd is not needed any more (not handed to children)
   log_file=$LOG_DIR/$n
   exec {log_out}>&1 {log_err}>&2
-  # tee gets neither saved terminal copy (they are set here, so the close cannot fail); it opens the
-  # log through setup's fd (/dev/fd/N: the same file, never the path)
-  exec > >(exec {log_out}>&- {log_err}>&-; trap '' INT TERM HUP; exec tee -p -a -- "/dev/fd/$log_fd") 2>&1
-  log_tee=$!
+  log_tee_start
   trap on_exit_all EXIT
+}
+# log_tee_start – setup's stdout and stderr (first set back to the saved terminal copies) into ONE
+# pipe to a new log tee; $log_tee = its PID. tee gets neither saved terminal copy (they are set, so
+# the close cannot fail) nor setup's lock fd 9 (a tee kept alive by a leftover child must not hold
+# the lock); it opens the log through setup's fd (/dev/fd/N: the same file, never the path).
+# INT, TERM and HUP are set to ignored by a FRESH bash ($BASH, setup's own interpreter) right before
+# its exec of tee, not by the process substitution itself: measured on the user's Ubuntu host (GNU
+# bash 5.3.9, D-250, team/host/2026-12-27-ubuntu-H4-sigign-diag.txt), "trap '' INT TERM HUP; exec tee"
+# INSIDE a process substitution leaves SIGINT NOT ignored (SigIgn 0x5005: HUP, QUIT, PIPE, TERM),
+# so a Ctrl-C killed the tee; a plain "trap '' INT; exec …" (no process substitution, as in the
+# fresh bash here) keeps it ignored there (diag case a/c). Box bash 5.2.37 keeps it either way.
+log_tee_start() {
+  exec 1>&"$log_out" 2>&"$log_err"
+  exec > >(exec {log_out}>&- {log_err}>&- 9>&-; exec "$BASH" -c 'trap "" INT TERM HUP; exec tee -p -a -- "$1"' log-tee "/dev/fd/$log_fd") 2>&1
+  log_tee=$!
+}
+# log_tee_revive – the log tee has ended before setup (on_signal: a write to it failed; on_exit_all:
+# it is gone): wait up to 1 s for it to be reaped, note it for the last line ($log_lost: the log is
+# then INCOMPLETE) and start a new tee (log_tee_start), so what follows (the interrupt message, the
+# cleanup hooks' output, the last line) still reaches terminal and log. rc 1 without a run log.
+log_tee_revive() {
+  local i=0 trc=""
+  [[ -n ${log_file:-} && -n ${log_tee:-} ]] || return 1
+  while kill -0 "$log_tee" 2>/dev/null && (( i++ < 10 )); do sleep 0.1; done
+  if ! kill -0 "$log_tee" 2>/dev/null; then wait "$log_tee" 2>/dev/null && trc=0 || trc=$?; fi   # set -e: a status != 0 must not end setup here
+  log_lost="the log tee ended before setup (status ${trc:-unknown}) and was restarted – output written in between is missing"
+  log_tee_start
 }
 # log_unlogged – the log cannot be created or written ($log_why): warn, run on WITHOUT a log (D-85
 # Q2: a full or read-only /var/log must not block e.g. 'setup --usb-dfu off'); the EXIT trap still
@@ -1432,7 +1463,8 @@ log_unlogged() {
 # or to the terminal – it cannot tell which: e.g. the disk ran full, tee then stops writing the file,
 # so a gap stays even if space comes back before the end – G5 Franks@opus.2; or the terminal went
 # away and only its copy failed, G6 Bishop N.3), if tee is still running after the wait (later output may
-# be missing), or if the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
+# be missing), if the tee had died and was restarted (log_tee_revive, $log_lost: listed first), or if
+# the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
 # tee's status: 'wait' on the process substitution's PID (bash 5.1+). Status 127 = cannot tell (e.g.
 # an older bash, or tee already reaped): "tee status unknown", INCOMPLETE as well – a gap cannot be
 # ruled out (G6 Bishop B.2(c)). The tee reasons are also written into the log's own last line
@@ -1443,6 +1475,7 @@ log_end() {
   if [[ -n ${log_nolog:-} ]]; then echo "run not logged: $log_nolog" 2>/dev/null || true; return 0; fi
   [[ -n $log_file ]] || return 0
   exec 1>&"$log_out" 2>&"$log_err"
+  [[ -z ${log_lost:-} ]] || why+=("$log_lost")
   while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
   if [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null; then
     why+=("tee still running after 5 s (a child holds its pipe) – later output may be missing")
@@ -1470,6 +1503,7 @@ log_end() {
 on_exit_all() {
   local rc=$? h
   set +e; trap '' PIPE INT HUP TERM
+  if [[ -n ${log_file:-} && -n ${log_tee:-} ]] && ! kill -0 "$log_tee" 2>/dev/null; then log_tee_revive || true; fi
   for h in "${exit_hooks[@]}"; do "$h" || true; done
   log_end "$rc"
 }
