@@ -94,24 +94,34 @@ this): switch back: …` (order: run the tests, Send any time, switch back). Rec
 ## T7 All test suites on the host's bash
 - **Checks:** the seven mock suites of box/base-only fb36913 pass on the host's bash and tools with the
   sandbox's PASS counts, and bash reports a process substitution's exit status (`wait $!`).
-- **Needs:** git, tar, tee with `-p`, find, diff; claude-box-review: first `claude-box-review fetch claude-box
-  box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34).
+- **Needs:** git, tar, tee with `-p`, find with `-printf`, sort, head, tr, wc; claude-box-review: first
+  `claude-box-review fetch claude-box box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34).
 - **Re-run when:** before every merge of setup/start changes (update the expected values first)
-- **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes).
-- **Expect:** `rev: fb36913e…`, `listed before: …`, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0`
-  (esp-idf-plugin 96, exit 50, inbox 15, plugin 737, serial 118, setup 219, warn 62), `tee wait rc=0`,
-  `writes outside checked: …`, `RESULT: PASS`, then `removed: /tmp/ht-T7.…`. Close other programs that write
-  into your home or /tmp while it runs, and run no other test at the same time.
+- **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes). Each suite runs in an extracted copy in
+  `/tmp/ht-T7.XXXXXX` with its own HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and
+  TMPDIR inside that folder, so its writes land there by design (no `.gitconfig` is needed there: the suites
+  passed that way in the sandbox).
+- **Expect:** `rev: fb36913e…`, `listed before: …` per place, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0`
+  (esp-idf-plugin 96, exit 50, inbox 15, plugin 737, serial 118, setup 219, warn 62), `tee wait rc=0`, maybe
+  `notes (no FAIL): …`, `writes outside checked: …`, `RESULT: PASS`, then `removed: /tmp/ht-T7.…`.
 - **If not:** `FAIL (needs: box/base-only-at-…(found:…))` = not fetched, or the branch moved on (then the
   expected values must be updated first; ask the team). A suite FAIL: its output is `<results>/<suite>.out`;
   send. `tee wait rc=127` = bash cannot tell (setup then reports INCOMPLETE). `FAIL writes-outside`: the
-  `changed outside` lines name what changed in ~ (depth 2) or /tmp (depth 1) during the run – a suite, or
-  another program (a browser, a desktop service); send, the team decides which.
-- **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite); on FAIL also
-  `/tmp/ht-T7.XXXXXX` (an extracted copy of fb36913 and one TMPDIR per suite). The suites run in that copy
-  with their TMPDIR inside it. Writes outside it are checked by a before/after listing (type, size, mtime,
-  name; `before-*.txt`, `after-*.txt` in the results folder) of ~ (depth 2, without this results folder) and
-  /tmp (depth 1, without the scratch); deeper changes show only as a changed mtime of the folder above them.
+  `changed outside: new|removed|changed: <path>` lines (all in `outside-changes.txt`) name what changed
+  outside the desktop places during the run – a suite, or another program; send, the team decides which.
+  `FAIL find-<place>-<before|after>`: find failed (its errors: `find-errors.txt`; e.g. a folder in ~ you
+  cannot read, or a find without `-printf`). `FAIL listing-empty-…`: the ~ listing has no line.
+- **What the writes-outside check covers, and what not:** a before/after listing (files: type, size, mtime,
+  name; folders: type, mtime, name; `before-*.txt`, `after-*.txt` in the results folder) of ~ (depth 2,
+  without this results folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1, without the
+  scratch). Not seen: a change deeper than that depth that adds, removes or renames nothing at the listed
+  depth – e.g. a file at ~/a/b/c edited in place. Desktop noise is noted, not failed: changes under ~/.cache,
+  ~/.config, ~/.local, ~/.mozilla, ~/.var or in $XDG_RUNTIME_DIR (/run/user/<uid>), and a folder whose only
+  change is its mtime, give `note: changed outside (likely desktop): …` lines in `outside-notes.txt`. So a
+  suite writing there is not caught either. Anything else new, removed or changed = FAIL writes-outside.
+- **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite, the listings,
+  `find-errors.txt`, `outside-notes.txt` / `outside-changes.txt` if any); on FAIL also `/tmp/ht-T7.XXXXXX`
+  (an extracted copy of fb36913 and one HOME and TMPDIR per suite).
 
 ## T8 Printed recovery lines: parse only – never run – and the copy pipe
 - **Checks:** (1) start's printed recovery lines (`lines/*.parse-only` of this tree) parse in bash and zsh, and

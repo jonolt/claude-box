@@ -6,7 +6,7 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
 want=fb36913e80b89dc3e283d760459f11b7541b7e34
-need_cmd tar tee find diff sort head
+need_cmd tar tee find sort head tr wc
 tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 || need_add 'tee-p(tee -p as in claude-box-setup)'
 ht_tree
 if [ -n "$HT_TREE" ]; then
@@ -16,29 +16,85 @@ fi
 ht_begin T7
 
 echo "rev: $rev"
-# The suites run in an extracted copy inside the scratch folder, each with its own TMPDIR there.
-# Writes outside: a before/after listing (type, size, mtime, name) of $HOME (depth 2, without this
-# run's results folder) and of /tmp (depth 1, without this run's scratch); any difference = FAIL
-# writes-outside. Deeper changes show only through a changed mtime of their depth-2 (depth-1) folder.
-# snap NAME – the two listings into <results>/NAME-home.txt and NAME-tmp.txt
+# The suites run in an extracted copy inside the scratch folder, each with its own HOME, XDG_CONFIG_HOME,
+# XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR there: their writes land in the scratch by design.
+# Writes outside: a before/after listing of the real places – $HOME (depth 2, without this run's results
+# folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1, without this run's scratch); a file
+# line has type, size, mtime, name, a folder line type, mtime, name. A change under ~/.cache ~/.config
+# ~/.local ~/.mozilla ~/.var or in $XDG_RUNTIME_DIR, or only a changed mtime of a folder, is a
+# "note: changed outside (likely desktop)" line (outside-notes.txt); any other new, removed or changed
+# entry = FAIL writes-outside. Not seen: changes deeper than the listed depth that add, remove or rename
+# nothing at the listed depth (e.g. a file edited in place at ~/a/b/c).
+HT_TMPS="/tmp /var/tmp /dev/shm"
+# place list: "<label> <depth> <path>"; a missing place is reported and not listed
+places=("home 2 ${HOME:?}")
+for p in $HT_TMPS; do places+=("$(printf '%s' "${p#/}" | tr / -) 1 $p"); done
+[ -n "${XDG_RUNTIME_DIR:-}" ] && places+=("runtime 1 $XDG_RUNTIME_DIR")
+# snap PHASE – for each place: <results>/PHASE-<label>.txt; find's stderr appended to <results>/find-errors.txt;
+# a non-zero find status = FAIL find-<label>-PHASE
 snap() {
-  find "${HOME:?}" -mindepth 1 -maxdepth 2 -path "${o:?}" -prune -o -printf '%y %s %T@ %p\n' 2>/dev/null |
-    LC_ALL=C sort > "${o:?}/$1-home.txt"
-  find "${td:?}" -mindepth 1 -maxdepth 1 -path "${s:?}" -prune -o -printf '%y %s %T@ %p\n' 2>/dev/null |
-    LC_ALL=C sort > "${o:?}/$1-tmp.txt"
+  local pl lab dep pth st
+  for pl in "${places[@]}"; do
+    lab=${pl%% *}; dep=${pl#* }; pth=${dep#* }; dep=${dep%% *}
+    if [ ! -d "$pth" ] || [ -L "$pth" ]; then echo "not listed ($1): $pth (not a folder)"; continue; fi
+    find "$pth" -mindepth 1 -maxdepth "$dep" \( -path "${o:?}" -o -path "${s:?}" \) -prune -o \
+      \( -type d -printf 'd - %T@ %p\n' \) -o -printf '%y %s %T@ %p\n' 2>> "${o:?}/find-errors.txt" |
+      LC_ALL=C sort > "${o:?}/$1-$lab.txt"
+    st=${PIPESTATUS[0]}
+    if [ "$st" != 0 ]; then
+      echo "find status $st for $pth ($1; all find errors: find-errors.txt, its last lines:)"; tail -n 3 -- "${o:?}/find-errors.txt"
+      fail "find-$lab-$1"
+    fi
+  done
+}
+# desk LABEL PATH – 0 if PATH is a likely desktop place
+desk() {
+  [ "$1" = runtime ] && return 0
+  case $2 in
+    "$HOME"/.cache|"$HOME"/.cache/*|"$HOME"/.config|"$HOME"/.config/*|"$HOME"/.local|"$HOME"/.local/*) return 0 ;;
+    "$HOME"/.mozilla|"$HOME"/.mozilla/*|"$HOME"/.var|"$HOME"/.var/*) return 0 ;;
+  esac
+  return 1
+}
+# one LABEL PATH KIND BEFORE AFTER – classify one difference (note or change); sets nb=1 on a change
+one() {
+  if [ "$3" = changed ] && [ "${4%% *}" = d ] && [ "${5%% *}" = d ]; then
+    echo "note: changed outside (likely desktop): folder mtime only: $2" >> "${o:?}/outside-notes.txt"
+  elif desk "$1" "$2"; then
+    echo "note: changed outside (likely desktop): $3: $2" >> "${o:?}/outside-notes.txt"
+  else
+    echo "changed outside: $3: $2 (before: ${4:-none}; after: ${5:-none})" >> "${o:?}/outside-changes.txt"; nb=1
+  fi
+}
+# compare LABEL – before vs after of one place; returns 1 if a line went into outside-changes.txt
+compare() {
+  local lab=$1 ty sz mt p k nb=0
+  local -A B=() A=()
+  [ -f "${o:?}/before-$lab.txt" ] && [ -f "${o:?}/after-$lab.txt" ] || return 0
+  while read -r ty sz mt p; do B[$p]="$ty $sz $mt"; done < "${o:?}/before-$lab.txt"
+  while read -r ty sz mt p; do A[$p]="$ty $sz $mt"; done < "${o:?}/after-$lab.txt"
+  for k in "${!B[@]}"; do
+    if [ -z "${A[$k]+x}" ]; then one "$lab" "$k" removed "${B[$k]}" ''
+    elif [ "${A[$k]}" != "${B[$k]}" ]; then one "$lab" "$k" changed "${B[$k]}" "${A[$k]}"; fi
+  done
+  for k in "${!A[@]}"; do [ -n "${B[$k]+x}" ] || one "$lab" "$k" new '' "${A[$k]}"; done
+  return "$nb"
 }
 if ht_scratch; then
-  s=$HT_SCRATCH; td=$(dirname -- "$s")
-  snap before
-  echo "listed before: $(wc -l < "${o:?}/before-home.txt") entries in $HOME (depth 2), $(wc -l < "${o:?}/before-tmp.txt") in $td (depth 1)"
+  s=$HT_SCRATCH; snap before
+  for pl in "${places[@]}"; do
+    lab=${pl%% *}; [ -f "${o:?}/before-$lab.txt" ] && echo "listed before: $(wc -l < "${o:?}/before-$lab.txt") entries in ${pl#* * }"
+  done
+  [ -s "${o:?}/before-home.txt" ] || fail listing-empty-before
   mkdir -- "${s:?}/tree" || fail tree-folder
   ht_git archive "$want" | tar -x -C "${s:?}/tree"
   ps="${PIPESTATUS[0]} ${PIPESTATUS[1]}"; echo "archive|tar status: $ps"
   [ "$ps" = "0 0" ] || fail archive
   for t in esp-idf-plugin:96 exit:50 inbox:15 plugin:737 serial:118 setup:219 warn:62; do
-    n=${t%%:*}; wp=${t#*:}
-    mkdir -- "${s:?}/tmp-$n" || fail "tmp-$n"
-    ( cd "${s:?}/tree" && TMPDIR="${s:?}/tmp-$n" bash "tests/$n-mock.sh" > "${o:?}/$n.out" 2>&1 )
+    n=${t%%:*}; wp=${t#*:}; h=${s:?}/home-$n
+    mkdir -- "${s:?}/tmp-$n" "$h" "$h/.config" "$h/.cache" "$h/.local" "$h/.local/share" "$h/.local/state" || fail "tmp-$n"
+    ( cd "${s:?}/tree" && HOME=$h XDG_CONFIG_HOME=$h/.config XDG_CACHE_HOME=$h/.cache XDG_DATA_HOME=$h/.local/share \
+        XDG_STATE_HOME=$h/.local/state TMPDIR="${s:?}/tmp-$n" bash "tests/$n-mock.sh" > "${o:?}/$n.out" 2>&1 )
     r=$?
     np=$(grep -c '^PASS' "${o:?}/$n.out"); nf=$(grep -c '^FAIL' "${o:?}/$n.out")
     echo "$n rc=$r PASS=$np (want $wp) FAIL=$nf"
@@ -47,15 +103,19 @@ if ht_scratch; then
   done
   tr=$(bash -c 'exec > >(tee -p -a "$1"); : < <(true); : < <(true); echo x; exec >&2; sleep 0.3; wait $!; echo $?' _ "${s:?}/tee.out" 2>&1 | tail -1)
   echo "tee wait rc=$tr"; [ "$tr" = 0 ] || fail tee-wait
-  snap after; wo=
-  for w in home tmp; do
-    if ! diff -- "${o:?}/before-$w.txt" "${o:?}/after-$w.txt" > /dev/null; then
-      echo "changed outside ($w; < before, > after; full listings in the results folder):"
-      diff -- "${o:?}/before-$w.txt" "${o:?}/after-$w.txt" | grep '^[<>]' | head -20
-      wo="$wo $w"
-    fi
-  done
-  [ -z "$wo" ] || fail writes-outside
-  echo "writes outside checked: \$HOME depth 2, $td depth 1"
+  snap after
+  [ -s "${o:?}/after-home.txt" ] || fail listing-empty-after
+  wo=
+  for pl in "${places[@]}"; do compare "${pl%% *}" || wo="$wo ${pl%% *}"; done
+  if [ -s "${o:?}/outside-notes.txt" ]; then
+    echo "notes (no FAIL): $(wc -l < "${o:?}/outside-notes.txt") lines in outside-notes.txt, the first 5:"
+    LC_ALL=C sort -- "${o:?}/outside-notes.txt" | head -5
+  fi
+  if [ -n "$wo" ]; then
+    echo "changed outside (in:$wo; all lines in outside-changes.txt, full listings before-*.txt / after-*.txt):"
+    LC_ALL=C sort -- "${o:?}/outside-changes.txt" | head -20
+    fail writes-outside
+  fi
+  echo "writes outside checked: \$HOME depth 2; $HT_TMPS${XDG_RUNTIME_DIR:+ $XDG_RUNTIME_DIR} depth 1"
 fi
 ht_end
