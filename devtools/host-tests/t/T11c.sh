@@ -11,7 +11,7 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 LOGD=/var/log/claude-box
 # pq ARGS… – podman as claude (claude cannot enter your home: cd / first), stdin /dev/null
-pq() { ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman "$@" ) </dev/null; }
+pq() { ( cd / && ht_sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman "$@" ) </dev/null; }
 # podman_state DIR – what a cut-off build can leave besides :new names (HT-F5 B7): every container incl. buildah's
 # working containers (podman ps -a --external, the form setup uses, fb36913 line 2018) and the dangling images,
 # as claude, one "<ID> <name>" / "<ID>" line each, sorted, into DIR/ctrs.txt and DIR/dangling.txt
@@ -103,7 +103,7 @@ start)
   HT_RESULT_FILE=start.txt ht_begin T11c
   p=$(setup_procs); [ -z "$p" ] || { echo "$p"; fail setup-already-running; }
   # the run logs that exist now (names only); 'check' looks for the one new name
-  sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD" > "${o:?}/logs-before.txt" || fail list-logs
+  ht_sudo /bin/sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD" > "${o:?}/logs-before.txt" || fail list-logs
   echo "run logs before: $(wc -l < "${o:?}/logs-before.txt")"
   # the containers and dangling images that exist now (as claude); check lists the new ones (HT-F5 B7)
   mkdir -- "${o:?}/podman-before" && podman_state "${o:?}/podman-before" || fail podman-query
@@ -166,7 +166,7 @@ check)
 
   echo "=== the run log of THIS run (the one new name since 'start')"
   # a harness failure (list-logs, read-log) skips the log checks, so it is not followed by a result FAIL
-  if ! now=$(sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD"); then
+  if ! now=$(ht_sudo /bin/sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD"); then
     now=; nn=x; fail list-logs; echo "run logs: could not be listed (log checks skipped)"
   else
     new=$(printf '%s\n' "$now" | grep -vxF -f "${O:?}/logs-before.txt" | grep -E '^setup-[0-9]{8}-[0-9]{6}\.log$')
@@ -175,7 +175,7 @@ check)
   fi
   if [ "$nn" = x ]; then
     :
-  elif [ "$nn" = 1 ] && ! lg=$(sudo cat -- "$LOGD/$new"); then
+  elif [ "$nn" = 1 ] && ! lg=$(ht_sudo cat -- "$LOGD/$new"); then
     lg=; fail read-log; echo "log: $LOGD/$new could not be read (log checks skipped)"
   elif [ "$nn" = 1 ]; then
     first=$(printf '%s\n' "$lg" | head -1); last=$(printf '%s\n' "$lg" | tail -1)
@@ -238,7 +238,7 @@ check)
   fi
 
   echo "=== build images left over (:new, -new-)"
-  imgs=$( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman images --format '{{.Repository}}:{{.Tag}}' ) ||
+  imgs=$( cd / && ht_sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman images --format '{{.Repository}}:{{.Tag}}' ) ||
     { imgs=; fail podman-query; }
   if [ -n "$imgs" ]; then
     nw=$(printf '%s\n' "$imgs" | grep -e ':new$' -e '-new-')

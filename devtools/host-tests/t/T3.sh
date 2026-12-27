@@ -11,7 +11,7 @@ ht_begin T3
 
 echo "claude uid=$u"
 # as claude (claude cannot enter your home: cd / first)
-( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
+( cd / && ht_sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 ie() { echo INNER-END; exit "$1"; }
 cd / || ie 1

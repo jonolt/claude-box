@@ -43,7 +43,7 @@ fi
 if [ "${mp:-0}" -gt 0 ]; then wi=2; else wi=1; fi
 echo "mapped plugin projects: ${mp:-unknown} ($pp); images wanted: at least $wi"
 # as claude: every claude-box image carries the same 64-hex base-inputs label
-( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s -- "$wi" <<'CLAUDE'
+( cd / && ht_sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s -- "$wi" <<'CLAUDE'
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 ie() { echo INNER-END; exit "$1"; }
 cd / || ie 1

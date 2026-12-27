@@ -8,7 +8,7 @@ need_cmd sudo
 ht_tree
 ht_begin T4
 
-sudo /bin/bash -s <<'ROOT' 2>&1 | ht_inner; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part(see FAIL lines)"
+ht_sudo /bin/bash -s <<'ROOT' 2>&1 | ht_inner; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part(see FAIL lines)"
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 ie() { echo INNER-END; exit "$1"; }
 rb=0
@@ -38,7 +38,7 @@ if [ "$rb" = 0 ]; then
     *) echo "NOT REMOVED: '$d'"; rb=1 ;;
   esac
 else
-  echo "left for you: $d (remove: sudo rm -rf -- '$d')"
+  echo "left for you: $d (remove: sudo /usr/bin/rm -rf -- '$d')"
 fi
 ie "$rb"
 } </dev/null
