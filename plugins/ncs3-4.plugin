@@ -1,0 +1,1521 @@
+#!/bin/bash
+# @name: ncs3-4
+# @version: 3
+# @apt: gcc-arm-none-eabi binutils-arm-none-eabi make python3-venv cmake ninja-build device-tree-compiler gperf xz-utils file
+# @path: /opt/ncs3-4/bin
+# @git-safe: /opt/ncs3-4/ncs/*
+# ---- body ----
+# Naming policy (user decision D-132, 2026-12-25): for product support, the NCS major and minor
+# version never change inside a plugin – the plugin name carries them (ncs3-4 = NCS v3.4.x,
+# installed below /opt/ncs3-4). Only a patch update (v3.4.3 -> v3.4.4) may stay in this file, as
+# an @version bump. A new minor is a new plugin file next to this one (e.g. ncs3-5, /opt/ncs3-5),
+# so a project keeps its toolchain until it moves to the new plugin on purpose. A patch bump also
+# edits the mock (tests/ncs3-4-plugin-mock.sh) in three places: pins_ok's NCS_TAG=v3.4.3, the fake
+# nrf/VERSION (FAKE_NRFV default 3.4.3) and the nrf/VERSION check run b8 ("says 3.4.2, not 3.4.3",
+# FAKE_NRFV=3.4.3; mock :854 at NRF-16, was :807 at f84ba6e) – the naming guard accepts
+# v3.4.<patch>, those three do not (NRF-13 TOP 3, NRF-15 TOP 3).
+#
+# nRF52840 firmware toolchains for the linak-desk-ble-panel project (Seeed XIAO nRF52840 with the
+# Adafruit UF2 bootloader, S140 7.3.0 layout): BUILD ONLY. Flashing is always done on the host
+# (copy the .uf2 to the bootloader's mass-storage volume) – user decision D-92: this plugin has
+# no flash wrapper, and nothing in it writes to a device. Both wrappers refuse west's device
+# commands with exit 4 (NRF-6 new finding 2): flash, debug, debugserver, attach, rtt, and
+# 'build -t flash|debug|debugserver|attach|rtt' (xiao_ble names uf2 and blackmagicprobe runners,
+# facts zephyr/xiao_ble/board.cmake:6,12-13). ASSUMPTION (conf 5, [MEMORY]): Zephyr also defines
+# an 'rtt' build target next to the other four, hence -t rtt (NRF-8 TOP 1). Both lists are a
+# denylist by decision (NRF-8, Gibbs): they guard accidents, not intent – west aliases
+# (alias.f flash), argparse abbreviations (--targ flash), combined short flags (-ctflash) and
+# device-touching extension commands of NCS/Zephyr pass.
+#
+# Two tracks (the project's fw/TOOLCHAIN.md "At a glance"):
+#   track 1  bare metal (fw/m1): Debian's arm-none-eabi gcc/binutils from @apt, GNU make, python3.
+#            The project vendors uf2conv.py (fw/vendor), nothing to install. No newlib: fw/m1
+#            builds -ffreestanding -nostdlib and includes only <stdint.h>, which GCC itself
+#            provides for freestanding code. ASSUMPTION (conf 6, recalled): Debian's
+#            gcc-arm-none-eabi ships that freestanding stdint.h without libnewlib-arm-none-eabi
+#            (only Recommended, and @apt installs without recommends) – verify's track-1 build
+#            includes <stdint.h> with the project's flags and settles it.
+#            NOT byte-identical to the project's recorded UF2 hashes: those hold only at the
+#            CachyOS pins gcc 16.2.0-1.1 / binutils 2.47-1.1 (fw/versions.lock:14-16,
+#            fw/TOOLCHAIN.md:231); Debian's versions differ (user decision D-92: not needed).
+#            BUILD-INFO records the Debian package versions.
+#   track 2  Zephyr / nRF Connect SDK (fw/sniff, fw/app): NCS west workspace + Zephyr SDK
+#            (arm-zephyr-eabi only) + a Python venv with west (hash-pinned) and the requirements.
+#
+# Versions – chosen by Gibbs (D-92), NOT by the project (its fw/versions.lock leaves
+# zephyr_sdk_version and ncs_version blank): NCS v3.4.3 (sdk-nrf tag; release notes as relayed:
+# the v3.4.x line is the last one supporting nRF52, LTS, based on Zephyr 4.4, toolchain Zephyr
+# SDK v1.0.1) and Zephyr SDK 1.0.1. Web facts relayed by Gibbs (web search 2026-12-24, conf 7),
+# not checked here – so build() checks them and FAILS LOUDLY:
+#   - the tag v3.4.3 must exist (west init --mr fails otherwise); its commit is recorded in
+#     BUILD-INFO's first line; NCS_COMMIT pins it (since v2, NRF-20 item 4: a moved tag fails);
+#   - nrf/VERSION and zephyr/VERSION are 'KEY = value' lines (VERSION_MAJOR, VERSION_MINOR,
+#     PATCHLEVEL, …; facts bundle D-97: ncs-VERSION:1-3 says 3/4/3, zephyr/VERSION:1-3 says 4/4/2):
+#     nrf/VERSION must give 3.4.3, zephyr/VERSION ZEPHYR_EXPECT.x (4.4.x); zephyr/SDK_VERSION is one
+#     line, must say 1.0.1 (facts zephyr/SDK_VERSION:1). All three files must exist;
+#   - the SDK release's own checksum file sha256.sum must download; the two assets are picked
+#     from it by name (exactly one each: linux-<arch> + minimal, linux-<arch> + arm-zephyr-eabi,
+#     .tar.xz), and each download must match its line (sha256sum -c). No hash is written here
+#     from memory: the published sha256.sum is the reference, and its own sha256 is recorded in
+#     BUILD-INFO. SDK_SUM_SHA256 pins it: since NRF-5 (D-98 a) it holds the sha256 of the sdk-ng
+#     v1.0.1 sha256.sum the user fetched on the host 2026-12-24 (facts bundle D-97), so a replaced
+#     release, or a replaced asset whose line changed, fails the build;
+#   - ZEPHYR_COMMIT: ncs/zephyr must be at the commit that the manifest's zephyr revision ncs-v3.4.3
+#     (facts ncs-west.yml:64-66) named on 2026-12-24 (facts zephyr-commit.txt:1), pinned since NRF-5
+#     (D-98 a). Checked twice: BEFORE west update against the tag's commit in sdk-zephyr ('git
+#     ls-remote' of 'refs/tags/ncs-v3.4.3*', the exact tag's peeled line; NRF-6 new finding 4,
+#     NRF-8 new finding 1), so a moved tag fails before the fetch, and after it against
+#     ncs/zephyr's HEAD. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the check before
+#     west update passed on real git – the build went on to west update (its '=== updating
+#     zephyr' lines) with ZEPHYR_COMMIT set, so ls-remote gave ZEPHYR_COMMIT for the exact tag:
+#     its peeled '^{}' line (or the tag is lightweight – the log cannot tell which, the check
+#     prints nothing itself); either way the assumption at the check holds on real git;
+#   - NCS_COMMIT (v2, NRF-20 item 4): 6df3695c42f7e3d0ae1d1a2632b3754c49e934f8, copied from host build
+#     5b's BUILD-INFO line 1 (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:1, [FILE]); the same commit as
+#     west init's "Note: switching to '6df3695c…'" on the first host build
+#     (2026-12-25-ubuntu-ncs3-4-build-1.log). build() fails right after west init if v3.4.3 is another
+#     commit, and verify requires BUILD-INFO line 1 to be exactly 'ncs3-4 v3.4.3 <NCS_COMMIT>';
+#   The asset names match the facts bundle's sha256.sum (:43, :154); the release URL pattern is
+#   recalled, not checked (no github in the box): a wrong one fails the download loudly.
+#
+# What is pinned NOW (v3: NRF-5 findings 2 and 3, D-98 g; NRF-20 item 4; NRF-22 item 1) – and what is not:
+#   pinned:     the sdk-nrf commit (NCS_COMMIT, v2); the other Python packages of the venv at the
+#               versions host build 5b installed (pip_constraints(), v2: name==version, no hashes;
+#               see there); west 1.4.0 and its 8 dependencies, by sha256 (zephyr's own uv lock
+#               requirements-west.txt, embedded as west_lock(), pip --require-hashes; NRF-6 new
+#               finding 3); the SDK (SDK_SUM_SHA256 -> both assets by sha256sum -c); ncs/zephyr's commit
+#               (ZEPHYR_COMMIT), and with it the text of zephyr's own west.yml, from which NCS
+#               imports its allowlisted modules (facts ncs-west.yml:69-114); the NCS and Zephyr
+#               versions (VERSION files, checked).
+#               The allowlisted modules are only as pinned as the revisions that zephyr/west.yml
+#               names for them: a 40-hex SHA is pinned, a tag or branch is not. zephyr/west.yml is
+#               not in the facts bundle. VERIFY BEFORE USE after the first host build:
+#               grep -n 'revision:' ncs/zephyr/west.yml for non-SHA values in the allowlist
+#               (NRF-6 new finding 6; [INFERENCE], conf 5).
+#   pinned (v3, NRF-22 item 1): the frozen manifest (NCS_FREEZE_SHA256, the NORMALISED freeze on
+#               which host builds 4 and 5b agree; D-155, D-166) – every active project's revision,
+#               among them the NCS manifest projects whose revision is a tag, not a SHA – mcuboot,
+#               mbedtls, oberon-psa-crypto, trusted-firmware-m (ncs-v3.4.3), nrfxlib (v3.4.3),
+#               memfault-firmware-sdk (1.47.0) (facts ncs-west.yml:131,144,148,152,156,260): a moved
+#               tag there now FAILS the build after west update (it went unnoticed in v1 and v2).
+#   NOT pinned: the projects that bsim's import brings (bsim
+#               itself is at a SHA, but it imports its own manifest with path-prefix tools; those
+#               revisions are unknown here, facts ncs-west.yml:262-267; 'west list | grep
+#               "^tools/"' after the host build); any allowlisted zephyr module whose
+#               revision in zephyr/west.yml is not a SHA (see above); the FILES of the Python
+#               packages other than west's lock (pip_constraints() pins their versions, v2, but
+#               not their hashes; a package build 5b did not install – e.g. a new dependency of an
+#               edited requirement file – is not pinned at all and resolves from PyPI; the
+#               lock's 9 name==version lines – west 1.4.0 and its 8 dependencies – lead the -c file,
+#               so the build requirements cannot move them: a conflict fails pip loudly instead of
+#               replacing a hashed wheel with an unhashed one; NRF-8 TOP 2); the build backend
+#               pip fetches to build docopt's sdist (setuptools/wheel, in pip's isolated build
+#               env): from PyPI, unhashed, not covered by --require-hashes (NRF-8 TOP 3;
+#               [MEMORY], conf 5). MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log): docopt's
+#               sdist was built that way ("Downloading docopt-0.6.2.tar.gz", "Installing build
+#               dependencies: … done", "Successfully built docopt"). Still VERIFY BEFORE USE:
+#               the setuptools/wheel VERSIONS – pip does not print them without -v, so the
+#               log does not name them (the stricter fix, a hashed setuptools then
+#               --no-build-isolation, is not done in v1, v2 or v3).
+#   mechanism: NCS_FREEZE_SHA256 = the sha256 of the NORMALISED 'west manifest --freeze
+#     --active-only' (freeze_norm sorts the group-filter items, D-155; BUILD-INFO 'west-freeze
+#     normalised sha256', the build log prints the whole freeze; empty: record only, set: a mismatch
+#     fails the build – set since v3, NRF-22 item 1); pip_constraints() = a constraints block (filled in v2;
+#     /opt/ncs3-4/pip-constraints.txt is always written: the lock's 9 name==version lines, then the
+#     block's lines, and the requirements install gets -c with it; BUILD-INFO names its sha256).
+#     Done in v2 (NRF-20 item 4): BUILD-INFO-5b line 1 -> NCS_COMMIT, its '--- pip freeze' lines ->
+#     pip_constraints() (minus the lock's 9). Done in v3 (NRF-22 item 1): NCS_FREEZE_SHA256 = the
+#     normalised freeze sha256 on which host builds 4 and 5b agree (see NCS_FREEZE_SHA256). Hashes (pip
+#     --require-hashes) for the requirements beyond west's lock only later, if pip accepts them
+#     for this set: NOT done in v1, v2 or v3.
+#   zephyr's west lock was compiled '--universal --python-version 3.12' (facts
+#     requirements-west.txt:2) and the image's Debian python3 is newer. MEASURED (first host
+#     build, 2026-12-25-ubuntu-ncs3-4-build-1.log): the hashed install of the lock's 9 lines worked on the image's
+#     Python – pip took the pyyaml-6.0.3-cp313-cp313-manylinux… wheel (so Python 3.13,
+#     [INFERENCE] from the wheel tag), built docopt 0.6.2 from its sdist, and ended "Successfully
+#     installed colorama-0.4.6 docopt-0.6.2 packaging-26.0 pykwalify-1.8.0
+#     python-dateutil-2.9.0.post0 pyyaml-6.0.3 ruamel-yaml-0.19.1 six-1.17.0 west-1.4.0". Should a
+#     later image's Python fall outside the lock's hashes, the hashed install fails LOUDLY in
+#     build() before west init, naming the Python version (BUILD-INFO 'python' records it on
+#     success); then pin west==1.4.0 without hashes or a matching python.
+#
+# Layout (everything below /opt/ncs3-4, read-only in the image):
+#   zephyr-sdk-<ver>/  Zephyr SDK minimal bundle + the arm-zephyr-eabi toolchain only. Not
+#                      registered in ~/.cmake/packages (setup.sh -c would write into the build HOME,
+#                      which is discarded): the wrappers set ZEPHYR_SDK_INSTALL_DIR instead.
+#                      Toolchain folder (NRF-5, finding 5, D-98 c): derived from the asset name. SDK
+#                      1.0.1 names it toolchain_gnu_linux-<arch>_arm-zephyr-eabi.tar.xz (facts
+#                      sha256.sum:43), next to bundles named _minimal/_gnu/_llvm (:152-154): the
+#                      word after 'toolchain_' (gnu) is taken as a subfolder, so the toolchain must end
+#                      up as zephyr-sdk-<ver>/gnu/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc. ASSUMPTION
+#                      (conf 5, [INFERENCE] from the names; the tarball's content is not in the facts
+#                      bundle): build() reads the tarball's top folder – 'gnu/' is unpacked at the SDK
+#                      root, 'arm-zephyr-eabi/' into gnu/, anything else fails. Whether Zephyr's cmake
+#                      finds it there is then settled in build(): it builds selftest-zephyr once
+#                      (--no-sysbuild, into /tmp/dl, discarded) and fails if that build or its UF2 check
+#                      fails, instead of the first failure showing up in verify.
+#   ncs/               west workspace at v3.4.3. 'west init -m sdk-nrf --mr v3.4.3' clones the
+#                      manifest repo ncs/nrf in full (history and tags; ASSUMPTION, recalled: init
+#                      has no depth option). Only 'west update --narrow --fetch-opt=--depth=1' is
+#                      shallow: the other projects at their manifest revision, no other branches/
+#                      tags. Projects: NCS's own group-filter as its west.yml sets it (facts
+#                      ncs-west.yml:44-53, left untouched), minus matter (NRF-5, finding 7, D-98 e):
+#                      sdk-connectedhomeip with its submodules has no group, so the group-filter
+#                      fetches it (facts ncs-west.yml:161-174); build() sets 'west config
+#                      manifest.project-filter -- -matter' before west update. MEASURED (first
+#                      host build, 2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): west took the filter
+#                      – west update fetched 51 projects, none of them matter (no '=== updating
+#                      matter' line), and build()'s two matter checks after the update passed (it
+#                      reached the freeze step). If a west ignores it, matter is fetched and build()
+#                      FAILS after the update (modules/lib/matter exists, or 'west list' names
+#                      matter). 'west manifest --freeze --active-only' is in
+#                      BUILD-INFO. MEASURED on the first host build (D-136; host log
+#                      2026-12-25-ubuntu-ncs3-4-build-1.log, west 1.4.0): plain 'west manifest
+#                      --freeze' is REFUSED while manifest.project-filter is set ("FATAL ERROR:
+#                      "west manifest --freeze" is not (yet) supported when the
+#                      manifest.project-filter option is set. Add --active-only to freeze only the
+#                      projects currently active in the workspace."), so the old ASSUMPTION (NRF-6
+#                      new finding 5: west freezes with inactive projects) was wrong. build() runs
+#                      '--freeze --active-only': it freezes the active projects only (matter
+#                      excluded; the group-filtered ones too, [INFERENCE] from west's "currently
+#                      active"), which is exactly what west update checked out.
+#                      BabbleSim (D-139, host build 2, 2026-12-25-ubuntu-ncs3-4-build-2.log): NCS's
+#                      manifest has the project bsim (repo bsim_west, path tools/bsim) with NO
+#                      groups and an import (path-prefix tools; facts ncs-west.yml:262-267), so the
+#                      group-filter's -babblesim (:44-53) does not drop bsim itself – west update
+#                      cloned it (log :4077) – while the projects bsim imports were not fetched (no
+#                      '=== updating' line below tools/bsim/ among the 51). bsim_west's Makefile is a
+#                      symlink into those (components/common/Makefile) and dangles; setup's image
+#                      check rejected the image for exactly that one link (log :4998). Fix: build()
+#                      deletes only the links in BSIM_KNOWN_DANGLING after west update (exact target,
+#                      only while dangling; count and list in BUILD-INFO), and before BUILD-INFO
+#                      fails on ANY symlink below /opt/ncs3-4 that setup's image check would reject
+#                      (dangling, resolving into /tmp, /home, … or more than 40 hops). bsim stays
+#                      cloned: 'manifest.project-filter -bsim' was NOT chosen – whether west still
+#                      needs an inactive project's checkout to resolve its import (west list, west
+#                      manifest --freeze, Zephyr's module lookup through west) is not in the facts
+#                      ([MEMORY], conf 4). git status in tools/bsim shows the Makefile as deleted.
+#                      Not touched: nrf_hw_models and edtt (zephyr allowlist, facts ncs-west.yml:89,
+#                      105; no dangling link), nrfxlib, hal_nordic, zephyr.
+#                      ncs/.west/config (west's local config, D-147): manifest path/file, the
+#                      project-filter -matter, and zephyr.base = zephyr, which build() pre-sets with
+#                      'west config' before its selftest (v2, NRF-20 item 1; the key host build 5b's
+#                      selftest wrote, log :5018-5029) – no west run may write the file after that:
+#                      build() fails if the selftest's write shows in the mtime (find -newer) or, since
+#                      v3, in the file's sha256 (NRF-21 F.3); verify fails on a refused write in west's
+#                      output, matched without 'printf | grep -q' since v3 (NRF-21 F.1).
+#   venv/              Python venv: west from requirements-west.txt (written next to venv/, hashed,
+#                      see "What is pinned") + the build-only requirements (NRF-5, finding 12, D-98 f):
+#                      zephyr/scripts/requirements-base.txt ("BASE: required to build or create images
+#                      with zephyr", facts zephyr/scripts/requirements-base.txt:1) and nrf/scripts/
+#                      requirements-base.txt + requirements-build.txt (what nrf/scripts/requirements.txt
+#                      includes, facts ncs-requirements.txt:1-2). Not zephyr's umbrella requirements.txt,
+#                      which adds build-test, run-test, extras and compliance (facts zephyr/scripts/
+#                      requirements.txt:1-5). The two nrf files are not in the facts bundle: build()
+#                      follows their -r/-c includes and fails if one pulls in a left-out zephyr file.
+#                      Versions as host build 5b installed them (pip_constraints(), v2; west and its 8
+#                      dependencies held at the lock's versions by -c),
+#                      no hashes; 'pip freeze' and the
+#                      'west' and 'python' lines in BUILD-INFO
+#   selftest-bare/     track 1: main.c + startup.c + linker script (FLASH 0x27000/0xC6000, RAM
+#                      0x20006000/0x3A000 as fw/m1/xiao_nrf52840_s140v7.ld:19-22), the project's CFLAGS
+#                      (fw/m1/Makefile:68-80), UF2 with -b 0x27000 -f 0xADA52840 -c (fw/m1/Makefile:30-32,150-151)
+#                      via the workspace's zephyr/scripts/build/uf2conv.py (build() fails if its
+#                      uf2families.json is missing, NRF-6 Q2). Built by verify, never flashed
+#   selftest-zephyr/   track 2: minimal app, CONFIG_BUILD_OUTPUT_UF2=y, board xiao_ble. Built once by build()
+#                      (--no-sysbuild, discarded) and by verify (--no-sysbuild with -d, --no-sysbuild
+#                      without -d in a fresh folder and again from inside its build folder, and the
+#                      default build), never flashed. verify also builds the workspace's Bluetooth LE
+#                      sample BLE_SAMPLE for xiao_ble (--no-sysbuild, hard: UF2 check, CONFIG_BT=y and
+#                      CONFIG_BT_LL_SOFTDEVICE=y in its .config; NRF-14 item 5), never flashed
+#   bin/west-ncs       wrapper: the env below, then west "$@"; after 'west-ncs build' it checks
+#                      every zephyr.uf2 below the build folder (see "UF2 check"); refuses flash, debug,
+#                      debugserver, attach, rtt and build -t flash|debug|debugserver|attach|rtt (exit 4)
+#   bin/ncs-env        wrapper: the env below, then "$@" (e.g. ncs-env cmake …, ncs-env arm-zephyr-eabi-gcc …);
+#                      refuses west build, ninja and cmake --build (exit 4, use west-ncs) and west
+#                      flash/debug/debugserver/attach/rtt (exit 4, build only)
+#   BUILD-INFO         versions (incl. west and python), commits, checksums, the frozen manifest, pip freeze, sizes
+# Size: the project's own estimate for track 2 is ~8-10 GB (fw/TOOLCHAIN.md:29, not shallow);
+#   this image's real size is in BUILD-INFO ('--- sizes': SDK, workspace, venv, and one line per west
+#   project path). Not measured yet.
+#
+# Run time (the box has no network, only the session proxy):
+#   - no flashing, no nrfutil, no J-Link: nrfutil subcommands self-download to ~/.nrfutil
+#     (fw/TOOLCHAIN.md:96) – offline that fails, and the build HOME is discarded; J-Link needs
+#     SEGGER's licence download and host udev rules. Both stay optional for the project
+#     (plichtenheft_fw_draft_log.md:629): UF2 is the flash path, USB CDC the log path.
+#   - 'west-ncs update' (and west init, pip install) needs the network: fails in the box, and the
+#     workspace is read-only anyway. A new module or NCS version = edit here + image rebuild.
+#   - Build outputs go to your project folder in /work; caches to the session home.
+#   - Both 'west-ncs build -b xiao_ble --no-sysbuild <app>' and the default (sysbuild) build are
+#     checked hard by verify (NRF-5, finding 4, D-98 d): NCS's xiao_ble ships a pm_static.yml with
+#     app at 0x27000 (facts zephyr/xiao_ble/pm_static.yml:8-10), so the Partition Manager of a
+#     sysbuild build must give the same base; the UF2 check below refuses a wrong base either way.
+#   - Flash map, NCS vs. the project (D-98 d): NCS's xiao_ble app partition is 0x27000 + 0xC5000,
+#     i.e. it ENDS AT 0xEC000; 0xEC000-0xF4000 is Zephyr settings storage, 0xF4000-0x100000 the
+#     UF2 bootloader (facts pm_static.yml:4-18, "Mirror of partitions defined in
+#     nrf52840_partition_uf2_sdv7.dtsi", :1). The project's bare-metal fw/m1 links up to 0xED000
+#     (FLASH 0x27000 + 0xC6000, fw/m1/xiao_nrf52840_s140v7.ld:19-22) – 4 KiB more, into what NCS
+#     uses for settings. So the track-2 UF2 checks end at NCS_APP_END 0xEC000, the track-1 check
+#     at APP_END 0xED000. A bare-metal image that uses that last page and a Zephyr image with
+#     settings must not be mixed on one board without erasing settings first.
+#   UF2 check: after a successful 'west-ncs build', each zephyr.uf2 below the build folder (-d/
+#     --build-dir; else the cwd if it holds CMakeCache.txt; else west's build.dir-fmt if it is a
+#     plain folder; else ./build) must start at NRF_UF2_BASE (default 0x27000), carry family
+#     NRF_UF2_FAMILY (0xADA52840) in every block, end at or below NRF_UF2_END (default 0xEC000,
+#     the end of NCS's app partition, see the flash map above) and hold a vector table (initial
+#     SP in RAM, odd reset vector inside the app).
+#     Otherwise the wrapper exits 3: an image at 0x26000 "flashes over UF2 without complaint and
+#     then never runs" (fw/TOOLCHAIN.md:61). Exit 4: no zephyr.uf2 was checked after a successful
+#     build, or (before building) the build folder cannot be told (build.dir-fmt with a
+#     {placeholder}: pass -d). Not exit 4 (D-98 h): a build with -t/--target TARGET or
+#     --cmake-only, which produces no image – it ends rc 0 with a note when no zephyr.uf2 exists
+#     (a zephyr.uf2 that does exist is still checked). NRF_UF2_BASE=off skips the check (e.g. an
+#     MCUboot image, or a build with CONFIG_BUILD_OUTPUT_UF2 off).
+#   The guard prevents accidents, not intent. Gaps (NRF-6 new finding 8; see also ncs-env below):
+#     after one checked build, a bare 'ninja -C build' (Debian's ninja on PATH, the toolchain in
+#     the CMake cache) rebuilds – and re-runs cmake on a prj.conf change – with no UF2 check; so
+#     do 'ncs-env sh -c …', 'python3 -m west' and a Makefile generator. Rebuild with west-ncs
+#     build before copying a .uf2 to the board.
+#
+# Devices: none needed to build. Logs: start the session with --serial on a USB-UART bridge
+#   (like the ESP board's CP2102N), e.g. the XIAO's UART pins on a CP210x/FTDI cable with a USB
+#   serial number. The XIAO's native USB CDC port re-enumerates on every reset and bootloader
+#   entry – the box keeps a dead node then (README "Re-enumeration"): restart the session
+#   (claude-box-start --recover) or read it on the host.
+# Project rule, as a note: NEVER flash over SWD – a chip-erase wipes the UF2 bootloader
+#   (fw/m1/Makefile:13-15, plichtenheft_fw_draft_log.md:538-542). This image has no SWD tools.
+#
+# Trust: build downloads from github.com: sdk-nrf and every project of its west manifest (tags/
+# SHAs as the manifest names them; nrf's commit pinned by NCS_COMMIT since v2; zephyr's commit
+# pinned by ZEPHYR_COMMIT; the whole active manifest – tag revisions included – by the normalised
+# freeze sha256 NCS_FREEZE_SHA256 since v3), the Zephyr SDK release assets (sha256 against the release's own
+# sha256.sum, and that file pinned by SDK_SUM_SHA256); Python packages from PyPI (west and its
+# dependencies by zephyr's hashed lock; the rest at build 5b's versions by pip_constraints() since v2,
+# no hashes; recorded by pip freeze).
+
+set -euo pipefail
+P=/opt/ncs3-4
+NCS_TAG=v3.4.3
+# the sdk-nrf commit of NCS_TAG: host build 5b's BUILD-INFO line 1 (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:1,
+# "ncs3-4 v3.4.3 6df3695c…"; the same commit as west init's "switching to" on host build 1; NRF-20 item 4)
+NCS_COMMIT="6df3695c42f7e3d0ae1d1a2632b3754c49e934f8"
+NCS_URL=https://github.com/nrfconnect/sdk-nrf
+ZEPHYR_EXPECT=4.4        # VERSION_MAJOR.VERSION_MINOR of the workspace's zephyr/VERSION
+SDK_VERSION=1.0.1
+SDK_URL=https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v$SDK_VERSION
+# sha256 of sdk-ng v$SDK_VERSION's sha256.sum as fetched by the user on the host 2026-12-24 (facts bundle
+# D-97; D-98 a). Empty would mean: take the published file as it is (BUILD-INFO records its sha256)
+SDK_SUM_SHA256="ea547002a221dc5eceec908feab1c04977bb95589e22b6bfc6d6661c0cf7456a"
+# the commit of ncs/zephyr after west update: the manifest's revision ncs-v3.4.3 (facts ncs-west.yml:66-68)
+# resolved on 2026-12-24 (facts zephyr-commit.txt:1; D-98 a). Empty: record only
+ZEPHYR_COMMIT="d3802faa1ae4b60a4434cd87329bd100164d8a91"
+# where that revision lives: the manifest's zephyr project (facts ncs-west.yml:64-66 name zephyr,
+# repo-path sdk-zephyr, revision ncs-v3.4.3; remote ncs by default, :41-42, url-base :21-22).
+# build() compares the tag's commit with ZEPHYR_COMMIT BEFORE west update (NRF-6 new finding 4)
+ZEPHYR_REV=ncs-v3.4.3
+ZEPHYR_URL=https://github.com/nrfconnect/sdk-zephyr
+SDK_DIR=$P/zephyr-sdk-$SDK_VERSION
+# sha256 of the NORMALISED 'west manifest --freeze --active-only' (freeze_norm: the group-filter items
+# sorted; D-155, NRF-20 item 3; BUILD-INFO 'west-freeze normalised sha256'; findings 3, D-98 g; D-136).
+# Empty: recorded, not compared. Set: a mismatch FAILS the build (a moved tag in the manifest).
+# PINNED in v3 (Gibbs, NRF-22 item 1; D-155, D-166) – two host builds agree on it. Evidence [MEASURED,
+# Gibbs in the box, team/nrf-plugin/freeze-perm-test.py, python3 -I, Python 3.13.5; re-run by McGee
+# for NRF-22 with the same result]: of the 5040 orders of the 7 top-level group-filter lines of
+# host build 5b's freeze (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt:26-304), exactly one reproduces
+# host build 4's raw sha256 6c229c10…0721c32 (2026-12-26-ubuntu-ncs3-4-build-4.log:4484) – -babblesim,
+# -find-my, -doc-internal, -dragoon, -libmodem, -nrf-802154, -bsec – and the text as it stands
+# reproduces build 5b's fc3b3477…e634 (build-5b log :4569). So builds 4 and 5b differ ONLY in that
+# order, and both normalise to this value
+NCS_FREEZE_SHA256="9b2960990a2e08c7ea92b4ee5e57771351e312867a95a362833d7ddea0094bca"
+# sha256 of $P/ncs/.west/config as host build 5b's selftest left it (MEASURED, 2026-12-26-ubuntu-ncs3-4-build-5b.log
+# :5019, the 'after' value; D-147, NRF-20 item 1). Informational: build() logs whether the pre-set file equals it
+WEST_CFG_5B_SHA256="79a3a552e12b02b816d966caf0c9689708dfde1d812271e599c76ef467b33943"
+# BabbleSim (D-139): the symlinks below ncs/ that west update leaves dangling and build() deletes,
+# 'PATH-in-ncs=TARGET' (exact readlink text). Only these, only while they dangle. Measured on host build 2
+# (2026-12-25-ubuntu-ncs3-4-build-2.log:4998, setup's only image-check complaint): bsim_west's Makefile
+# points into components/, whose projects NCS's group-filter -babblesim leaves out (see "Layout")
+BSIM_KNOWN_DANGLING=(tools/bsim/Makefile=components/common/Makefile)
+# build-only Python requirements (D-98 f; facts zephyr/scripts/requirements-base.txt, ncs-requirements.txt).
+# ASSUMPTION (conf 6, [MEMORY]): nrf's two files sit in nrf/scripts/ next to its requirements.txt
+REQ_FILES=(zephyr/scripts/requirements-base.txt nrf/scripts/requirements-base.txt nrf/scripts/requirements-build.txt)
+# west itself: zephyr's own hashed lock (facts zephyr/scripts/requirements-west.txt:1-108, embedded in
+# west_lock() below; NRF-6 new finding 3 / Q1), installed with --require-hashes before west init.
+# WEST_LOCK_SHA256 = sha256 of that facts file; build() fails if west_lock() no longer matches it
+WEST_VERSION=1.4.0
+WEST_LOCK_SHA256="8dca43c1238fe62453241aa666131968b61d63580c80d4deecdab46ea3fc01e1"
+# requirement files that must not be installed, not even through an include (D-98 f)
+REQ_LEFT_OUT='requirements(-(build-test|run-test|extras|compliance|actions))?\.txt'
+BOARD=xiao_ble
+APP_BASE=0x27000 UF2_FAMILY=0xADA52840 APP_END=0xED000 RAM_TOP=0x20040000
+# track 2's end: NCS's xiao_ble app partition 0x27000 + 0xC5000 (facts zephyr/xiao_ble/pm_static.yml:8-10; D-98 d)
+NCS_APP_END=0xEC000
+GUARD_TEXT='west-ncs: WRONG UF2'
+# verify's Bluetooth LE build (user 2026-12-25: "one major usecase is ble for the nrf"; NRF-14 item 5):
+# Zephyr's heart-rate peripheral sample, below ncs/. ASSUMPTION (conf 6, [MEMORY]; not in the facts
+# bundle): it exists at this path in NCS v3.4.3's zephyr and needs no board buttons or LEDs – verify
+# fails LOUDLY naming the path if it is missing. VERIFY BEFORE USE
+BLE_SAMPLE=zephyr/samples/bluetooth/peripheral_hr
+TC_BIN=""                # set by build(): the folder of arm-zephyr-eabi-gcc (on the wrappers' PATH)
+
+# uf2_py – the UF2 checker (Python, no single quotes: it is embedded in the west-ncs wrapper).
+# Args: FILE BASE FAMILY END [SP]. Block layout as the project's vendored uf2conv.py writes it
+# (fw/vendor/uf2conv.py:120-160: 8 little-endian words magic0 magic1 flags addr size blockno
+# numblocks familyid, data, magic end at byte 508; flag 0x2000 = family ID present).
+uf2_py() {
+  cat <<'EOF'
+import struct, sys
+f = sys.argv[1]
+base, fam, end = (int(a, 0) for a in sys.argv[2:5])
+sp = int(sys.argv[5], 0) if len(sys.argv) > 5 else None
+def bad(m):
+    print(f + ": " + m)
+    sys.exit(1)
+try:
+    with open(f, "rb") as fh:
+        d = fh.read()
+except OSError as e:
+    bad("cannot read: " + str(e))
+if not d or len(d) % 512:
+    bad("size %d is not a non-zero multiple of 512" % len(d))
+lo, hi, first = None, 0, None
+for i in range(len(d) // 512):
+    b = d[i * 512:(i + 1) * 512]
+    m0, m1, fl, addr, size, no, num, fid = struct.unpack("<8I", b[:32])
+    me = struct.unpack("<I", b[508:512])[0]
+    if (m0, m1, me) != (0x0A324655, 0x9E5D5157, 0x0AB16F30):
+        bad("block %d: not a UF2 block (magic)" % i)
+    if not fl & 0x2000:
+        bad("block %d: no family ID (flag 0x2000 not set)" % i)
+    if fid != fam:
+        bad("block %d: family 0x%08X, expected 0x%08X" % (i, fid, fam))
+    if not 0 < size <= 476:
+        bad("block %d: payload size %d" % (i, size))
+    if first is None:
+        first = (addr, b[32:32 + size])
+    lo = addr if lo is None else min(lo, addr)
+    hi = max(hi, addr + size)
+if lo != base or first[0] != base:
+    bad("starts at 0x%X (first block 0x%X), expected 0x%X - a wrong base flashes and never runs" % (lo, first[0], base))
+if hi > end:
+    bad("ends at 0x%X, beyond 0x%X" % (hi, end))
+if len(first[1]) < 8:
+    bad("first block too short for a vector table")
+w0, w1 = struct.unpack("<2I", first[1][:8])
+if sp is not None and w0 != sp:
+    bad("initial SP 0x%08X, expected 0x%08X" % (w0, sp))
+if not 0x20000000 < w0 <= 0x20040000:
+    bad("initial SP 0x%08X not in RAM 0x20000000-0x20040000" % w0)
+if not (w1 & 1 and base <= (w1 & ~1) < end):
+    bad("reset vector 0x%08X is not a Thumb address in 0x%X-0x%X" % (w1, base, end))
+print("%s: start 0x%X, end 0x%X, %d blocks, family 0x%08X, SP 0x%08X, reset 0x%08X" % (f, lo, hi, len(d) // 512, fam, w0, w1))
+EOF
+}
+uf2_check() { /usr/bin/python3 -I -c "$(uf2_py)" "$@"; }
+
+ncs_env() {  # the run-time environment of both wrappers; TC_BIN: the arm-zephyr-eabi bin folder (build sets it)
+  cat <<EOF
+export ZEPHYR_BASE=$P/ncs/zephyr
+export ZEPHYR_TOOLCHAIN_VARIANT=zephyr
+export ZEPHYR_SDK_INSTALL_DIR=$SDK_DIR
+export VIRTUAL_ENV=$P/venv
+export PATH=$P/venv/bin${TC_BIN:+:$TC_BIN}:\$PATH
+export PYTHONDONTWRITEBYTECODE=1
+EOF
+  ncs_user_cache
+}
+
+# ncs_user_cache – the wrappers' part (after the env, before west or cmake runs) that gives Zephyr's
+# cmake a writable user cache (D-143, CONFIRMED DEFECT on host build 3). Evidence, host log
+# 2026-12-26-ubuntu-ncs3-4-build-3.log: build()'s selftest (HOME=/tmp/h, made by 'mkdir -p /tmp/h',
+# no .cache in it, :4011) printed "-- Cache files will be written to: /opt/ncs3-4/ncs/zephyr/.cache"
+# (:4693), and so did verify's zb1 (HOME=/home/box, a fresh writable tmpfs, setup:2364) (:5024),
+# which then failed: "file failed to open for writing (Read-only file system):
+# /opt/ncs3-4/ncs/zephyr/.cache/ToolchainCapabilityDatabase/…" (:5045-5048). So a writable but EMPTY
+# home is not taken ([FILE], the log). MEASURED since host build 4 (2026-12-26-ubuntu-ncs3-4-build-4.log,
+# ebdaf75, plugin sha256 e75401f5…3d07a4 at :4012): with this step in the wrapper, i.e. $HOME/.cache
+# existing in the same fresh /tmp/h, the selftest printed "-- Cache files will be written to:
+# /tmp/h/.cache/zephyr" (:4695) and build() found the cache there (:4932) – so the "must EXIST" part
+# and the <dir>/zephyr name are [MEASURED] (build 3 :4693/:5024 without it vs build 4 :4695 with it).
+# The rest of the rule stays ASSUMPTION (conf 6, [MEMORY]; Zephyr's cmake/modules/user_cache.cmake
+# and scripts/build/dir_is_writeable.py are NOT in the facts bundle): user_cache.cmake tries
+# LOCALAPPDATA/.cache, then HOME/.cache, takes the first that exists and is writable
+# (dir_is_writeable.py), else falls back to ${ZEPHYR_BASE}/.cache; a USER_CACHE_DIR already set is
+# kept. DISPUTED, [MEMORY] on both sides (NRF-17 TOP 2): "XDG_CACHE_HOME is not read" (McGee, conf 6)
+# vs "the Linux branch checks XDG_CACHE_HOME first" (Franks, conf 4). Either way harmless here: setup
+# forbids XDG_* in a plugin's env (setup:405), and a writable XDG_CACHE_HOME would only move the
+# cache there; this step creates $HOME/.cache whatever XDG_CACHE_HOME says. Settle it from
+# user_cache.cmake in the facts bundle. If the rule is wrong it FAILS LOUDLY on the
+# host: build() fails after its selftest unless the cache is in $HOME/.cache/zephyr and nothing
+# was written below $P, and verify fails after step 2 unless it is in $HOME/.cache/zephyr.
+# Not covered: a bare cmake run outside both wrappers (no mkdir; a fresh home then fails like D-143).
+ncs_user_cache() {
+  cat <<'EOF'
+if [ -z "${HOME:-}" ] || ! mkdir -p -- "$HOME/.cache" 2>/dev/null || [ ! -w "$HOME/.cache" ]; then
+  echo "ncs3-4: no writable \$HOME/.cache (HOME='${HOME:-}') – Zephyr's cmake falls back to \$ZEPHYR_BASE/.cache, which is read-only in this image, and its configure step fails (D-143); set HOME to a writable folder" >&2
+fi
+EOF
+}
+
+# west_ncs_run – the west-ncs wrapper's part after the env: flash, debug, debugserver, attach, rtt
+# and 'build -t flash|debug|debugserver|attach|rtt' (-tX, --target=X too) exit 4 before west runs
+# (build only, flashing on the host; NRF-6 new finding 2); any other command but 'build' is exec'd;
+# 'build' runs, and on success every zephyr.uf2 below its build folder goes through the UF2 check
+# (exit 3 on a wrong one). The build folder: -d DIR, -dDIR, --build-dir DIR, --build-dir=DIR after
+# the command word. Words after '--' (cmake args) are not parsed. -z/--zephyr-base before the
+# command take a value. Without -d (NRF-4, finding 1 – the check must not be skippable silently):
+#   1. the cwd holds CMakeCache.txt -> the cwd is the build folder ('cd build && west-ncs build');
+#   2. else 'west config build.dir-fmt' (read offline from west's config files): unset -> ./build;
+#      a plain value -> that folder; a value with a {placeholder}, or west config failing in any
+#      other way -> exit 4 BEFORE the build (the output folder is not known: pass -d);
+#   3. a build that ends rc 0 with no zephyr.uf2 checked -> exit 4 (e.g. CONFIG_BUILD_OUTPUT_UF2
+#      off: set NRF_UF2_BASE=off), except with -t/--target TARGET (-tX, --target=X) or --cmake-only
+#      (no image produced, D-98 h): then rc 0 and a note.
+# -h/--help (before '--') is exec'd unchanged: help builds nothing (NRF-6 new finding 1).
+# ASSUMPTION (conf 6, [MEMORY]): -t/--target and --cmake-only are west build's option names –
+# verify fails unless 'west-ncs build -h' lists both (NRF-6 new finding 1), so the image build's
+# verify settles it against the real west.
+# ASSUMPTION (conf 5, [MEMORY]): west build without -d uses the cwd when it is a build folder,
+# else build.dir-fmt (default 'build'); 'west config KEY' prints nothing and exits 1 when unset.
+# verify runs this path against the real west (a build in a fresh folder without -d, then
+# 'west-ncs build' inside that build folder) and fails if either rc or checked file differs.
+west_ncs_run() {
+  printf "_ncs_uf2_src='%s'\n" "$(uf2_py)"
+  cat <<'EOF'
+_ncs_cmd="" _ncs_bdir="" _ncs_next="" _ncs_noimg="" _ncs_help="" _ncs_dev=""
+_ncs_tgt() { case $1 in flash|debug|debugserver|attach|rtt) _ncs_dev=1 ;; esac; }
+for _ncs_a in "$@"; do
+  if [ -n "$_ncs_next" ]; then
+    [ "$_ncs_next" = d ] && _ncs_bdir=$_ncs_a
+    [ "$_ncs_next" = t ] && _ncs_tgt "$_ncs_a"
+    _ncs_next=""; continue
+  fi
+  [ "$_ncs_a" = -- ] && break
+  case $_ncs_a in -h|--help) _ncs_help=1 ;; esac
+  if [ -z "$_ncs_cmd" ]; then
+    case $_ncs_a in
+      -z|--zephyr-base) _ncs_next=skip ;;
+      -*) ;;
+      *) _ncs_cmd=$_ncs_a ;;
+    esac
+  elif [ "$_ncs_cmd" = build ]; then
+    case $_ncs_a in
+      -d|--build-dir) _ncs_next=d ;;
+      --build-dir=*) _ncs_bdir=${_ncs_a#--build-dir=} ;;
+      -d?*) _ncs_bdir=${_ncs_a#-d} ;;
+      -t|--target) _ncs_next=t; _ncs_noimg=1 ;;
+      --target=*) _ncs_tgt "${_ncs_a#--target=}"; _ncs_noimg=1 ;;
+      -t?*) _ncs_tgt "${_ncs_a#-t}"; _ncs_noimg=1 ;;
+      --cmake-only) _ncs_noimg=1 ;;
+    esac
+  fi
+done
+case $_ncs_cmd in flash|debug|debugserver|attach|rtt) _ncs_dev=1 ;; esac
+if [ -n "$_ncs_dev" ]; then
+  echo "west-ncs: refusing '$*' – this image builds only; flash on the host (copy the .uf2 to the XIAO's UF2 drive, D-92)" >&2
+  exit 4
+fi
+[ "$_ncs_cmd" = build ] && [ -z "$_ncs_help" ] || exec west "$@"
+_ncs_off=""; [ "${NRF_UF2_BASE:-}" = off ] && _ncs_off=1
+if [ -z "$_ncs_bdir" ] && [ -z "$_ncs_off" ]; then
+  if [ -f CMakeCache.txt ]; then
+    _ncs_bdir=.
+  else
+    _ncs_frc=0; _ncs_fmt=$(west config build.dir-fmt) || _ncs_frc=$?
+    if [ -z "$_ncs_fmt" ] && { [ "$_ncs_frc" = 0 ] || [ "$_ncs_frc" = 1 ]; }; then
+      _ncs_bdir=build
+    elif [ "$_ncs_frc" = 0 ] && [[ $_ncs_fmt != *[{}]* ]]; then
+      _ncs_bdir=$_ncs_fmt
+    else
+      echo "west-ncs: cannot tell the build folder (west config build.dir-fmt: rc $_ncs_frc, '${_ncs_fmt}') – not building; pass -d DIR (or NRF_UF2_BASE=off to skip the UF2 check)" >&2
+      exit 4
+    fi
+  fi
+fi
+_ncs_rc=0; west "$@" || _ncs_rc=$?
+[ "$_ncs_rc" = 0 ] || exit "$_ncs_rc"
+if [ -n "$_ncs_off" ]; then echo "west-ncs: UF2 check skipped (NRF_UF2_BASE=off)" >&2; exit 0; fi
+_ncs_n=0
+while IFS= read -r -d '' _ncs_u; do
+  _ncs_n=$((_ncs_n + 1))
+  if _ncs_o=$(/usr/bin/python3 -I -c "$_ncs_uf2_src" "$_ncs_u" "${NRF_UF2_BASE:-0x27000}" "${NRF_UF2_FAMILY:-0xADA52840}" "${NRF_UF2_END:-0xEC000}"); then
+    echo "west-ncs: UF2 ok – $_ncs_o" >&2
+  else
+    echo "west-ncs: WRONG UF2 – $_ncs_o" >&2
+    echo "west-ncs: do not flash it (the XIAO's app base is 0x27000, fw/TOOLCHAIN.md §1). Check the code partition (build/…/zephyr/zephyr.dts, .config CONFIG_FLASH_LOAD_OFFSET); a sysbuild build: try --no-sysbuild. NRF_UF2_BASE=off skips this check." >&2
+    exit 3
+  fi
+done < <(find "$_ncs_bdir" -name zephyr.uf2 -type f -print0 2>/dev/null)
+if [ "$_ncs_n" = 0 ] && [ -n "$_ncs_noimg" ]; then
+  echo "west-ncs: no zephyr.uf2 below $_ncs_bdir – none expected (-t/--target or --cmake-only)" >&2
+  exit 0
+fi
+if [ "$_ncs_n" = 0 ]; then
+  echo "west-ncs: the build succeeded but no zephyr.uf2 below $_ncs_bdir was checked (CONFIG_BUILD_OUTPUT_UF2=y? a build that writes no UF2 on purpose: NRF_UF2_BASE=off) – exit 4" >&2
+  exit 4
+fi
+exit 0
+EOF
+}
+
+# ncs_env_run – the ncs-env wrapper's part after the env: runs "$@", except the commands that
+# would build without west-ncs's UF2 check (NRF-4, finding 1): west build (global options before the
+# command word skipped, -z/--zephyr-base with its value), ninja, and cmake --build – exit 4 with a
+# pointer to west-ncs; and west's device commands flash, debug, debugserver, attach, rtt – exit 4,
+# build only (NRF-6 new finding 2). Not caught: the same commands hidden in
+# a shell (ncs-env sh -c 'west build'), 'python3 -m west', make with a Makefile generator, and a
+# bare 'ninja -C build' outside ncs-env (Debian's ninja; NRF-6 new finding 8).
+ncs_env_run() {
+  cat <<'EOF'
+[ $# -gt 0 ] || { echo "usage: ncs-env COMMAND [ARG…] – runs it with the NCS/Zephyr SDK environment" >&2; exit 2; }
+_ncs_no() { echo "ncs-env: refusing '$*' – it would skip the UF2 check; build with west-ncs build (e.g. west-ncs build -b xiao_ble --no-sysbuild APP)" >&2; exit 4; }
+_ncs_dev() { echo "ncs-env: refusing '$*' – this image builds only; flash on the host (copy the .uf2 to the XIAO's UF2 drive, D-92)" >&2; exit 4; }
+case ${1##*/} in
+    west)
+      _ncs_skip=""
+      for _ncs_a in "${@:2}"; do
+        if [ -n "$_ncs_skip" ]; then _ncs_skip=""; continue; fi
+        case $_ncs_a in
+          -z|--zephyr-base) _ncs_skip=1 ;;
+          -*) ;;
+          build) _ncs_no "$@" ;;
+          flash|debug|debugserver|attach|rtt) _ncs_dev "$@" ;;
+          *) break ;;
+        esac
+      done ;;
+    ninja) _ncs_no "$@" ;;
+    cmake) for _ncs_a in "${@:2}"; do [ "$_ncs_a" = --build ] && _ncs_no "$@"; done ;;
+esac
+exec "$@"
+EOF
+}
+
+# sum_pick SUMFILE WORD WORD – the one line of a sha256sum file whose file name ends in .tar.xz and
+# contains both words, printed as "HASH NAME"; status 1 (message on stderr) for none or several,
+# or a name/hash that is not plain. A leading '*' (binary mode) is dropped from the name.
+sum_pick() {
+  local out n
+  out=$(awk -v a="$2" -v b="$3" '{ n = $2; sub(/^\*/, "", n)
+          if (NF == 2 && n ~ /\.tar\.xz$/ && index(n, a) && index(n, b)) print $1 " " n }' "$1")
+  n=$(printf '%s' "$out" | grep -c . || true)
+  if [ "$n" != 1 ]; then
+    echo "ncs3-4: $1 has $n .tar.xz assets with '$2' and '$3' (need exactly one)${out:+: ${out//$'\n'/, }}" >&2; return 1
+  fi
+  [[ $out =~ ^[0-9a-f]{64}\ [A-Za-z0-9._+-]+$ ]] || { echo "ncs3-4: unexpected line in $1: $out" >&2; return 1; }
+  printf '%s\n' "$out"
+}
+
+# zephyr_version FILE – "MAJOR.MINOR.PATCHLEVEL" from a VERSION file of 'KEY = value' lines (the
+# format of both zephyr/VERSION and nrf/VERSION: facts bundle D-97, zephyr/VERSION:1-3 and
+# ncs-VERSION:1-3); status 1 if a part is missing.
+zephyr_version() {
+  awk -F'=' '{ k = $1; v = $2; gsub(/[[:space:]]/, "", k); gsub(/[[:space:]]/, "", v); x[k] = v }
+             END { if (x["VERSION_MAJOR"] == "" || x["VERSION_MINOR"] == "" || x["PATCHLEVEL"] == "") exit 1
+                   print x["VERSION_MAJOR"] "." x["VERSION_MINOR"] "." x["PATCHLEVEL"] }' "$1" 2>/dev/null
+}
+
+fail() { echo "ncs3-4: $*" >&2; exit 1; }
+
+# freeze_norm – stdin: 'west manifest --freeze --active-only' output; stdout: the same text with the
+# items of the top-level 'group-filter:' list (lines '  - …' right below '  group-filter:') sorted
+# bytewise, every other line unchanged and in place (D-155, NRF-20 item 3). Why: host builds 4 and 5b
+# froze the same revisions (Gibbs: the 148 revision lines sorted are identical) but the raw sha256
+# differs (build-4 log :4484 6c229c10…1c32, build-5b log :4569 fc3b3477…e634), and the group-filter
+# order is the ONLY difference (MEASURED since NRF-22, see NCS_FREEZE_SHA256). Build 5b's freeze
+# (BUILD-INFO-5b :25-304, [FILE]; raw sha256 recomputed from it = fc3b3477…e634) lists the group-filter
+# as -nrf-802154, -find-my, -dragoon, -bsec, -babblesim, -libmodem, -doc-internal, while NCS's west.yml
+# has -nrf-802154, -dragoon, -find-my, -babblesim, -libmodem, -bsec, -doc-internal, +optional, +testing
+# (facts ncs-west.yml:44-53): a permutation, the '+' items dropped. SUSPECTED cause of the order (conf 7,
+# [INFERENCE]; west's source is not in the facts bundle, its internals [MEMORY]): west 1.4.0 builds the
+# frozen group-filter from a Python set of disabled groups, whose iteration order for str items depends
+# on the per-process hash seed (PYTHONHASHSEED random by default) – in the box, Python 3.13.5 iterates
+# a set of these 7 names in 387 different orders over 401 seeds (NRF-20, [MEASURED]). The list is a
+# set of distinct '-group' items, so its order carries no meaning here. Nothing else is normalised:
+# per-project 'groups:' lists (4-space indent), project order, urls, revisions, userdata stay as west
+# prints them – if they differ too, the normalised sha256 differs and the next build log (which prints
+# the whole freeze, D-155) shows where
+freeze_norm() {
+  LC_ALL=C awk '
+    function flush(  i, j, t) {
+      for (i = 2; i <= n; i++) { t = g[i]; for (j = i - 1; j >= 1 && g[j] > t; j--) g[j + 1] = g[j]; g[j + 1] = t }
+      for (i = 1; i <= n; i++) print g[i]
+      n = 0
+    }
+    gf && /^  - / { g[++n] = $0; next }
+    gf { flush(); gf = 0 }
+    { print }
+    $0 == "  group-filter:" { gf = 1 }
+    END { if (gf) flush() }'
+}
+
+# link_audit DIR LIST – prints "<dangling|out|loop|unreadable> LINK -> TARGET" for every symlink below
+# DIR that claude-box-setup's final image check would reject (D-139, NRF-14 item 2), so build() fails
+# early with its own message instead of setup after the final image. The same walk as setup's lchk
+# (claude-box-setup:859-900, rule text :789-796): each target resolved component by component, no
+# symlink followed by the OS; 'out' = through /tmp, /var/tmp, /home, /root, /work, /run, /dev/shm,
+# /proc or /sys; 'loop' = more than 40 hops; the same run-time targets allowed (/dev/null, …,
+# /dev/fd/N, /proc/self/fd/N, /proc/self/exe). Differences, all on purpose:
+#   - it resolves against the LIVE build container's root, not the committed image that setup mounts
+#     (NRF-15 TOP 1). The two differ where the RUN has mounts the image lacks: /dev's device nodes
+#     (setup expects /dev may be missing in the image, setup:881) and the bind-mounted /etc/hosts,
+#     /etc/resolv.conf and /etc/hostname ([INFERENCE] from podman's RUN mounts; not measured). A
+#     path that reaches one of those (other than the run-time targets above, which setup allows as
+#     exact strings) is reported 'dangling' here even if it resolves now – stricter than setup on
+#     purpose, so a link that only resolves in the RUN cannot pass here and fail setup;
+#   - $P, a path inside it and a folder above it are never 'out' (P=/opt/ncs3-4: neither it nor /opt
+#     is under a listed prefix, so this changes nothing in the real build; it lets the mock run with
+#     P below /tmp).
+# LIST: a scratch file for find's output (no process substitution)
+link_audit() {
+  local d=$1 list=$2 L T rest cur c nxt hops st RL
+  _la_forbidden() {
+    case $1 in "$P"|"$P"/*) return 1 ;; esac
+    case $P in "$1"/*) return 1 ;; esac
+    case $1 in /tmp|/tmp/*|/var/tmp|/var/tmp/*|/home|/home/*|/root|/root/*|/work|/work/*|/run|/run/*) return 0 ;;
+               /dev/shm|/dev/shm/*|/proc|/proc/*|/sys|/sys/*) return 0 ;; esac
+    return 1; }
+  _la_runtime() {
+    local n
+    case $1 in /dev/null|/dev/zero|/dev/full|/dev/random|/dev/urandom|/dev/tty|/dev/stdin|/dev/stdout|/dev/stderr) return 0 ;;
+               /proc/self/exe) return 0 ;;
+               /dev/fd/*) n=${1#/dev/fd/} ;;
+               /proc/self/fd/*) n=${1#/proc/self/fd/} ;;
+               *) return 1 ;; esac
+    case $n in ""|*[!0-9]*) return 1 ;; esac
+    return 0; }
+  find -P "$d" -type l -print0 > "$list" || { echo "scanfail find $d"; return 0; }
+  while IFS= read -r -d '' L; do
+    if ! T=$(readlink -- "$L"); then echo "unreadable $L"; continue; fi
+    rest=$T hops=0 st=ok
+    case $T in /*) cur= ;; *) cur=${L%/*} ;; esac
+    if _la_runtime "$T"; then rest=
+    elif _la_forbidden "$T"; then rest= st=out; fi
+    while [ -n "$rest" ]; do
+      c=${rest%%/*}
+      if [ "$c" = "$rest" ]; then rest=; else rest=${rest#*/}; fi
+      case $c in ""|.) continue ;; ..) cur=${cur%/*}; continue ;; esac
+      nxt=$cur/$c
+      if _la_forbidden "$nxt"; then st=out; break; fi
+      case $nxt in /dev/*|/etc/hosts|/etc/resolv.conf|/etc/hostname) st=dangling; break ;; esac
+      if [ -L "$nxt" ]; then
+        hops=$((hops + 1))
+        if [ "$hops" -gt 40 ]; then st=loop; break; fi
+        if ! RL=$(readlink -- "$nxt"); then st=dangling; break; fi
+        if [ -n "$rest" ]; then rest=$RL/$rest; else rest=$RL; fi
+        case $RL in /*) cur=; if _la_runtime "$rest"; then break; elif _la_forbidden "$rest"; then st=out; break; fi ;; esac
+      elif [ -d "$nxt" ]; then cur=$nxt
+      elif [ -z "$rest" ] && [ -e "$nxt" ]; then cur=$nxt
+      else st=dangling; break; fi
+    done
+    if [ "$st" != ok ]; then printf '%s %s -> %s\n' "$st" "$L" "$T"; fi
+  done < "$list"
+  rm -f -- "$list"
+}
+
+# pip_constraints – the pip constraints block (finding 2, D-98 g): 'name==version' lines. FILLED since
+# NRF-20 item 4 from host build 5b's BUILD-INFO '--- pip freeze' block (2026-12-26-ubuntu-ncs3-4-BUILD-INFO-5b.txt
+# :306-374, 69 lines, [FILE]): every one of the 69 lines is 'name==version' (checked, NRF-20); the 9 that
+# name a package of west's lock (colorama, docopt, packaging, pykwalify, python-dateutil, PyYAML,
+# ruamel.yaml, six, west – the same versions as the lock's lines, checked) are LEFT OUT: the lock's 9
+# lines already lead pip-constraints.txt, and a second line for the same package is not needed; the
+# other 60 follow, in pip freeze's order, byte for byte. No hashes: these are version pins only (pip's
+# requirements install is not --require-hashes; a file added on PyPI for a pinned version is not
+# caught – [MEMORY], conf 6: PyPI never lets a file of a release be replaced under the same name).
+# Comment and blank lines do not count. build() fails on a line that is not 'name==version' and on a
+# lock package (name compared PEP 503-normalised) at another version than the lock's.
+pip_constraints() {
+  cat <<'EOF'
+# host build 5b BUILD-INFO '--- pip freeze' (:306-374) without west's lock's 9 packages (NRF-20 item 4)
+anytree==2.13.0
+astroid==4.4.2
+attrs==26.1.0
+boolean.py==5.0
+canopen==2.4.1
+cbor2==6.3.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+clang-format==23.1.8
+click==8.5.1
+construct==2.10.70
+cryptography==51.0.1
+dill==0.4.1
+ecdsa==0.19.2
+grpcio==1.86.1
+grpcio-tools==1.86.1
+idna==3.22
+imagesize==2.0.2
+intelhex==2.3.0
+isort==9.0.2
+Jinja2==3.1.6
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+license-expression==30.4.4
+lxml==6.2.1
+MarkupSafe==3.0.4
+mccabe==0.7.0
+mypy_extensions==1.2.0
+nrf-regtool==9.2.1
+numpy==2.5.5
+patool==5.0.0
+platformdirs==4.16.0
+protobuf==7.37.1
+psutil==7.2.2
+pycparser==3.12
+pycryptodome==3.21.0
+pyelftools==0.33
+pylink-square==2.1.2
+pylint==4.2.1
+pyserial==3.5
+python-can==4.7.0
+python-debian==1.1.1
+python-dotenv==1.2.5
+python-magic==0.4.27
+referencing==0.37.0
+regex==2026.12.25
+requests==2.34.2
+reuse==6.3.0
+rpds-py==2026.12.2
+semver==3.2.2
+setuptools==84.2.1
+svada==2.2.1
+tomlkit==0.15.3
+tqdm==4.70.2
+typing_extensions==4.16.0
+unidiff==1.0.1
+urllib3==2.8.1
+wrapt==2.5.2
+zcbor==0.8.1
+EOF
+}
+
+# west_lock – zephyr's requirements-west.txt, byte for byte as in the facts bundle (D-97; facts
+# zephyr/scripts/requirements-west.txt:1-108): west==1.4.0 (:105-107) and its 8 dependencies, each
+# with sha256 hashes, compiled by uv for Python 3.12 (:2). Not from memory: copied from the file.
+west_lock() {
+  cat <<'EOF'
+# This file was autogenerated by uv via the following command:
+#    uv pip compile --universal --python-version 3.12 --generate-hashes requirements-west.in --output-file requirements-west.txt
+colorama==0.4.6 \
+    --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    # via west
+docopt==0.6.2 \
+    --hash=sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491
+    # via pykwalify
+packaging==26.0 \
+    --hash=sha256:00243ae351a257117b6a241061796684b084ed1c516a08c48a3f7e147a9d80b4 \
+    --hash=sha256:b36f1fef9334a5588b4166f8bcd26a14e521f2b55e6b9de3aaa80d3ff7a37529
+    # via west
+pykwalify==1.8.0 \
+    --hash=sha256:731dfa87338cca9f559d1fca2bdea37299116e3139b73f78ca90a543722d6651 \
+    --hash=sha256:796b2ad3ed4cb99b88308b533fb2f559c30fa6efb4fa9fda11347f483d245884
+    # via west
+python-dateutil==2.9.0.post0 \
+    --hash=sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3 \
+    --hash=sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427
+    # via pykwalify
+pyyaml==6.0.3 \
+    --hash=sha256:00c4bdeba853cc34e7dd471f16b4114f4162dc03e6b7afcc2128711f0eca823c \
+    --hash=sha256:0150219816b6a1fa26fb4699fb7daa9caf09eb1999f3b70fb6e786805e80375a \
+    --hash=sha256:02893d100e99e03eda1c8fd5c441d8c60103fd175728e23e431db1b589cf5ab3 \
+    --hash=sha256:02ea2dfa234451bbb8772601d7b8e426c2bfa197136796224e50e35a78777956 \
+    --hash=sha256:0f29edc409a6392443abf94b9cf89ce99889a1dd5376d94316ae5145dfedd5d6 \
+    --hash=sha256:10892704fc220243f5305762e276552a0395f7beb4dbf9b14ec8fd43b57f126c \
+    --hash=sha256:16249ee61e95f858e83976573de0f5b2893b3677ba71c9dd36b9cf8be9ac6d65 \
+    --hash=sha256:1d37d57ad971609cf3c53ba6a7e365e40660e3be0e5175fa9f2365a379d6095a \
+    --hash=sha256:1ebe39cb5fc479422b83de611d14e2c0d3bb2a18bbcb01f229ab3cfbd8fee7a0 \
+    --hash=sha256:214ed4befebe12df36bcc8bc2b64b396ca31be9304b8f59e25c11cf94a4c033b \
+    --hash=sha256:2283a07e2c21a2aa78d9c4442724ec1eb15f5e42a723b99cb3d822d48f5f7ad1 \
+    --hash=sha256:22ba7cfcad58ef3ecddc7ed1db3409af68d023b7f940da23c6c2a1890976eda6 \
+    --hash=sha256:27c0abcb4a5dac13684a37f76e701e054692a9b2d3064b70f5e4eb54810553d7 \
+    --hash=sha256:28c8d926f98f432f88adc23edf2e6d4921ac26fb084b028c733d01868d19007e \
+    --hash=sha256:2e71d11abed7344e42a8849600193d15b6def118602c4c176f748e4583246007 \
+    --hash=sha256:34d5fcd24b8445fadc33f9cf348c1047101756fd760b4dacb5c3e99755703310 \
+    --hash=sha256:37503bfbfc9d2c40b344d06b2199cf0e96e97957ab1c1b546fd4f87e53e5d3e4 \
+    --hash=sha256:3c5677e12444c15717b902a5798264fa7909e41153cdf9ef7ad571b704a63dd9 \
+    --hash=sha256:3ff07ec89bae51176c0549bc4c63aa6202991da2d9a6129d7aef7f1407d3f295 \
+    --hash=sha256:41715c910c881bc081f1e8872880d3c650acf13dfa8214bad49ed4cede7c34ea \
+    --hash=sha256:418cf3f2111bc80e0933b2cd8cd04f286338bb88bdc7bc8e6dd775ebde60b5e0 \
+    --hash=sha256:44edc647873928551a01e7a563d7452ccdebee747728c1080d881d68af7b997e \
+    --hash=sha256:4a2e8cebe2ff6ab7d1050ecd59c25d4c8bd7e6f400f5f82b96557ac0abafd0ac \
+    --hash=sha256:4ad1906908f2f5ae4e5a8ddfce73c320c2a1429ec52eafd27138b7f1cbe341c9 \
+    --hash=sha256:501a031947e3a9025ed4405a168e6ef5ae3126c59f90ce0cd6f2bfc477be31b7 \
+    --hash=sha256:5190d403f121660ce8d1d2c1bb2ef1bd05b5f68533fc5c2ea899bd15f4399b35 \
+    --hash=sha256:5498cd1645aa724a7c71c8f378eb29ebe23da2fc0d7a08071d89469bf1d2defb \
+    --hash=sha256:5cf4e27da7e3fbed4d6c3d8e797387aaad68102272f8f9752883bc32d61cb87b \
+    --hash=sha256:5e0b74767e5f8c593e8c9b5912019159ed0533c70051e9cce3e8b6aa699fcd69 \
+    --hash=sha256:5ed875a24292240029e4483f9d4a4b8a1ae08843b9c54f43fcc11e404532a8a5 \
+    --hash=sha256:5fcd34e47f6e0b794d17de1b4ff496c00986e1c83f7ab2fb8fcfe9616ff7477b \
+    --hash=sha256:5fdec68f91a0c6739b380c83b951e2c72ac0197ace422360e6d5a959d8d97b2c \
+    --hash=sha256:6344df0d5755a2c9a276d4473ae6b90647e216ab4757f8426893b5dd2ac3f369 \
+    --hash=sha256:64386e5e707d03a7e172c0701abfb7e10f0fb753ee1d773128192742712a98fd \
+    --hash=sha256:652cb6edd41e718550aad172851962662ff2681490a8a711af6a4d288dd96824 \
+    --hash=sha256:66291b10affd76d76f54fad28e22e51719ef9ba22b29e1d7d03d6777a9174198 \
+    --hash=sha256:66e1674c3ef6f541c35191caae2d429b967b99e02040f5ba928632d9a7f0f065 \
+    --hash=sha256:6adc77889b628398debc7b65c073bcb99c4a0237b248cacaf3fe8a557563ef6c \
+    --hash=sha256:79005a0d97d5ddabfeeea4cf676af11e647e41d81c9a7722a193022accdb6b7c \
+    --hash=sha256:7c6610def4f163542a622a73fb39f534f8c101d690126992300bf3207eab9764 \
+    --hash=sha256:7f047e29dcae44602496db43be01ad42fc6f1cc0d8cd6c83d342306c32270196 \
+    --hash=sha256:8098f252adfa6c80ab48096053f512f2321f0b998f98150cea9bd23d83e1467b \
+    --hash=sha256:850774a7879607d3a6f50d36d04f00ee69e7fc816450e5f7e58d7f17f1ae5c00 \
+    --hash=sha256:8d1fab6bb153a416f9aeb4b8763bc0f22a5586065f86f7664fc23339fc1c1fac \
+    --hash=sha256:8da9669d359f02c0b91ccc01cac4a67f16afec0dac22c2ad09f46bee0697eba8 \
+    --hash=sha256:8dc52c23056b9ddd46818a57b78404882310fb473d63f17b07d5c40421e47f8e \
+    --hash=sha256:9149cad251584d5fb4981be1ecde53a1ca46c891a79788c0df828d2f166bda28 \
+    --hash=sha256:93dda82c9c22deb0a405ea4dc5f2d0cda384168e466364dec6255b293923b2f3 \
+    --hash=sha256:96b533f0e99f6579b3d4d4995707cf36df9100d67e0c8303a0c55b27b5f99bc5 \
+    --hash=sha256:9c57bb8c96f6d1808c030b1687b9b5fb476abaa47f0db9c0101f5e9f394e97f4 \
+    --hash=sha256:9c7708761fccb9397fe64bbc0395abcae8c4bf7b0eac081e12b809bf47700d0b \
+    --hash=sha256:9f3bfb4965eb874431221a3ff3fdcddc7e74e3b07799e0e84ca4a0f867d449bf \
+    --hash=sha256:a33284e20b78bd4a18c8c2282d549d10bc8408a2a7ff57653c0cf0b9be0afce5 \
+    --hash=sha256:a80cb027f6b349846a3bf6d73b5e95e782175e52f22108cfa17876aaeff93702 \
+    --hash=sha256:b30236e45cf30d2b8e7b3e85881719e98507abed1011bf463a8fa23e9c3e98a8 \
+    --hash=sha256:b3bc83488de33889877a0f2543ade9f70c67d66d9ebb4ac959502e12de895788 \
+    --hash=sha256:b865addae83924361678b652338317d1bd7e79b1f4596f96b96c77a5a34b34da \
+    --hash=sha256:b8bb0864c5a28024fac8a632c443c87c5aa6f215c0b126c449ae1a150412f31d \
+    --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc \
+    --hash=sha256:bdb2c67c6c1390b63c6ff89f210c8fd09d9a1217a465701eac7316313c915e4c \
+    --hash=sha256:c1ff362665ae507275af2853520967820d9124984e0f7466736aea23d8611fba \
+    --hash=sha256:c2514fceb77bc5e7a2f7adfaa1feb2fb311607c9cb518dbc378688ec73d8292f \
+    --hash=sha256:c3355370a2c156cffb25e876646f149d5d68f5e0a3ce86a5084dd0b64a994917 \
+    --hash=sha256:c458b6d084f9b935061bc36216e8a69a7e293a2f1e68bf956dcd9e6cbcd143f5 \
+    --hash=sha256:d0eae10f8159e8fdad514efdc92d74fd8d682c933a6dd088030f3834bc8e6b26 \
+    --hash=sha256:d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f \
+    --hash=sha256:ebc55a14a21cb14062aa4162f906cd962b28e2e9ea38f9b4391244cd8de4ae0b \
+    --hash=sha256:eda16858a3cab07b80edaf74336ece1f986ba330fdb8ee0d6c0d68fe82bc96be \
+    --hash=sha256:ee2922902c45ae8ccada2c5b501ab86c36525b883eff4255313a253a3160861c \
+    --hash=sha256:efd7b85f94a6f21e4932043973a7ba2613b059c4a000551892ac9f1d11f5baf3 \
+    --hash=sha256:f7057c9a337546edc7973c0d3ba84ddcdf0daa14533c2065749c9075001090e6 \
+    --hash=sha256:fa160448684b4e94d80416c0fa4aac48967a969efe22931448d853ada8baf926 \
+    --hash=sha256:fc09d0aa354569bc501d4e787133afc08552722d3ab34836a80547331bb5d4a0
+    # via west
+ruamel-yaml==0.19.1 \
+    --hash=sha256:27592957fedf6e0b62f281e96effd28043345e0e66001f97683aa9a40c667c93 \
+    --hash=sha256:53eb66cd27849eff968ebf8f0bf61f46cdac2da1d1f3576dd4ccee9b25c31993
+    # via pykwalify
+six==1.17.0 \
+    --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \
+    --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
+    # via python-dateutil
+west==1.4.0 \
+    --hash=sha256:908a07ae7cc334a88cb2f069b430484dfdfdda0c3422d14b9e23a43030cf9cc6 \
+    --hash=sha256:9a625825a556b35e3aafabe0d96acd1c45f1db341b25dcccb254acd5b4b82f5e
+    # via -r requirements-west.in
+EOF
+}
+
+# req_tree FILE [DEPTH] – FILE and every file it includes with -r/--requirement/-c/--constraint
+# (relative to the including file), one per line, depth-first; status 1 (message on stderr) for an
+# included file that is missing or an include chain deeper than 8
+req_tree() {
+  local f=$1 d=${2:-0} l inc
+  [ "$d" -le 8 ] || { echo "ncs3-4: requirement includes deeper than 8 at $f" >&2; return 1; }
+  [ -f "$f" ] || { echo "ncs3-4: requirement file $f missing" >&2; return 1; }
+  printf '%s\n' "$f"
+  while IFS= read -r l || [ -n "$l" ]; do
+    [[ $l =~ ^[[:space:]]*(-r|--requirement|-c|--constraint)[[:space:]=]*([^[:space:]#]+) ]] || continue
+    inc=${BASH_REMATCH[2]}; [[ $inc == /* ]] || inc=$(dirname "$f")/$inc
+    req_tree "$(realpath -m "$inc")" $((d + 1)) || return 1
+  done < "$f"
+}
+
+# selftest_files UF2CONV – the two selftest projects below $P
+selftest_files() {
+  local b=$P/selftest-bare z=$P/selftest-zephyr
+  mkdir -p "$b" "$z/src"
+  cat > "$b/app.ld" <<'EOF'
+/* ncs3-4 plugin selftest: the XIAO nRF52840 app slot above S140 7.3.0, as the project's
+   fw/m1/xiao_nrf52840_s140v7.ld:19-22. Not meant to be flashed. */
+MEMORY
+{
+  FLASH (rx)  : ORIGIN = 0x00027000, LENGTH = 0x000C6000
+  RAM   (rwx) : ORIGIN = 0x20006000, LENGTH = 0x0003A000
+}
+ENTRY(Reset_Handler)
+SECTIONS
+{
+  .text : { KEEP(*(.vectors)) *(.text*) *(.rodata*) . = ALIGN(4); } > FLASH
+  .data : AT (ADDR(.text) + SIZEOF(.text)) { . = ALIGN(4); _sdata = .; *(.data*) . = ALIGN(4); _edata = .; } > RAM
+  _sidata = LOADADDR(.data);
+  .bss (NOLOAD) : { . = ALIGN(4); _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; } > RAM
+  _estack = ORIGIN(RAM) + LENGTH(RAM);
+  /DISCARD/ : { *(.ARM.exidx*) *(.ARM.attributes) }
+}
+EOF
+  cat > "$b/startup.c" <<'EOF'
+/* ncs3-4 plugin selftest: two vector entries and the .data/.bss setup. No peripheral register is
+   touched. Not meant to be flashed. */
+#include <stdint.h>
+extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss, _estack;
+int main(void);
+void Reset_Handler(void);
+__attribute__((section(".vectors"), used))
+const void *const g_vectors[] = { (const void *)&_estack, (const void *)Reset_Handler };
+void Reset_Handler(void)
+{
+    uint32_t *src = &_sidata;
+    for (uint32_t *dst = &_sdata; dst < &_edata;)
+        *dst++ = *src++;
+    for (uint32_t *dst = &_sbss; dst < &_ebss;)
+        *dst++ = 0;
+    main();
+    for (;;)
+        ;
+}
+EOF
+  cat > "$b/main.c" <<'EOF'
+#include <stdint.h>
+volatile uint32_t nrf_selftest_counter;
+int main(void)
+{
+    for (;;)
+        nrf_selftest_counter++;
+}
+EOF
+  # recipes start with '>' (.RECIPEPREFIX): no tabs to lose in this file
+  sed "s#@UF2CONV@#$1#" > "$b/Makefile" <<'EOF'
+# ncs3-4 plugin selftest – the project's fw/m1 flags (fw/m1/Makefile:68-80) and UF2 call (:150-151)
+CROSS      ?= arm-none-eabi-
+CC         := $(CROSS)gcc
+OBJCOPY    := $(CROSS)objcopy
+SIZE       := $(CROSS)size
+PYTHON     ?= /usr/bin/python3
+UF2CONV    ?= @UF2CONV@
+UF2_FAMILY := 0xADA52840
+APP_BASE   := 0x27000
+MAKEFLAGS  += --no-builtin-rules
+.RECIPEPREFIX = >
+CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=soft -Os -g3 -std=c11 -Wall -Wextra -Werror \
+           -ffreestanding -fno-common -fno-builtin -ffunction-sections -fdata-sections
+LDFLAGS := -T app.ld -nostdlib -Wl,--gc-sections
+all: build/selftest.uf2
+> $(SIZE) build/selftest.elf
+build:
+> mkdir -p $@
+build/selftest.elf: main.c startup.c app.ld Makefile | build
+> $(CC) $(CFLAGS) $(LDFLAGS) -o $@ main.c startup.c
+build/selftest.bin: build/selftest.elf
+> $(OBJCOPY) -O binary $< $@
+build/selftest.uf2: build/selftest.bin
+> $(PYTHON) $(UF2CONV) $< -b $(APP_BASE) -f $(UF2_FAMILY) -c -o $@
+EOF
+  cat > "$z/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20.0)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(nrf_selftest)
+target_sources(app PRIVATE src/main.c)
+EOF
+  echo 'CONFIG_BUILD_OUTPUT_UF2=y' > "$z/prj.conf"
+  cat > "$z/src/main.c" <<'EOF'
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
+int main(void)
+{
+    printk("ncs3-4 selftest\n");
+    return 0;
+}
+EOF
+}
+
+build() {
+  export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+  local arch sumsha min tc h n gcc head zc zv v uf2c built w projs kind tops freeze fsha fnsha t
+  # the plugin's hash in the build log (NRF-15 TOP 2): setup COPYs it to $P/.plugin (host log :4010),
+  # so a log of a rejected image still names the plugin version that built it
+  if [ -f "$P/.plugin" ]; then echo "ncs3-4: plugin $P/.plugin sha256 $(sha256sum < "$P/.plugin" | cut -d' ' -f1)"
+  else echo "ncs3-4: plugin $P/.plugin not found – sha256 not recorded"; fi
+  # downloads and scratch outside the discarded HOME (/tmp/h) – nothing may name /tmp/h/
+  mkdir -p "$P/bin" /tmp/dl
+  built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  arch=$(uname -m)
+
+  # 1. Zephyr SDK: the release's sha256.sum, then the two assets it names, each checked
+  curl --proto =https --proto-redir =https -fsSL -o /tmp/dl/sha256.sum "$SDK_URL/sha256.sum" \
+    || fail "Zephyr SDK $SDK_VERSION: $SDK_URL/sha256.sum not downloadable (release or file missing?)"
+  sumsha=$(sha256sum /tmp/dl/sha256.sum | cut -d' ' -f1)
+  [ -z "$SDK_SUM_SHA256" ] || [ "$sumsha" = "$SDK_SUM_SHA256" ] \
+    || fail "Zephyr SDK $SDK_VERSION: sha256.sum is $sumsha, not SDK_SUM_SHA256 $SDK_SUM_SHA256 (release changed?)"
+  min=$(sum_pick /tmp/dl/sha256.sum "linux-$arch" minimal) || fail "Zephyr SDK $SDK_VERSION: no unique minimal bundle in sha256.sum"
+  tc=$(sum_pick /tmp/dl/sha256.sum "linux-$arch" arm-zephyr-eabi) || fail "Zephyr SDK $SDK_VERSION: no unique arm-zephyr-eabi toolchain in sha256.sum"
+  for w in "$min" "$tc"; do
+    h=${w%% *} n=${w#* }
+    curl --proto =https --proto-redir =https -fsSL -o "/tmp/dl/$n" "$SDK_URL/$n" || fail "Zephyr SDK: $SDK_URL/$n not downloadable"
+    echo "$h  /tmp/dl/$n" | sha256sum -c --quiet - || fail "Zephyr SDK: $n does not match its sha256.sum line ($h)"
+  done
+  tar -xf "/tmp/dl/${min#* }" -C "$P"
+  [ -d "$SDK_DIR" ] || fail "${min#* } did not unpack to $SDK_DIR (found: $(ls "$P" | tr '\n' ' '))"
+  # the toolchain's folder from its asset name (D-98 c): toolchain_<kind>_linux-… -> $SDK_DIR/<kind>
+  kind=${tc#* }; kind=${kind#toolchain_}; kind=${kind%%_linux-*}
+  [[ $kind =~ ^[a-z0-9]+$ ]] && [[ ${tc#* } == toolchain_"$kind"_linux-* ]] || kind=""
+  tops=$(tar -tf "/tmp/dl/${tc#* }" | sed -e 's#^\./##' | cut -d/ -f1 | grep -v '^$' | sort -u | tr '\n' ' ')
+  if [ -n "$kind" ] && [ "$tops" = "$kind " ]; then
+    tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR"
+  elif [ "$tops" = "arm-zephyr-eabi " ]; then
+    mkdir -p "$SDK_DIR${kind:+/$kind}"; tar -xf "/tmp/dl/${tc#* }" -C "$SDK_DIR${kind:+/$kind}"
+  else
+    fail "${tc#* }: top folder(s) '${tops% }', expected '${kind:+$kind/ or }arm-zephyr-eabi/' – SDK layout not as derived from the asset name (D-98 c)"
+  fi
+  rm -f /tmp/dl/*.tar.xz
+  gcc=$SDK_DIR${kind:+/$kind}/arm-zephyr-eabi/bin/arm-zephyr-eabi-gcc
+  [ -x "$gcc" ] || fail "no $gcc after unpacking ${tc#* } (found: $(find "$SDK_DIR" -name arm-zephyr-eabi-gcc | tr '\n' ' '))"
+  TC_BIN=$(dirname "$gcc")
+  if [ -f "$SDK_DIR/sdk_version" ]; then
+    v=$(tr -d '[:space:]' < "$SDK_DIR/sdk_version")
+    [ "$v" = "$SDK_VERSION" ] || fail "$SDK_DIR/sdk_version says $v, not $SDK_VERSION"
+  fi
+
+  # 2. west in a venv from zephyr's hashed lock (NRF-6 new finding 3), 3. the NCS workspace.
+  # The later requirements install gets -c: the lock's 9 name==version lines (west and its 8
+  # dependencies, NRF-8 TOP 2), plus pip_constraints() if filled (D-98 g)
+  local -a pipc=()
+  local pcinfo wv pyv lockpins
+  west_lock > "$P/requirements-west.txt"
+  [ "$(sha256sum < "$P/requirements-west.txt" | cut -d' ' -f1)" = "$WEST_LOCK_SHA256" ] \
+    || fail "west_lock() does not match WEST_LOCK_SHA256 (facts zephyr/scripts/requirements-west.txt) – edited by hand?"
+  grep -qxF "west==$WEST_VERSION \\" "$P/requirements-west.txt" || fail "the west lock does not pin west==$WEST_VERSION"
+  t=$(pip_constraints | grep -iE '^[[:space:]]*west[[:space:]]*[=<>!~]' | grep -vxF "west==$WEST_VERSION" || true)
+  [ -z "$t" ] || fail "pip_constraints() names another west than $WEST_VERSION: $t"
+  # NRF-20 item 4: every line of pip_constraints() is 'name==version' (no hashes, markers or ranges)
+  t=$(pip_constraints | grep -vE '^[[:space:]]*(#|$)' | grep -vE '^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?==[A-Za-z0-9.+!_-]+$' || true)
+  [ -z "$t" ] || fail "pip_constraints() has lines that are not 'name==version': ${t//$'\n'/, }"
+  # every requirement line of the lock ('name==version \\'), none dropped by the pattern
+  lockpins=$(sed -n 's/^\([A-Za-z0-9._-]*==[^ ]*\) \\$/\1/p' "$P/requirements-west.txt")
+  [ "$(printf '%s\n' "$lockpins" | wc -l)" = "$(grep -cE '^[^[:space:]#]' "$P/requirements-west.txt")" ] \
+    || fail "the west lock has requirement lines that are not 'name==version \\' – cannot hold them in -c"
+  # a lock package in pip_constraints() only at the lock's version (names PEP 503-normalised: lower
+  # case, runs of - _ . as one -), so the two parts of the file cannot contradict each other
+  t=$( { printf '%s\n' "$lockpins" | sed 's/^/L /'; pip_constraints | grep -vE '^[[:space:]]*(#|$)' | sed 's/^/C /'; } \
+       | awk '{ split($2, a, "=="); n = tolower(a[1]); gsub(/[-_.]+/, "-", n) }
+              $1 == "L" { lv[n] = a[2]; next } (n in lv) && a[2] != lv[n] { print $2 " (lock: " lv[n] ")" }' || true)
+  [ -z "$t" ] || fail "pip_constraints() pins a package of west's lock at another version: ${t//$'\n'/, }"
+  { printf '%s\n' "$lockpins"; pip_constraints; } > "$P/pip-constraints.txt"
+  pipc=(-c "$P/pip-constraints.txt")
+  if pip_constraints | grep -qvE '^[[:space:]]*(#|$)'; then pcinfo="west's lock (west==$WEST_VERSION and its dependencies) + pip_constraints()"
+  else pcinfo="west's lock (west==$WEST_VERSION and its dependencies) only (pip_constraints() is empty: the rest as PyPI resolves it at build time)"; fi
+  pcinfo="$P/pip-constraints.txt sha256 $(sha256sum "$P/pip-constraints.txt" | cut -d' ' -f1): $pcinfo"
+  pyv=$(python3 --version 2>&1)
+  python3 -m venv "$P/venv"
+  "$P/venv/bin/pip" install --require-hashes -r "$P/requirements-west.txt" \
+    || fail "pip install --require-hashes of zephyr's west lock failed – it was compiled for Python 3.12 (requirements-west.txt:2), this is $pyv: a distribution without a listed hash? (NRF-6 new finding 3)"
+  wv=$("$P/venv/bin/pip" freeze | sed -n 's/^west==//p')
+  [ "$wv" = "$WEST_VERSION" ] || fail "the venv has west '${wv}', not $WEST_VERSION after the hashed install"
+  "$P/venv/bin/west" init -m "$NCS_URL" --mr "$NCS_TAG" "$P/ncs" || fail "west init of $NCS_URL at $NCS_TAG failed (tag missing?)"
+  # the pin right after init, before the long 'west update' (NRF-4, finding 8)
+  head=$(git -C "$P/ncs/nrf" rev-parse HEAD)
+  [ -z "$NCS_COMMIT" ] || [ "$head" = "$NCS_COMMIT" ] || fail "$NCS_TAG is commit $head, not NCS_COMMIT $NCS_COMMIT"
+  v=$(zephyr_version "$P/ncs/nrf/VERSION") || fail "$P/ncs/nrf/VERSION missing or not in the expected format (VERSION_MAJOR/VERSION_MINOR/PATCHLEVEL lines)"
+  [ "$v" = "${NCS_TAG#v}" ] || fail "$P/ncs/nrf/VERSION says $v, not ${NCS_TAG#v}"
+  # ZEPHYR_COMMIT before the long fetch (NRF-6 new finding 4): the commit the sdk-zephyr tag points
+  # to now (the peeled '^{}' line of an annotated tag, else the tag's own line). One glob pattern
+  # 'refs/tags/REV*' (NRF-8 new finding 1): it matches the tag and its '^{}' line whether git
+  # matches patterns against the peeled names or not; extra refs it catches (ncs-v3.4.30, …) are
+  # dropped by the exact-match filter. MEASURED (first host build, 2026-12-25-ubuntu-ncs3-4-build-1.log):
+  # the check passes for ncs-v3.4.3 (west update ran). Whether that tag is annotated is not shown
+  # (the check prints nothing; a lightweight tag gives the commit too), so "ls-remote lists the
+  # peeled '^{}' line of an annotated tag under this pattern" stays [MEMORY], conf 6 (NRF-13 TOP 1).
+  # Were the peeled line not listed, the tag object's id != ZEPHYR_COMMIT and the build fails
+  # loudly (fail-safe), as it does when neither line comes back
+  if [ -n "$ZEPHYR_COMMIT" ]; then
+    t=$(git ls-remote "$ZEPHYR_URL" "refs/tags/$ZEPHYR_REV*") \
+      || fail "git ls-remote $ZEPHYR_URL failed"
+    t=$(printf '%s\n' "$t" | awk -v r="refs/tags/$ZEPHYR_REV" '$2 == r "^{}" { p = $1 } $2 == r { l = $1 } END { print (p != "" ? p : l) }')
+    [[ $t =~ ^[0-9a-f]{40}$ ]] || fail "$ZEPHYR_URL has no tag $ZEPHYR_REV (git ls-remote: '${t}')"
+    [ "$t" = "$ZEPHYR_COMMIT" ] || fail "$ZEPHYR_URL tag $ZEPHYR_REV is commit $t, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (moved?) – before west update"
+  fi
+  # without matter (D-98 e); NCS's own manifest.group-filter stays as its west.yml sets it
+  ( cd "$P/ncs" && "$P/venv/bin/west" config manifest.project-filter -- -matter ) || fail "west config manifest.project-filter failed"
+  v=$(cd "$P/ncs" && "$P/venv/bin/west" config manifest.project-filter) || v=""
+  [ "$v" = -matter ] || fail "manifest.project-filter reads back as '$v', not -matter"
+  ( cd "$P/ncs" && "$P/venv/bin/west" update --narrow --fetch-opt=--depth=1 ) || fail "west update in $P/ncs failed"
+  [ ! -e "$P/ncs/modules/lib/matter" ] || fail "west update fetched matter ($P/ncs/modules/lib/matter) despite manifest.project-filter -matter – this west ignores project-filter? (D-98 e)"
+  projs=$(cd "$P/ncs" && "$P/venv/bin/west" list -f '{name} {path}') || fail "west list in $P/ncs failed"
+  ! printf '%s\n' "$projs" | grep -q '^matter ' || fail "west list still names matter as active: project-filter not applied (D-98 e)"
+  [ "$(git -C "$P/ncs/nrf" rev-parse HEAD)" = "$head" ] || fail "west update moved $P/ncs/nrf away from $head"
+  # BabbleSim (D-139): delete only the known dangling links (BSIM_KNOWN_DANGLING), only if each is
+  # still a symlink with exactly that target and still dangles; anything else dangling fails at 6c
+  local -a bsim_rm=()
+  for w in "${BSIM_KNOWN_DANGLING[@]}"; do
+    t=$P/ncs/${w%%=*}
+    if [ -L "$t" ] && [ ! -e "$t" ] && [ "$(readlink -- "$t")" = "${w#*=}" ]; then
+      rm -f -- "$t" || fail "cannot remove the dangling $t"
+      bsim_rm+=("${w%%=*} -> ${w#*=}")
+    fi
+  done
+  # the frozen manifest (every ACTIVE project at the SHA it is checked out at), its sha256 against the
+  # pin (D-98 g). --active-only (D-136, measured on the first host build): west 1.4.0 refuses a plain
+  # --freeze while manifest.project-filter is set; the active projects are the ones west update fetched
+  freeze=$(cd "$P/ncs" && "$P/venv/bin/west" manifest --freeze --active-only) || fail "west manifest --freeze --active-only in $P/ncs failed"
+  fsha=$(printf '%s\n' "$freeze" | sha256sum | cut -d' ' -f1)
+  fnsha=$(printf '%s\n' "$freeze" | freeze_norm | sha256sum | cut -d' ' -f1)
+  # in the build log too (NRF-15 TOP 2), before the pin is compared: BUILD-INFO is lost with a rejected
+  # image, so NCS_FREEZE_SHA256 is taken from the normalised line. The whole frozen manifest goes into
+  # the log between marker lines (D-155): two builds' logs can then be diffed. The project count counts
+  # '- name:' lines (ASSUMPTION, conf 5, [MEMORY]: west's freeze lists each project as '- name: …';
+  # informational only; build 5b's freeze has 51 such lines and 51 'revision:' lines, [FILE])
+  echo "ncs3-4: --- west manifest --freeze --active-only (begin, D-155)"
+  printf '%s\n' "$freeze"
+  echo "ncs3-4: --- west manifest --freeze --active-only (end)"
+  echo "ncs3-4: west-freeze sha256 $fsha, $(printf '%s\n' "$freeze" | grep -c '^ *- name:' || true) projects"
+  echo "ncs3-4: west-freeze normalised sha256 $fnsha (group-filter items sorted, freeze_norm, D-155)"
+  [ -z "$NCS_FREEZE_SHA256" ] || [ "$fnsha" = "$NCS_FREEZE_SHA256" ] \
+    || fail "the frozen manifest's normalised sha256 is $fnsha, not NCS_FREEZE_SHA256 $NCS_FREEZE_SHA256 (a manifest project's tag moved? the whole freeze is in the log above, D-155)"
+  zc=$(git -C "$P/ncs/zephyr" rev-parse HEAD) || fail "git rev-parse in $P/ncs/zephyr failed"
+  [ -z "$ZEPHYR_COMMIT" ] || [ "$zc" = "$ZEPHYR_COMMIT" ] \
+    || fail "ncs/zephyr is at $zc, not ZEPHYR_COMMIT $ZEPHYR_COMMIT (sdk-zephyr's ncs-v3.4.3 moved?)"
+  zv=$(zephyr_version "$P/ncs/zephyr/VERSION") || fail "$P/ncs/zephyr/VERSION missing or not in the expected format"
+  [ "${zv%.*}" = "$ZEPHYR_EXPECT" ] || fail "NCS $NCS_TAG brings Zephyr $zv, not $ZEPHYR_EXPECT.x (facts D-97: 4.4.2) – check the release notes, then ZEPHYR_EXPECT/SDK_VERSION"
+  [ -f "$P/ncs/zephyr/SDK_VERSION" ] || fail "$P/ncs/zephyr/SDK_VERSION missing"
+  v=$(tr -d '[:space:]' < "$P/ncs/zephyr/SDK_VERSION")
+  [ "$v" = "$SDK_VERSION" ] || fail "this Zephyr names SDK $v (zephyr/SDK_VERSION), not $SDK_VERSION"
+
+  # 4. the build-only Python requirements of zephyr and nrf (D-98 f), includes followed
+  local -a req=()
+  local reqs="" t
+  for w in "${REQ_FILES[@]}"; do
+    [ -f "$P/ncs/$w" ] || fail "$P/ncs/$w missing"
+    t=$(req_tree "$P/ncs/$w") || fail "$P/ncs/$w: an included requirement file is missing"
+    reqs+="$t"$'\n'
+    req+=(-r "$P/ncs/$w")
+  done
+  t=$(printf '%s' "$reqs" | grep -E "/zephyr/scripts/$REQ_LEFT_OUT\$" || true)
+  [ -z "$t" ] || fail "the build-only requirements pull in a left-out zephyr file (D-98 f): ${t//$'\n'/, }"
+  "$P/venv/bin/pip" install "${pipc[@]}" "${req[@]}"
+
+  # 5. selftests (track 1 converts with the workspace's own uf2conv.py)
+  uf2c=$(find "$P/ncs/zephyr/scripts" -name uf2conv.py -type f)
+  [ -n "$uf2c" ] && [ "$(printf '%s\n' "$uf2c" | wc -l)" = 1 ] || fail "no unique uf2conv.py below $P/ncs/zephyr/scripts: ${uf2c:-none}"
+  # uf2conv.py's main() always loads uf2families.json from its own folder, even for a numeric -f
+  # (facts zephyr/scripts/build/uf2conv.py:285-292, 355; NRF-6 Q2): named here, not first in verify
+  [ -f "$(dirname "$uf2c")/uf2families.json" ] \
+    || fail "no uf2families.json next to $uf2c – uf2conv.py loads it on every run (track 1's selftest and Zephyr's UF2 step would fail)"
+  selftest_files "$uf2c"
+
+  # 6. wrappers
+  { echo '#!/bin/bash'; echo 'set -e'; ncs_env; west_ncs_run; } > "$P/bin/west-ncs"
+  { echo '#!/bin/bash'; echo 'set -e'; ncs_env; ncs_env_run; } > "$P/bin/ncs-env"
+  chmod 755 "$P/bin/west-ncs" "$P/bin/ncs-env"
+
+  # 6b. one throwaway track-2 build (D-98 c): fails here, not first in verify, if Zephyr's cmake
+  # cannot find the SDK or the arm toolchain in this layout. Offline, into /tmp/dl, removed after.
+  # D-143: it runs like a session build (the wrapper, a home without .cache: setup's HOME=/tmp/h),
+  # so its writes show what a session build needs to write. The wrapper gives Zephyr's user cache
+  # $HOME/.cache (ncs_user_cache), i.e. the discarded build HOME (MEASURED, host build 4 :4695,
+  # :4932: /tmp/h/.cache/zephyr); nothing may land below $P
+  # (read-only at run time): Zephyr's fallback $P/ncs/zephyr/.cache, or any other file. Writes
+  # below a .git folder are listed but allowed (ASSUMPTION, conf 6, [MEMORY]: git's opportunistic
+  # index refresh, which git skips without error on a read-only tree)
+  # D-147 (CONFIRMED DEFECT, host build 4, 2026-12-26-ubuntu-ncs3-4-build-4.log :4933): the selftest's
+  # west run changed $P/ncs/.west/config, west's local config, and the check below failed the build.
+  # It is the selftest's first west run with ZEPHYR_BASE set and its first Zephyr extension command
+  # (build): every west run above is a built-in without ZEPHYR_BASE ([FILE] this function). The key
+  # is MEASURED since host build 5b (2026-12-26-ubuntu-ncs3-4-build-5b.log :5018-5029, da5864f): the
+  # selftest's diff was exactly '+[zephyr]', '+base = zephyr', '+' (an empty line) appended after the
+  # [manifest] section, sha256 8cecba3b…a108 -> 79a3a552…3943. Both files are Python configparser's
+  # write() format byte for byte: '[manifest]\npath = nrf\nfile = west.yml\nproject-filter =
+  # -matter\n\n' hashes to 8cecba3b…a108 and the same plus '[zephyr]\nbase = zephyr\n\n' to 79a3a552…3943
+  # (recomputed in the box, NRF-20; [INFERENCE] from the two MEASURED sha256s), and build 5b's verify
+  # passed on an image that shipped that file. So (Gibbs, NRF-20 item 1) build() PRE-SETS the key with
+  # 'west config zephyr.base zephyr' before the stamp – the same call form as manifest.project-filter
+  # above, which wrote the local file (MEASURED: project-filter is in the 5b before-file) – and the
+  # selftest must then write NOTHING below $P: the D-147 exemption is gone, a selftest write to
+  # .west/config fails the build like any other write. ASSUMPTION (conf 6, [MEMORY]; west 1.4.0's
+  # source is not in the facts bundle): west writes zephyr.base only while the key is unset, and
+  # 'west config' writes the same configparser text as the selftest's write did – build() logs the
+  # pre-set file's sha256 against build 5b's post-selftest file (WEST_CFG_5B_SHA256) and still logs
+  # the selftest's before/after diff, expected '(no change: identical)'; the next host build settles both
+  local stamp=/tmp/dl/selftest.stamp gitw zcache w0 w1 rc wcfg=$P/ncs/.west/config wcb=/tmp/dl/west-config.before
+  [ -f "$wcfg" ] || fail "no $wcfg after west init and west config (west's local config; D-147)"
+  [ -d "$P/ncs/zephyr" ] || fail "no $P/ncs/zephyr – cannot pre-set zephyr.base (D-147)"
+  ( cd "$P/ncs" && "$P/venv/bin/west" config zephyr.base zephyr ) || fail "west config zephyr.base zephyr in $P/ncs failed (D-147)"
+  v=$(cd "$P/ncs" && "$P/venv/bin/west" config zephyr.base) || v=""
+  [ "$v" = zephyr ] || fail "zephyr.base reads back as '$v', not zephyr (D-147)"
+  w0=$(sha256sum < "$wcfg" | cut -d' ' -f1)
+  if [ "$w0" = "$WEST_CFG_5B_SHA256" ]; then t="identical to host build 5b's post-selftest file"
+  else t="NOT identical to host build 5b's post-selftest file (sha256 $WEST_CFG_5B_SHA256) – informational, the no-write check below decides"; fi
+  echo "ncs3-4: $wcfg after 'west config zephyr.base zephyr' (D-147): sha256 $w0, $t:"
+  sed 's/^/  | /' "$wcfg"
+  cp -- "$wcfg" "$wcb"
+  : > "$stamp"
+  # NRF-19 TOP 1: the selftest's status is captured, the .west/config diff is logged right after it –
+  # on every path, a failed selftest included – and only then does a failure end the build
+  rc=0; ( cd /tmp/dl && "$P/bin/west-ncs" build -b "$BOARD" --no-sysbuild -d /tmp/dl/zb "$P/selftest-zephyr" ) || rc=$?
+  # D-147: always log what the selftest did to .west/config (diff, or both files if diff is missing)
+  echo "ncs3-4: .west/config changed by the selftest:"
+  w0=$(sha256sum < "$wcb" | cut -d' ' -f1) w1=$(sha256sum < "$wcfg" | cut -d' ' -f1)
+  echo "  sha256 before $w0, after $w1"
+  # no cmp: it comes with diff (diffutils), which may be missing
+  if [ "$w0" = "$w1" ]; then echo "  (no change: identical)"
+  elif command -v diff >/dev/null 2>&1; then { diff -u --label "before $wcfg" --label "after $wcfg" -- "$wcb" "$wcfg" || true; } | sed 's/^/  /'
+  else echo "  (diff not in the image) before:"; sed 's/^/  < /' "$wcb"; echo "  after:"; sed 's/^/  > /' "$wcfg"; fi
+  [ "$rc" = 0 ] \
+    || fail "the build-time selftest (west-ncs build -b $BOARD --no-sysbuild selftest-zephyr) failed (rc $rc) – does Zephyr's cmake find the SDK at $SDK_DIR and the toolchain at $TC_BIN? (D-98 c)"
+  uf2_check /tmp/dl/zb/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "the build-time selftest's UF2 check failed"
+  rm -rf /tmp/dl/zb
+  [ ! -e "$P/ncs/zephyr/.cache" ] \
+    || fail "the build-time selftest wrote Zephyr's user cache into $P/ncs/zephyr/.cache (read-only in the image: every later build fails, D-143) – Zephyr did not take \$HOME/.cache ($HOME/.cache)"
+  zcache=$HOME/.cache/zephyr
+  [ -d "$zcache" ] \
+    || fail "no Zephyr user cache in $zcache after the build-time selftest (D-143; the cache rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"
+  # (NRF-19 (b), cosmetic: this line names only the cache; the no-write check below covers all of $P)
+  echo "ncs3-4: build-time selftest: Zephyr user cache in $zcache (the discarded build HOME), not in $P/ncs/zephyr/.cache"
+  t=$(find -P "$P" -newer "$stamp" -print) || fail "find $P -newer $stamp failed"
+  # no exemption (NRF-20 item 1): zephyr.base is pre-set, so a write to .west/config means west writes
+  # another key, or writes on every run – a session on the read-only image would hit it (D-147)
+  # no 'printf | grep -q' here (NRF-21 F.1): under pipefail a grep that matches early and exits makes
+  # printf die of SIGPIPE on a long list, and the pipeline's non-zero status would read as 'not listed'
+  [[ $'\n'$t$'\n' != *$'\n'"$wcfg"$'\n'* ]] \
+    || fail "the build-time selftest wrote $wcfg although zephyr.base was pre-set – west writes another key or on every run, a session would hit the read-only image (D-147; see the diff above). Written below $P: ${t//$'\n'/, }"
+  # NRF-21 F.3: the content decides too, not only the mtime – a write in the stamp's timestamp tick, or one
+  # that keeps the old mtime, is not listed by 'find -newer' but changes the sha256 (logged above)
+  [ "$w0" = "$w1" ] \
+    || fail "the build-time selftest changed $wcfg although zephyr.base was pre-set (sha256 before $w0, after $w1; not newer than the stamp, so its mtime was kept or fell in the stamp's tick) – a session would hit the read-only image (D-147, NRF-21 F.3; see the diff above)"
+  gitw=$(printf '%s\n' "$t" | grep -E '/\.git(/|$)' || true)
+  t=$(printf '%s\n' "$t" | grep -vE '/\.git(/|$)' | grep . || true)
+  [ -z "$gitw" ] || echo "ncs3-4: the build-time selftest wrote below .git (allowed, git's index refresh): ${gitw//$'\n'/, }"
+  [ -z "$t" ] || fail "the build-time selftest wrote below $P, which is read-only at run time – a session build would fail there (D-143): ${t//$'\n'/, }"
+  rm -f -- "$stamp" "$wcb"
+
+  # 6c. symlinks (D-139, NRF-14 item 2): none below $P may dangle (find -xtype l), and none may be
+  # what setup's image check rejects (link_audit: dangling, into /tmp, /home, …, > 40 hops) – fails
+  # here, naming the links, instead of in setup after the final image
+  t=$(find "$P" -xtype l) || fail "find $P -xtype l failed"
+  [ -z "$t" ] || fail "dangling symlinks below $P – claude-box-setup's image check would reject the image ('symlink dangles'); add a known one to BSIM_KNOWN_DANGLING only if it is BabbleSim's (D-139): ${t//$'\n'/, }"
+  t=$(link_audit "$P" /tmp/dl/links)
+  [ -z "$t" ] || fail "symlinks below $P that claude-box-setup's image check would reject (D-139): ${t//$'\n'/; }"
+
+  # 7. BUILD-INFO
+  {
+    echo "ncs3-4 $NCS_TAG $head"
+    echo "zephyr $zv"
+    echo "zephyr-commit $zc${ZEPHYR_COMMIT:+ (= ZEPHYR_COMMIT)}"
+    echo "zephyr-sdk $SDK_VERSION sha256.sum $sumsha"
+    echo "asset $min"
+    echo "asset $tc"
+    echo "arm-zephyr-eabi-gcc ${gcc#"$P"/}: $("$gcc" --version | head -1)"
+    echo "arm-none-eabi-gcc: $(arm-none-eabi-gcc --version 2>/dev/null | head -1 || true)"
+    for w in gcc-arm-none-eabi binutils-arm-none-eabi make cmake ninja-build device-tree-compiler python3; do
+      echo "deb $w $(dpkg-query -W -f '${Version}' "$w" 2>/dev/null || echo '?')"
+    done
+    echo "uf2conv $uf2c"
+    echo "west $wv: $("$P/venv/bin/west" --version 2>&1 | head -1) (zephyr's requirements-west.txt, --require-hashes, sha256 $WEST_LOCK_SHA256)"
+    echo "python $pyv"
+    echo "pip requirements: $(printf '%s' "$reqs" | sort -u | sed "s#^$P/ncs/##" | tr '\n' ' ')"
+    echo "built $built"
+    echo "west-freeze sha256 $fsha (raw)"
+    if [ -n "$NCS_FREEZE_SHA256" ]; then echo "west-freeze normalised sha256 $fnsha (= NCS_FREEZE_SHA256)"
+    else echo "west-freeze normalised sha256 $fnsha (not pinned: NCS_FREEZE_SHA256 empty)"; fi
+    echo "pip constraints: $pcinfo"
+    echo "bsim dangling symlinks removed (D-139): ${#bsim_rm[@]}"
+    for w in "${bsim_rm[@]}"; do echo "  removed ncs/$w"; done
+    echo "--- west manifest --freeze --active-only"
+    printf '%s\n' "$freeze"
+    echo "--- pip freeze"
+    "$P/venv/bin/pip" freeze
+    echo "--- sizes"
+    du -sh "$SDK_DIR" "$P/ncs" "$P/venv"
+    echo "--- sizes per west project (D-98 e)"
+    printf '%s\n' "$projs" | while read -r n w; do du -sh "$P/ncs/$w" | sed "s#\t.*#\t$n $w#"; done
+  } > "$P/BUILD-INFO"
+
+  # 8. nothing below $P may name the scratch folder (setup's image check looks for /tmp/h/ only)
+  local hits
+  hits=$(find -P "$P" -type f ! -path "$P/.plugin" -exec /bin/sh -c 'grep -IlF -- /tmp/dl "$@"; [ $? -le 1 ]' sh {} +) \
+    || fail "scanning $P for /tmp/dl failed"
+  [ -z "$hits" ] || fail "these files name the discarded /tmp/dl: $hits"
+}
+
+# judge_default RC CHECKS – verify's reading of the default (sysbuild) build: RC its status, CHECKS
+# "ok"/"bad" per zephyr.uf2 that verify's own uf2_check gave. Hard since NRF-5 (finding 4, D-98 d):
+# status 0 only for rc 0 with at least one zephyr.uf2 and every one "ok"; anything else is status 1
+# with a text that says whether the image or the wrapper's check is wrong.
+judge_default() {
+  case $1 in
+    0) [[ $2 == *bad* ]] && { echo "rc 0 but a zephyr.uf2 fails the UF2 check – the wrapper's check missed it"; return 1; }
+       [[ $2 == *ok* ]] && { echo "builds, every zephyr.uf2 at 0x27000"; return 0; }
+       echo "rc 0 but no zephyr.uf2 found – the wrapper should have exited 4"; return 1 ;;
+    4) [[ -z $2 ]] || { echo "the wrapper exited 4 (nothing checked) but zephyr.uf2 files exist"; return 1; }
+       echo "builds, but no zephyr.uf2 (wrapper exit 4)"; return 1 ;;
+    3) [[ $2 == *bad* ]] || { echo "the wrapper refused (exit 3) but every zephyr.uf2 passes the UF2 check"; return 1; }
+       echo "the wrapper refused a wrong UF2 (exit 3) – the sysbuild image is not at 0x27000"; return 1 ;;
+    *) echo "build failed (rc $1)"; return 1 ;;
+  esac
+}
+
+# verify's run time (NRF-8 new finding 6): 4 Zephyr builds from scratch (zb1 --no-sysbuild, nd
+# without -d, zb2 default/sysbuild, zbt the BLE sample --no-sysbuild – the largest of the four: the
+# Bluetooth host and the SoftDevice Controller, NRF-14 item 5) + 1 incremental (inside nd/build), plus
+# track 1's make, all under setup's VERIFY_TIMEOUT (1800 s, claude-box-setup:126). The duration is
+# UNMEASURED (NRF-15 TOP 3): host build 2's log :4920 gives the build-time selftest's step count
+# (200 ninja steps), not a duration. Host build 3 (2026-12-26-ubuntu-ncs3-4-build-3.log) gives only
+# the start: 'step start 07:55:14Z', 'step 1 track 1 07:55:15Z', 'step 2 zb1 07:55:15Z' (:4997,
+# :5005, :5018) – zb1 failed at its first cmake configure (D-143), so no build time is known; the
+# build-time selftest's configure took 13.5 s ("Configuring done (13.5s)", :4715), its build time
+# is not logged. Memory: verify runs under --memory $MEMORY (4g) with /work and /home/box as 2g
+# tmpfs each (setup:134, :2356-2365), and tmpfs pages count against that limit; the four build
+# folders are removed after each step, Zephyr's user cache (D-143) stays in the home. UNMEASURED
+# too ([INFERENCE]: small builds, well below 2g). Each step logs a 'ncs3-4 verify: step …
+# HH:MM:SSZ' line, the BLE build as 'step 4 bt': the next host verify gives the durations; an OOM
+# kill would show as the run's rc 137.
+# west_cfg_write_seen OUTPUT WHAT – D-147: fails if a west run's output shows it tried to write a file
+# below $P/ncs/.west (read-only in the image: 'Read-only file system' / Errno 30 on the host,
+# 'Permission denied' / Errno 13 for a non-root user on a non-writable file). Independent of line
+# breaks (NRF-19 TOP 3): it fails when the output names "$P/ncs/.west/" ANYWHERE and holds one of
+# 'Errno 30', 'Errno 13', 'Read-only file system', 'Permission denied' ANYWHERE – a message that puts
+# the path on the next line is caught too; the price is a loud false alarm if both turn up for
+# unrelated reasons. On the host this grep and west's rc are the real evidence: the image's file is
+# read-only to verify's user (setup runs verify --read-only with chmod -R a-w'd files), so a refused
+# write never changes the file and verify's sha256 before/after check cannot trip there – that check
+# is the mock's and a writable image's backstop, not the host's (NRF-19 TOP 3). A west that swallowed
+# the error silently is seen by neither, but then its write did no harm either
+# NRF-21 F.1: both tests are bash pattern matches, not 'printf | grep -q' – under pipefail, a grep -q that
+# matches early (a refused write at west's start) and exits makes printf die of SIGPIPE once the output
+# exceeds the pipe buffer, and '|| return 0' would then skip the check: a silent false pass
+west_cfg_write_seen() {
+  local hit re='Errno 30|Errno 13|Read-only file system|Permission denied'
+  [[ $1 == *"$P/ncs/.west/"* ]] || return 0
+  [[ $1 =~ $re ]] || return 0
+  # the lines with the path or the error text, in output order
+  hit=$(printf '%s\n' "$1" | awk -v p="$P/ncs/.west/" 'index($0, p) || /Errno 30|Errno 13|Read-only file system|Permission denied/')
+  fail "verify: $2 tried to write below $P/ncs/.west (west's local config), read-only in every session – each session's west would try the same (D-147): ${hit//$'\n'/; }"
+}
+
+verify() {
+  # runs like a session: user box, read-only system, no network, fresh home, /work a tmpfs
+  local rc out u t checks="" wcfg w0 w1
+  echo "ncs3-4 verify: step start $(date -u +%TZ)"
+  if curl -fsS --max-time 5 https://github.com >/dev/null 2>&1; then fail "verify: network reachable – the offline checks below would prove nothing"; fi
+  arm-none-eabi-gcc --version | head -1
+  make --version | head -1
+  cmake --version | head -1
+  ninja --version
+  dtc --version
+  # D-143 (NRF-17 TOP 1): each wrapper must make $HOME/.cache itself in a fresh home – ncs-env first
+  # (the first wrapper run here), then west-ncs after the empty folder is removed again, so neither
+  # check passes because the other wrapper made it
+  [ -n "${HOME:-}" ] || fail "verify: HOME is not set"
+  [ ! -e "$HOME/.cache" ] || fail "verify: $HOME/.cache exists before the first wrapper run – the home is not fresh, the D-143 check below would prove nothing"
+  ncs-env arm-zephyr-eabi-gcc --version | head -1
+  [ -d "$HOME/.cache" ] || fail "verify: ncs-env did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
+  rmdir -- "$HOME/.cache" || fail "verify: $HOME/.cache is not empty after 'ncs-env arm-zephyr-eabi-gcc --version'"
+  # the session's first west run (NRF-19 TOP 3): its output is checked for a refused .west write too
+  rc=0; out=$(west-ncs --version 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  west_cfg_write_seen "$out" "'west-ncs --version'"
+  [ "$rc" = 0 ] || fail "verify: west-ncs --version failed (rc $rc)"
+  [ -d "$HOME/.cache" ] || fail "verify: west-ncs did not create $HOME/.cache in a fresh home (D-143: Zephyr's cmake would fall back to the read-only \$ZEPHYR_BASE/.cache)"
+  if touch "$P/x" 2>/dev/null; then fail "$P is writable"; fi
+  [ -s "$P/BUILD-INFO" ] || fail "$P/BUILD-INFO is empty or missing"
+  # line 1 (NRF-20 item 4): exactly 'ncs3-4 TAG NCS_COMMIT' once NCS_COMMIT is pinned, else 'ncs3-4 TAG <40-hex>'
+  if [ -n "$NCS_COMMIT" ]; then [ "$(head -1 "$P/BUILD-INFO")" = "ncs3-4 $NCS_TAG $NCS_COMMIT" ] || fail "BUILD-INFO line 1: $(head -1 "$P/BUILD-INFO") (expected: ncs3-4 $NCS_TAG $NCS_COMMIT)"
+  else t=$(head -1 "$P/BUILD-INFO"); [[ $t == "ncs3-4 $NCS_TAG "* && ${t#"ncs3-4 $NCS_TAG "} =~ ^[0-9a-f]{40}$ ]] || fail "BUILD-INFO line 1: $t"; fi
+  git -C "$P/ncs/zephyr" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/zephyr (safe.directory?)"
+  git -C "$P/ncs/nrf" rev-parse HEAD >/dev/null || fail "git refuses $P/ncs/nrf (safe.directory?)"
+  echo "ncs3-4 verify: step 1 track 1 $(date -u +%TZ)"
+  # 1. track 1: the project's flags, UF2 at 0x27000, SP = top of the RAM region
+  cp -r --no-preserve=mode "$P/selftest-bare" /work/bare
+  make -C /work/bare
+  uf2_check /work/bare/build/selftest.uf2 "$APP_BASE" "$UF2_FAMILY" "$APP_END" "$RAM_TOP" || fail "track 1: UF2 check failed"
+  rm -rf /work/bare
+  # D-143 (host build 3): Zephyr's user cache must not be in the image (build() wrote it there
+  # through its selftest; read-only, every build failed) and must land in the session's home –
+  # verify's home is a fresh, empty tmpfs like a new claude-box-home volume (setup:2364)
+  [ ! -e "$P/ncs/zephyr/.cache" ] \
+    || fail "verify: the image holds $P/ncs/zephyr/.cache – Zephyr's user cache was written into the read-only workspace at build time (D-143)"
+  # D-147 (host build 4 :4933): build() pre-sets zephyr.base in $P/ncs/.west/config and its selftest
+  # must not write the file (NRF-20 item 1). A session's west must not write it either: no west output
+  # here may show a refused write below $P/ncs/.west (west_cfg_write_seen – with west's rc, the check
+  # that works on the read-only host image), and its sha256 before and after step 2 (and at the end)
+  # must match (the mock's and a writable image's backstop: it cannot trip on the host, NRF-19 TOP 3)
+  wcfg=$P/ncs/.west/config
+  [ -f "$wcfg" ] || fail "verify: no $wcfg (west's local config) in the image (D-147)"
+  w0=$(sha256sum < "$wcfg" | cut -d' ' -f1)
+  echo "ncs3-4 verify: .west/config sha256 before step 2: $w0"
+  # 2. track 2 offline from outside the workspace (west finds it by ZEPHYR_BASE), --no-sysbuild: hard
+  echo "ncs3-4 verify: step 2 zb1 $(date -u +%TZ)"
+  cp -r --no-preserve=mode "$P/selftest-zephyr" /work/zs
+  rc=0; out=$(cd /work && west-ncs list 2>&1 >/dev/null) || rc=$?
+  [ -z "$out" ] || printf '%s\n' "$out" >&2
+  west_cfg_write_seen "$out" "'west-ncs list'"
+  [ "$rc" = 0 ] || fail "west-ncs list from /work failed (workspace not found by ZEPHYR_BASE?)"
+  # zb1 and the two 2b builds stream through tee into a file, which is then grepped (NRF-19 TOP 2): if
+  # setup kills the container at its timeout, the log still holds the output up to that point.
+  # pipefail (set -o pipefail above) passes west-ncs's status through tee
+  rc=0; ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zb1 /work/zs 2>&1 ) | tee /work/zb1.out || rc=$?
+  out=$(cat /work/zb1.out); rm -f /work/zb1.out
+  west_cfg_write_seen "$out" "'west-ncs build -b $BOARD --no-sysbuild'"
+  [ "$rc" = 0 ] || fail "track 2: west-ncs build -b $BOARD --no-sysbuild failed"
+  uf2_check /work/zb1/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check failed"
+  # it must be $HOME/.cache/zephyr, non-empty: MEASURED for build()'s selftest on host build 4 (:4695,
+  # :4932); the rest of the cache rule is from memory (ncs_user_cache), and this is a session's home
+  u=$HOME/.cache/zephyr
+  [ -d "$u" ] && [ -n "$(ls -A "$u")" ] \
+    || fail "verify: after step 2 no Zephyr user cache in $u (D-143; the rule is from memory) – below $HOME/.cache: $(ls -A "$HOME/.cache" 2>/dev/null | tr '\n' ' ')"
+  [ ! -e "$P/ncs/zephyr/.cache" ] || fail "verify: $P/ncs/zephyr/.cache appeared during step 2 (D-143)"
+  echo "ncs3-4 verify: Zephyr user cache: $u ($(find "$u" -type f | wc -l) files), none in $P/ncs/zephyr/.cache"
+  echo "ncs3-4 verify: --no-sysbuild .config: $(grep -E '^CONFIG_FLASH_LOAD_OFFSET=' /work/zb1/zephyr/.config || echo 'no CONFIG_FLASH_LOAD_OFFSET line')"
+  echo "ncs3-4 verify: --no-sysbuild zephyr.dts code partition: $(grep -A3 -E 'code_partition|slot0_partition' /work/zb1/zephyr/zephyr.dts | grep -m1 -E 'reg *=' | sed 's/^[[:space:]]*//' || echo 'not found')"
+  rm -rf /work/zb1
+  # 2b. the wrapper's no-'-d' path against this west (NRF-6 new finding 1): a build in a fresh
+  # folder without -d must check build/zephyr/zephyr.uf2; 'west-ncs build' inside that build
+  # folder must check ./zephyr/zephyr.uf2 and nothing else; 'west-ncs build -h' must list
+  # --cmake-only and --target. The wrapper's own check runs here whatever NRF_UF2_* say (env -u)
+  echo "ncs3-4 verify: step 2b nd $(date -u +%TZ)"
+  mkdir -p /work/nd
+  rc=0; ( cd /work/nd && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build -b "$BOARD" --no-sysbuild /work/zs 2>&1 ) | tee /work/nd.out || rc=$?
+  out=$(cat /work/nd.out); rm -f /work/nd.out
+  west_cfg_write_seen "$out" "'west-ncs build' without -d"
+  [ "$rc" = 0 ] || fail "track 2: west-ncs build without -d in a fresh folder: rc $rc, expected 0 (build folder logic vs this west?)"
+  grep -qF "west-ncs: UF2 ok – build/zephyr/zephyr.uf2" <<<"$out" || fail "track 2: west-ncs build without -d did not check build/zephyr/zephyr.uf2"
+  uf2_check /work/nd/build/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "track 2: UF2 check of the build without -d failed"
+  echo "ncs3-4 verify: step 2b nd incremental $(date -u +%TZ)"
+  rc=0; ( cd /work/nd/build && env -u NRF_UF2_BASE -u NRF_UF2_FAMILY -u NRF_UF2_END west-ncs build 2>&1 ) | tee /work/nd-inc.out || rc=$?
+  out=$(cat /work/nd-inc.out); rm -f /work/nd-inc.out
+  west_cfg_write_seen "$out" "'west-ncs build' inside the build folder"
+  [ "$rc" = 0 ] || fail "track 2: 'west-ncs build' inside the build folder: rc $rc, expected 0"
+  grep -qF "west-ncs: UF2 ok – ./zephyr/zephyr.uf2" <<<"$out" && [ "$(grep -c '^west-ncs: UF2 ok' <<<"$out")" = 1 ] \
+    || fail "track 2: 'west-ncs build' inside the build folder did not check ./zephyr/zephyr.uf2 alone"
+  out=$(cd /work && west-ncs build -h 2>&1) || fail "west-ncs build -h failed"
+  grep -qF -- --cmake-only <<<"$out" && grep -qF -- --target <<<"$out" \
+    || fail "west-ncs build -h does not list --cmake-only and --target: the wrapper's exemption (D-98 h) does not match this west"
+  echo "ncs3-4 verify: no -d: build/zephyr/zephyr.uf2 and ./zephyr/zephyr.uf2 checked; west build -h lists --cmake-only and --target"
+  rm -rf /work/nd
+  w1=$(sha256sum < "$wcfg" | cut -d' ' -f1)
+  echo "ncs3-4 verify: .west/config sha256 after step 2: $w1"
+  [ "$w1" = "$w0" ] || fail "verify: $wcfg changed during step 2 ($w0 -> $w1) – a session's west writes it (D-147)"
+  # 3. the default build (NCS: sysbuild, Partition Manager with xiao_ble's pm_static.yml): hard as
+  # well since NRF-5 (finding 4, D-98 d) – it must build and every zephyr.uf2 must pass
+  echo "ncs3-4 verify: step 3 zb2 $(date -u +%TZ)"
+  rc=0; ( cd /work && west-ncs build -b "$BOARD" -d /work/zb2 /work/zs ) || rc=$?
+  while IFS= read -r -d '' u; do
+    if uf2_check "$u" "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END"; then checks+=" ok"; else checks+=" bad"; fi
+  done < <(find /work/zb2 -name zephyr.uf2 -type f -print0 2>/dev/null)
+  out=$(judge_default "$rc" "$checks") || fail "track 2: default (sysbuild) build: $out"
+  echo "ncs3-4 verify: default build: $out"
+  rm -rf /work/zs /work/zb2
+  # 4. Bluetooth LE (NRF-14 item 5): BLE_SAMPLE for xiao_ble, --no-sysbuild, from the read-only
+  # workspace into /work/zbt; hard: it builds, its UF2 passes the track-2 check, and its .config has
+  # Bluetooth on with NCS's SoftDevice Controller. ASSUMPTION (conf 6, [MEMORY]; VERIFY BEFORE USE):
+  # NCS selects the SoftDevice Controller for nRF52840 by default (Kconfig symbol BT_LL_SOFTDEVICE in
+  # sdk-nrf, not in the facts bundle) – a .config without CONFIG_BT_LL_SOFTDEVICE=y fails here (e.g.
+  # Zephyr's own link layer, or the symbol renamed). The UF2 itself comes from xiao_ble's defconfig
+  # (CONFIG_BUILD_OUTPUT_UF2=y, facts zephyr/xiao_ble/xiao_ble_defconfig:19)
+  echo "ncs3-4 verify: step 4 bt $(date -u +%TZ)"
+  [ -f "$P/ncs/$BLE_SAMPLE/CMakeLists.txt" ] && [ -f "$P/ncs/$BLE_SAMPLE/prj.conf" ] \
+    || fail "BLE: no sample at $P/ncs/$BLE_SAMPLE (CMakeLists.txt + prj.conf) – BLE_SAMPLE is from memory (NRF-14 item 5): pick a BLE peripheral sample of this NCS that needs no buttons"
+  ( cd /work && west-ncs build -b "$BOARD" --no-sysbuild -d /work/zbt "$P/ncs/$BLE_SAMPLE" ) || fail "BLE: west-ncs build -b $BOARD --no-sysbuild $BLE_SAMPLE failed"
+  uf2_check /work/zbt/zephyr/zephyr.uf2 "$APP_BASE" "$UF2_FAMILY" "$NCS_APP_END" || fail "BLE: UF2 check of $BLE_SAMPLE failed"
+  [ -f /work/zbt/zephyr/.config ] || fail "BLE: no /work/zbt/zephyr/.config"
+  grep -qx 'CONFIG_BT=y' /work/zbt/zephyr/.config || fail "BLE: $BLE_SAMPLE's .config has no CONFIG_BT=y"
+  grep -qx 'CONFIG_BT_LL_SOFTDEVICE=y' /work/zbt/zephyr/.config \
+    || fail "BLE: $BLE_SAMPLE's .config has no CONFIG_BT_LL_SOFTDEVICE=y – not NCS's SoftDevice Controller ($(grep -E '^CONFIG_BT_LL_[A-Z_]*=y' /work/zbt/zephyr/.config | tr '\n' ' ' || true))"
+  echo "ncs3-4 verify: BLE $BLE_SAMPLE: builds, UF2 ok, CONFIG_BT=y, CONFIG_BT_LL_SOFTDEVICE=y"
+  rm -rf /work/zbt
+  [ "$(sha256sum < "$wcfg" | cut -d' ' -f1)" = "$w0" ] || fail "verify: $wcfg changed during steps 3-4 (D-147)"
+  echo "ncs3-4 verify: step end $(date -u +%TZ)"
+}
+
+case "${1-}" in
+  build|verify) "$1" ;;
+  *) exit 2 ;;
+esac
