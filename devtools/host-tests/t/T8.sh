@@ -32,8 +32,11 @@ sudo sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; ec
 rd=$(stat -c '%a %U' /root 2>&1); echo "root dir: $rd"
 [ "$rd" = "700 root" ] || fail root-dir
 
-echo "=== copy pipe on test files (targets are new root-owned files inside the scratch folder)"
-if ht_scratch; then
+echo "=== copy pipe on test files (sources in your scratch folder; targets are new files in root's own /root/ht-T8.XXXXXX)"
+# root writes only inside its own new folder (as T2 does), never by path into a folder you own (HT-F5 B3)
+R=$(sudo mktemp -d /root/ht-T8.XXXXXX) || { R=; fail root-mktemp; }
+[ -z "$R" ] || echo "created (root): $R"
+if [ -n "$R" ] && ht_scratch; then
   s=$HT_SCRATCH
   P="${s:?}/plugins"
   mkdir -- "$P" || fail plugins-folder
@@ -48,7 +51,7 @@ if ht_scratch; then
     else
       h=$(printf x | sha256sum | cut -d' ' -f1)
     fi
-    tt=$(sudo mktemp "${s:?}/t.XXXXXX") || { fail "mktemp-$n"; continue; }
+    tt=$(sudo mktemp "${R:?}/t.XXXXXX") || { fail "mktemp-$n"; continue; }
     SECONDS=0
     if [ -f "${P:?}/$n.plugin" ] && [ ! -L "${P:?}/$n.plugin" ] &&
        timeout 10 head -c 1048576 -- "${P:?}/$n.plugin" | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$tt" &&
@@ -60,5 +63,16 @@ if ht_scratch; then
     echo "$n: $res (${SECONDS}s)"
     [ "$res" = "$want" ] || fail "copy-$n"
   done
+fi
+# root's folder: one guarded rm -rf, only if every step passed (else it is named for you)
+if [ -n "$R" ]; then
+  if [ "$bad" = 0 ]; then
+    case $R in
+      /root/ht-T8.??????) sudo rm -rf -- "${R:?}" && echo "removed (root): $R" || fail cleanup-root ;;
+      *) echo "NOT REMOVED (unexpected path): '$R'"; fail cleanup-root ;;
+    esac
+  else
+    echo "left for you: $R (remove: sudo rm -rf -- '$R')"
+  fi
 fi
 ht_end

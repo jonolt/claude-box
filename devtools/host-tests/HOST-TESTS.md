@@ -145,7 +145,9 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 ## T8 Printed recovery lines: parse only – never run – and the copy pipe
 - **Checks:** (1) start's printed recovery lines (`lines/*.parse-only` of this tree) parse in bash and zsh, and
   fish rejects the two with `x=$(…)`; they are only parsed (`-n`). (2) The reinstall copy pipe copies a normal
-  file and refuses an over-size file, a symlink to /dev/zero and a FIFO, on test files in a scratch folder.
+  file and refuses an over-size file, a symlink to /dev/zero and a FIFO, on test files in a scratch folder
+  (sources); the root-owned targets are made in root's own new `/root/ht-T8.XXXXXX` (root never writes by path
+  into a folder you own).
 - **Needs:** sudo, zsh, fish, timeout, head, mkfifo, sha256sum; the fixtures with the sha256 in T8.sh
   (lines/README.md).
 - **Re-run when:** start's printed recovery lines change (regenerate the fixtures and hashes first); head,
@@ -153,12 +155,12 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 - **Run:** `bash $R/devtools/host-tests/t/T8.sh`
 - **Expect:** `fixture hashes OK`; 9 parse lines `rc=<n> (want <n>)` (bash, zsh 0 on all; fish 127 on
   reinstall and move-aside, 0 on cleanup); root's head/timeout versions, `root sh: …`, `root dir: 700 root`;
-  `good: COPY OK`, `big`, `zero`, `fifo`: `not installed` (zero and fifo at 0 s); `removed: /tmp/ht-T8.…`;
-  `RESULT: PASS`.
+  `created (root): /root/ht-T8.…`, `good: COPY OK`, `big`, `zero`, `fifo`: `not installed` (zero and fifo at 0 s);
+  `removed (root): /root/ht-T8.…`; `RESULT: PASS`, `removed: /tmp/ht-T8.…`.
 - **If not:** `FAIL (needs: zsh)` / `fish`: install the shell (a missing fish would look like its expected
   rc 127). `FAIL (needs: fixtures-…)`: this commit's fixtures differ from T8.sh. Other FAILs: send.
-- **Leaves behind:** the results folder; on FAIL also `/tmp/ht-T8.XXXXXX` (root-owned files inside; `rm -rf`
-  as you removes them, the folder is yours).
+- **Leaves behind:** the results folder; on FAIL also `/tmp/ht-T8.XXXXXX` (yours) and `/root/ht-T8.XXXXXX` (root's,
+  named in `left for you:` with its `sudo rm -rf` command).
 
 ## T9 Normal screen after a session (Konsole)
 - **Checks:** after a session ends, the terminal shows again what was on screen before it, and is usable.
