@@ -1521,9 +1521,12 @@ log_start "$@"
 #   are. It needs an installed, current box (devices_only_ok: images present, base image's pins and
 #   base-inputs labels equal to this script's) – else it aborts before step 1.
 #   REVOKE-ONLY RUN (B2 revised, G6): a device-only run whose device arguments are ALL 'off'
-#   (--usb-dfu off, --usb-serial off, or both) only removes: it checks root and that user claude
-#   exists, skips the image checks (podman info, images present, pins and base-inputs labels) and
-#   steps 1–6, and writes/removes only the udev rules and $CONF/usb-* (steps 6b/6c). Removing an
+#   (--usb-dfu off, --usb-serial off, or both) only removes. It needs only: root and step 0, the run
+#   log, the setup lock (another running setup blocks it), udevadm, and $CONF a root folder (or
+#   absent). It skips the PINS, dependency, podman-version and 4c/4d/4e checks, the user and image
+#   checks (podman info, images present, pins and base-inputs labels) and steps 1–6, and removes only
+#   the udev rule(s) and $CONF/usb-* of the class(es) given 'off': the other class's stored file is
+#   not read (6b/6c skipped for it), so a broken one cannot block it (BO-13). Removing an
 #   enablement never waits for a rebuild. Any VID:PID argument keeps the full checks.
 #   Any other option (also a future one) makes it a normal run: the detection is an allowlist.
 #   Together with --update, --plugins-only or --base-only, or without options: that run as
@@ -1573,9 +1576,15 @@ revoke_only=0
 if (( devices_only )) && [[ -z $usb_arg || $usb_arg == off ]] \
    && [[ ${#serial_args[@]} -eq 0 || ${serial_args[*]} == off ]]; then revoke_only=1; fi
 if (( show_updates )); then show_updates; exit 0; fi
+# A revoke-only run (header, B2 revised; G6 S-opus.1, BO-13) skips every check before step 1 that is
+# not needed to remove a rule: the PINS here, the dependency list and the podman version, and the
+# folder checks of steps 4c/4d/4e (below). It keeps root and step 0 (above), the run log, the setup
+# lock (below) and revoke_checks (in devices_only_ok: udevadm present, $CONF a root folder or absent).
+if (( ! revoke_only )); then
 pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)" \
                  "get the values: sudo $self_path --show-updates" \
                  "then set them in the reviewed copy, commit, review, install (header of this script)"
+fi
 ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
 DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
 # The pins as the base image's claude-box.pins label must read (Containerfile LABEL; step 7 and the
@@ -1656,7 +1665,9 @@ if (( ${#serial_args[@]} )) && [[ ${serial_args[*]} != off ]]; then
 fi
 
 # Check dependencies up front – otherwise setup only aborts midway,
-# when the user and sudoers rule have already been created
+# when the user and sudoers rule have already been created. Not in a revoke-only run (see pins_ok
+# above): removing a rule needs no podman, newuidmap, visudo or loginctl.
+if (( ! revoke_only )); then   # (not indented: unchanged; ends after check_4e)
 for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find sha256sum flock df; do
   command -v "$c" >/dev/null \
     || abort "✗ ABORT: '$c' is missing" \
@@ -1672,6 +1683,7 @@ pv=$(podman --version | awk '{print $NF}')
 check_4c
 check_4d
 check_4e
+fi   # (end of the checks a revoke-only run skips: dependencies, podman version, 4c/4d/4e)
 
 # write_base_ctx DIR – writes the base image's build context into DIR: Containerfile and
 # managed-settings.json (644), box-entry (755). Static text (quoted here-docs, nothing expanded),
@@ -1836,15 +1848,30 @@ chmod 755 "$ctx/box-entry"
 claude_runtime_dir() { echo "/run/user/$(id -u "$U")"; }
 bctx=""   # devices_only_ok's temp base context, until removed
 bctx_cleanup() { if [[ -n $bctx ]]; then rm -rf -- "$bctx"; bctx=""; fi; }
+# revoke_checks – the only checks of a revoke-only run besides root, step 0, the run log and the setup
+# lock (BO-13, G6 S-opus.1): udevadm present (6b/6c reload the rules with it), $CONF a root-owned
+# folder nobody else can write, or absent (then there is no $CONF/usb-* to remove; a rule file in
+# /etc/udev/rules.d is still removed). User claude, podman and the images are not needed.
+revoke_checks() {
+  command -v udevadm >/dev/null \
+    || abort "✗ ABORT: 'udevadm' is missing (systemd-udev) – a revoke reloads the udev rules with it; nothing changed" \
+             "remove by hand instead: README, 'Revoke-only run' (manual route)"
+  if [[ -e $CONF || -L $CONF ]]; then
+    root_policy d "$CONF" \
+      || abort "✗ ABORT: $CONF is not a root-owned folder nobody else can write (or a symlink) – nothing changed" \
+               "check: ls -ld $CONF"
+  fi
+  return 0
+}
 devices_only_ok() {
   local img rt bpins bbi want again="then this command again"
+  # A revoke-only run (all device arguments 'off', B2 revised) needs no image, no podman and no user
+  # claude: it only removes the udev rules and $CONF/usb-* – a stale, old (main-era, no labels) or
+  # broken image store, or a box half removed, must never keep a device enabled (G6 S-opus.1)
+  if (( revoke_only )); then revoke_checks; return 0; fi
   id "$U" &>/dev/null \
     || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
              "run first: sudo claude-box-setup   (without options), $again"
-  # A revoke-only run (all device arguments 'off', B2 revised) needs no image and no podman: it only
-  # removes the udev rules and $CONF/usb-* – a stale, old (main-era, no labels) or broken image
-  # store must never keep a device enabled
-  if (( revoke_only )); then return 0; fi
   rt=$(claude_runtime_dir)
   [[ -d $rt ]] \
     || abort "✗ ABORT: device options alone need podman as '$U', but its runtime dir $rt does not exist" \
@@ -2136,7 +2163,7 @@ fi
 # It can however read everything on the host that is world-readable – hence step 4.
 # --create-home: Podman stores images and volumes in /home/claude/.local/share/containers
 # A revoke-only run (all device arguments 'off', header) skips steps 1–6: it writes nothing but the
-# udev rules and $CONF/usb-* (6b/6c); devices_only_ok checked that user claude exists.
+# udev rules and $CONF/usb-* (6b/6c); revoke_checks checked udevadm and $CONF (user claude: not needed).
 if (( ! revoke_only )); then   # (not indented: steps 1–6 unchanged; ends before session_lock_held)
 id "$U" &>/dev/null || useradd --create-home --user-group --shell /usr/sbin/nologin "$U"
 # If "claude" already existed, check whether it really is that harmless
@@ -2526,6 +2553,12 @@ session_lock_held() {
 # Which VID:PID? '--usb-dfu VID:PID' sets it, '--usb-dfu off' removes rule and
 # enablement, without --usb-dfu the existing one from $CONF/usb-dfu stays (rule is rewritten).
 UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules
+# A revoke-only run without --usb-dfu (only '--usb-serial off') skips 6b: the stored usb-dfu is not
+# read, checked or rewritten – a broken one must not block removing the serial rule (G6 S-opus.5,
+# D-opus.3; BO-13)
+if (( revoke_only )) && [[ -z $usb_arg ]]; then
+  echo "6b ✓ USB: not changed (this run only removes the serial enablement; $CONF/usb-dfu not read)"
+else   # (not indented: 6b unchanged; ends before the 6c header)
 # Read the existing VID:PID – to keep it and because udev must also reset its node
 # (otherwise an old device still plugged in would keep the owner "$U" until unplugged)
 old=""
@@ -2595,6 +2628,7 @@ elif [[ $usb_arg == off ]]; then
 else
   echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
 fi
+fi   # (end of 6b; skipped in a revoke-only run without --usb-dfu)
 
 # STEP 6c – enable the USB serial port(s) for 'claude-box-start --serial' (udev rule)
 # Why: firmware debugging needs the board's UART (logs, esptool flash/reset via DTR/RTS), and
@@ -2691,6 +2725,12 @@ serial_report() {
   done
   return 0
 }
+# A revoke-only run without --usb-serial (only '--usb-dfu off') skips 6c in the same way: the stored
+# usb-serial is not read, checked or rewritten – a broken one must not turn a done DFU removal into
+# an ABORT (G6 S-sonnet.6; BO-13)
+if (( revoke_only )) && (( ! ${#serial_args[@]} )); then
+  echo "6c ✓ serial: not changed (this run only removes the USB (DFU) enablement; $CONF/usb-serial not read)"
+else   # (not indented: 6c unchanged; ends before the device-only stop)
 old_serial=()
 if [[ -e $CONF/usb-serial ]]; then
   mapfile -t old_serial < <(entries "$CONF/usb-serial" | tr -d '[:blank:]\r')
@@ -2796,6 +2836,7 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
 else
   echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"
 fi
+fi   # (end of 6c; skipped in a revoke-only run without --usb-serial)
 
 # DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no
 # cleanup of stale build containers or images, $PROJECT_IMAGES and the build records untouched).

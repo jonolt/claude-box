@@ -14,8 +14,10 @@
 #  device-only stop after step 6c to the end of the file, i.e. the image builds and step 7) run
 #  with stubs (as_claude logs its argv, podman_build logs and exits 99). The log functions run for
 #  real (tee, noclobber, a process group's SIGINT) with two test-only PATH stubs: stat maps the test
-#  user's uid to 0, chown does nothing. NOT covered: steps 1–6c themselves (they need root and
-#  udev), anything podman does, a real terminal (sudo's pty, hangup), root-owned /var/log.
+#  user's uid to 0, chown does nothing. A revoke-only run runs end to end from the option parser to
+#  the device-only stop (BO-13; udevadm, install and the access probes stubbed, rule paths in $TMP).
+#  NOT covered: steps 1–6c of other runs (they need root and udev), anything podman or udev does,
+#  a real terminal (sudo's pty, hangup), root-owned /var/log.
 # =============================================================================
 set -uo pipefail
 shopt -s inherit_errexit
@@ -61,6 +63,7 @@ awk '/^write_base_ctx\(\) \{/ { on = 1 } on { print } on && /^\}   # write_base_
 [[ $(tail -1 "$TMP/wbc.sh") == '}   # write_base_ctx' ]] || missing+=("setup:write_base_ctx")
 cat "$TMP/wbc.sh" >>"$TMP/dook.sh"
 extract "$SETUP" bctx_cleanup >>"$TMP/dook.sh"   # BO-12 item 8 (absent before: not required here)
+extract "$SETUP" revoke_checks >>"$TMP/dook.sh"   # BO-13 item 1 (absent before: not required here)
 slice "$SETUP" 'build_flags=()' 'if (( show_updates )); then show_updates; exit 0; fi' >"$TMP/opts.sh"
 grep -qF 'devices_only=1' "$TMP/opts.sh" || missing+=("setup:option parser with devices_only")
 slice "$SETUP" '# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no' >"$TMP/tail.sh"
@@ -148,8 +151,9 @@ dook() {
   rm -rf "$TMP/dtmp"; mkdir "$TMP/dtmp"
   # shellcheck disable=SC1090
   ( set -euo pipefail; export TMPDIR=$TMP/dtmp; source "$TMP/abort.sh"; source "$TMP/dook.sh"
-    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS revoke_only=$REVOKE
+    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS revoke_only=$REVOKE CONF=$TMP/dconf
     id() { (( UEX )); }
+    udevadm() { :; }; root_policy() { return 0; }   # revoke_checks (BO-13): present, $CONF a root folder
     claude_runtime_dir() { echo "$TMP/rt/1000"; }
     as_claude() {
       echo "as_claude $*" >>"$TMP/dook.log"
@@ -233,8 +237,8 @@ dook REVOKE=1 INFO=0 MISS=localhost/claude-box RT=0
 check "16 check (B2 revised): all 'off' with podman broken (info fails, image missing, no runtime dir) -> passes" "$TMP/d" eval \
   "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ ! -s '$TMP/dook.log' ]]"
 dook REVOKE=1 UEX=0
-check "16 check (B2 revised): all 'off' still needs user claude -> abort" "$TMP/d" eval \
-  "[[ \$rc == 1 ]] && has '$TMP/d' \"user 'claude' does not exist yet\""
+check "16 check (BO-13, G6 S-opus.1): all 'off' does not need user claude -> passes, podman not asked" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && hasnt '$TMP/d' \"user 'claude' does not exist yet\" && [[ ! -s '$TMP/dook.log' ]]"
 dook REVOKE=0 BBI=
 check "16 check (B2 revised): an add (VID:PID) with a stale base still aborts, and names the --base-only route and that 'off' needs no current image" "$TMP/d" eval \
   "[[ \$rc == 1 ]] && has '$TMP/d' 'other input files' && has '$TMP/d' 'sudo claude-box-setup --base-only <the same --usb-… options>' && has '$TMP/d' \"all device options 'off' – needs no current image\""
@@ -409,7 +413,7 @@ s6b() {  # s6b OUT USB_ARG [OLD] – OLD: a stored VID:PID (conf file and rule p
   rm -rf "$TMP/c6b"; mkdir -p "$TMP/c6b"; : >"$TMP/udev.log"
   if [[ -n $old ]]; then printf '# x\n%s\n' "$old" >"$TMP/c6b/usb-dfu"; : >"$TMP/c6b/71-claude-box-dfu.rules"; fi
   ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/entries.sh"
-    CONF=$TMP/c6b U=claude SUDO_USER=$(id -un) usb_arg=$ua tmp=""
+    CONF=$TMP/c6b U=claude SUDO_USER=$(id -un) usb_arg=$ua tmp="" revoke_only=${REVOKE:-0}
     udevadm() { echo "udevadm $*" >>"$TMP/udev.log"; }
     install() { cp -- "${@: -2:1}" "${@: -1}"; }
     session_lock_held() { echo "probe $1" >>"$TMP/udev.log"; [[ ${HELD:-0} == 1 ]]; }
@@ -433,6 +437,125 @@ check "6b: a --usb session holds start's lock -> warning before the udev trigger
 HELD=0 s6b "$TMP/b5" 2886:0046 2886:0045
 check "6b: no --usb session -> no warning" "$TMP/b5" eval "[[ \$rc == 0 ]] && hasnt '$TMP/b5' 'session is running' && grep -q '^probe ' '$TMP/udev.log'"
 check "6b: the mock's temp files stay below \$TMP (none left in the 6b conf folder)" - eval "[[ -z \$(find '$TMP/c6b' -name 'tmp.*') ]]"
+
+# ---- 4b2. BO-13 item 1 (G6 S-opus.1, S-opus.5, D-opus.3, S-sonnet.6): a revoke-only run END TO END,
+# from the option parser to the device-only stop (one top-level slice: 'build_flags=()' up to the
+# "Build images" header), with podman, newuidmap, visudo and loginctl missing (asserted below), the
+# PINS unset, can_access_as answering "claude CAN read the reviewed folder" (rc 0) and a broken file
+# of the OTHER device class. TEST ONLY rewrites: the lock file, the two udev rule paths -> $TMP.
+# The checks before this slice (root, step 0, log_start) are not run here.
+slice "$SETUP" 'build_flags=()' '# Build images (part of setup, but already runs as "claude", not as root)' \
+  | sed -e 's#^exec 9> /run/claude-box-setup.lock$#exec 9> "$E2E/setup.lock"#' \
+        -e 's#^UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules$#UDEV_RULE=$RULES/71-claude-box-dfu.rules#' \
+        -e 's#^SERIAL_RULE=/etc/udev/rules.d/72-claude-box-serial.rules$#SERIAL_RULE=$RULES/72-claude-box-serial.rules#' >"$TMP/e2e.sh"
+{ grep -qxF 'exec 9> "$E2E/setup.lock"' "$TMP/e2e.sh" && grep -qxF 'UDEV_RULE=$RULES/71-claude-box-dfu.rules' "$TMP/e2e.sh" \
+  && grep -qxF 'SERIAL_RULE=$RULES/72-claude-box-serial.rules' "$TMP/e2e.sh" && ! grep -qE '^(exec 9> /run/|UDEV_RULE=/etc/|SERIAL_RULE=/etc/)' "$TMP/e2e.sh" \
+  && grep -qF "  devices only, all 'off' – steps 1–6 skipped" "$TMP/e2e.sh"; } || { echo "FAIL extract: revoke end-to-end slice"; exit 1; }
+{ for f in entries root_policy pins_ok check_4c check_4d check_4e; do extract "$SETUP" "$f"; done; } >"$TMP/e2efn.sh"
+for f in entries root_policy pins_ok check_4c check_4d check_4e; do
+  grep -qF "$f() {" "$TMP/e2efn.sh" || { echo "FAIL extract: setup:$f"; exit 1; }
+done
+VALID_PIN=2886:0045 VALID_SER=10c4:ea60:ABC
+# e2e OUT [ARG…] – env: DFU=valid|broken|none SER=valid|broken|none UDEV=1|0 CONFOK=1|0 (0: the real
+# root_policy on $CONF, a folder of the test user -> not root-owned) NOCONF=1 ($CONF absent)
+e2e() {
+  local out=$1; shift
+  E2E=$TMP/e2e; rm -rf "$E2E"; mkdir -p "$E2E/conf" "$E2E/rules" "$E2E/tmp" "$E2E/reviewed"
+  case ${DFU:-valid} in
+    valid)  printf '# x\n%s\n' "$VALID_PIN" >"$E2E/conf/usb-dfu"; : >"$E2E/rules/71-claude-box-dfu.rules" ;;
+    broken) printf '# x\nzz\n' >"$E2E/conf/usb-dfu"; : >"$E2E/rules/71-claude-box-dfu.rules" ;;
+  esac
+  case ${SER:-valid} in
+    valid)  printf '# x\n%s\n' "$VALID_SER" >"$E2E/conf/usb-serial"; : >"$E2E/rules/72-claude-box-serial.rules" ;;
+    broken) printf '# only comments left\n' >"$E2E/conf/usb-serial"; : >"$E2E/rules/72-claude-box-serial.rules" ;;
+  esac
+  if [[ ${NOCONF:-0} == 1 ]]; then rm -rf "$E2E/conf"; fi
+  if [[ ${RULE71:-0} == 1 ]]; then : >"$E2E/rules/71-claude-box-dfu.rules"; fi
+  ( find "$E2E/conf" "$E2E/rules" -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort ) >"$E2E.before"
+  : >"$E2E.log"
+  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/e2efn.sh"
+    abort() { echo "abort $1" >>"$E2E.log"; echo "$1"; shift; for z in "$@"; do echo "    $z"; done; exit 1; }
+    as_claude() { echo "as_claude $*" >>"$E2E.log"; return 1; }
+    can_access_as() { echo "can_access_as $*" >>"$E2E.log"; caa_why=stub; return 0; }
+    access_probe_check() { echo "access_probe_check" >>"$E2E.log"; return 0; }
+    log_fds_close() { :; }
+    show_updates() { :; }
+    if [[ ${UDEV:-1} == 1 ]]; then udevadm() { echo "udevadm $*" >>"$E2E.log"; }; fi
+    if [[ ${CONFOK:-1} == 1 ]]; then root_policy() { echo "root_policy $*" >>"$E2E.log"; return 0; }; fi
+    id() { if [[ $* == "$U" ]]; then return 0; fi; command id "$@"; }   # user claude exists (check_4d's probe is reached)
+    if [[ ${PODSTUB:-0} == 1 ]]; then   # control only: the dependencies present as stubs
+      mkdir -p "$E2E/bin"
+      for c in podman newuidmap newgidmap visudo loginctl ip sudo; do printf '#!/bin/sh\necho "%s version 9.9.9"\n' "$c" >"$E2E/bin/$c"; chmod 755 "$E2E/bin/$c"; done
+      PATH=$E2E/bin:$PATH
+    fi
+    command -v podman >/dev/null || echo "podman missing" >>"$E2E.log"
+    for c in newuidmap visudo loginctl; do command -v "$c" >/dev/null || echo "$c missing" >>"$E2E.log"; done
+    exit_hooks=() U=claude SUDO_USER=$(id -un) self_path=$SETUP RULES=$E2E/rules
+    # the PINS empty (pins_ok rejects them: a box whose reviewed setup has no PINS set)
+    ALPINE_TAG= DEBIAN_TAG= ALPINE_DIGEST= DEBIAN_DIGEST= CLAUDE_VERSION= INSTALL_SH_URL= INSTALL_SH_SHA256=
+    if [[ ${PINSOK:-0} == 1 ]]; then   # well-formed PINS (control: the run then reaches the dependency list)
+      ALPINE_TAG=docker.io/library/alpine:3.20 DEBIAN_TAG=docker.io/library/debian:trixie-slim
+      ALPINE_DIGEST=sha256:$(printf 'a%.0s' {1..64}) DEBIAN_DIGEST=sha256:$(printf 'b%.0s' {1..64})
+      CLAUDE_VERSION=2.1.0 INSTALL_SH_URL=https://claude.ai/install.sh INSTALL_SH_SHA256=$(printf 'c%.0s' {1..64})
+    fi
+    CONF=$E2E/conf PROJECT_PLUGINS=$E2E/conf/project-plugins PROJECT_IMAGES=$E2E/conf/project-images
+    PROJECT_MANIFESTS=$E2E/conf/project-manifests REVIEWED_ROOT=$E2E/reviewed TEAM_ROOT=$E2E/teams
+    INBOX_ROOT=$E2E/inbox OLD_INBOX_ROOT=$E2E/images IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy PODMAN_MIN=4.4
+    PLUGIN_IMAGE_PREFIX=localhost/claude-box-p
+    export TMPDIR=$E2E/tmp
+    trap 'for h in "${exit_hooks[@]}"; do "$h"; done' EXIT
+    set -- "$@"; source "$TMP/e2e.sh"; echo "fell through the stop" ) >"$out" 2>&1
+  rc=$?
+  ( find "$E2E/conf" "$E2E/rules" -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort ) >"$E2E.after"
+}
+# gone FILE… / kept FILE… – relative to $E2E; kept = present with the same sha256 as before
+gone() { local f; for f; do [[ ! -e $E2E/$f ]] || return 1; done; }
+kept() { local f; for f; do grep -qF " $E2E/$f" "$E2E.before" && grep -qxF "$(grep -F " $E2E/$f" "$E2E.before")" "$E2E.after" || return 1; done; }
+STOP="  devices only, all 'off' – steps 1–6 skipped, images not checked or changed (rebuild: sudo claude-box-setup)"
+DFU=broken SER=valid e2e "$TMP/rv1" --usb-serial off
+check "16 revoke end to end (BO-13): harness preconditions – podman, newuidmap, visudo, loginctl missing" "$E2E.log" eval \
+  "grep -qx 'podman missing' '$E2E.log' && grep -qx 'newuidmap missing' '$E2E.log' && grep -qx 'visudo missing' '$E2E.log' && grep -qx 'loginctl missing' '$E2E.log'"
+check "16 revoke end to end (BO-13): '--usb-serial off' with a broken usb-dfu, podman missing, PINS unset, can_access_as 0 -> rc 0, the stop line, serial rule and file removed" "$TMP/rv1" eval \
+  "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv1' && gone conf/usb-serial rules/72-claude-box-serial.rules && hasnt '$TMP/rv1' 'fell through'"
+check "16 revoke end to end (BO-13): '--usb-serial off' leaves the broken usb-dfu and its rule untouched, 6b says 'not changed', no USB trigger" "$TMP/rv1" eval \
+  "kept conf/usb-dfu rules/71-claude-box-dfu.rules && has '$TMP/rv1' '6b ✓ USB: not changed (this run only removes the serial enablement' \
+   && ! grep -q 'subsystem-match=usb' '$E2E.log' && grep -qx 'udevadm control --reload' '$E2E.log' && grep -q '^udevadm trigger --subsystem-match=tty' '$E2E.log'"
+check "16 revoke end to end (BO-13): no podman, no PINS, no 4c/4d/4e, no user check – no as_claude, can_access_as or access probe call, no abort" "$E2E.log" eval \
+  "! grep -qE '^(as_claude|can_access_as|access_probe_check|abort)' '$E2E.log' && hasnt '$TMP/rv1' 'PINS' && hasnt '$TMP/rv1' 'user'"
+DFU=valid SER=broken e2e "$TMP/rv2" --usb-dfu off
+check "16 revoke end to end (BO-13): '--usb-dfu off' with a broken (comments-only) usb-serial -> rc 0, the stop line, DFU rule and file removed, no ABORT" "$TMP/rv2" eval \
+  "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv2' && gone conf/usb-dfu rules/71-claude-box-dfu.rules && ! grep -q '^abort' '$E2E.log' \
+   && grep -qx 'udevadm trigger --subsystem-match=usb --attr-match=idVendor=2886 --attr-match=idProduct=0045' '$E2E.log'"
+check "16 revoke end to end (BO-13): '--usb-dfu off' leaves the broken usb-serial and its rule untouched, 6c says 'not changed', no tty trigger" "$TMP/rv2" eval \
+  "kept conf/usb-serial rules/72-claude-box-serial.rules && has '$TMP/rv2' '6c ✓ serial: not changed (this run only removes the USB (DFU) enablement' && ! grep -q 'subsystem-match=tty' '$E2E.log'"
+DFU=valid SER=valid e2e "$TMP/rv3" --usb-dfu off --usb-serial off
+check "16 revoke end to end (BO-13): both 'off' -> rc 0, both rules and files removed" "$TMP/rv3" eval \
+  "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv3' && gone conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+NOCONF=1 RULE71=1 DFU=none SER=none e2e "$TMP/rv4" --usb-dfu off
+check "16 revoke end to end (BO-13): \$CONF absent -> rc 0, the stop line, a left-over DFU rule file still removed" "$TMP/rv4" eval \
+  "[[ \$rc == 0 && ! -e '$E2E/conf' ]] && grep -qxF \"\$STOP\" '$TMP/rv4' && ! grep -q '^root_policy' '$E2E.log' && gone rules/71-claude-box-dfu.rules"
+UDEV=0 e2e "$TMP/rv5" --usb-dfu off
+check "16 revoke end to end (BO-13): udevadm missing -> abort before anything is removed, names the manual route" "$TMP/rv5" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/rv5' \"'udevadm' is missing\" && has '$TMP/rv5' 'manual route' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+CONFOK=0 e2e "$TMP/rv6" --usb-serial off
+check "16 revoke end to end (BO-13): \$CONF not a root-owned folder (the real root_policy) -> abort, nothing removed" "$TMP/rv6" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/rv6' 'is not a root-owned folder nobody else can write' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+DFU=valid SER=valid e2e "$TMP/rv7" --usb-dfu 2886:0046
+check "16 revoke end to end control (BO-13): an add (VID:PID) in the same harness still runs the up-front checks and aborts, nothing changed (harness self-check)" "$TMP/rv7" eval \
+  "[[ \$rc == 1 ]] && grep -q '^abort' '$E2E.log' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+PINSOK=1 DFU=valid SER=valid e2e "$TMP/rv8" --usb-dfu 2886:0046
+check "16 revoke end to end control (BO-13): an add with well-formed PINS reaches the dependency list and aborts on the missing podman, nothing changed (harness self-check)" "$TMP/rv8" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/rv8' \"✗ ABORT: 'podman' is missing\" && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+PINSOK=1 DFU=broken SER=valid e2e "$TMP/rv9" --usb-serial off
+check "16 revoke end to end (BO-13): '--usb-serial off' with well-formed PINS: the same rc 0 and stop line (the dependency list is skipped, not only the PINS)" "$TMP/rv9" eval \
+  "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv9' && gone conf/usb-serial rules/72-claude-box-serial.rules && kept conf/usb-dfu"
+PODSTUB=1 PINSOK=1 DFU=valid SER=valid e2e "$TMP/rv10" --usb-dfu 2886:0046
+check "16 revoke end to end control (BO-13): an add with the dependencies present reaches check_4d, whose can_access_as stub (0) aborts it (harness self-check)" "$TMP/rv10" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/rv10' \"4d ✗ ABORT: 'claude' can read or enter\" && grep -q '^can_access_as claude ' '$E2E.log' && kept conf/usb-dfu rules/71-claude-box-dfu.rules"
+PODSTUB=1 PINSOK=1 DFU=broken SER=valid e2e "$TMP/rv11" --usb-serial off
+check "16 revoke end to end (BO-13): the same revoke with the dependencies present -> rc 0, can_access_as never asked" "$TMP/rv11" eval \
+  "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv11' && ! grep -q '^can_access_as' '$E2E.log' && gone conf/usb-serial && kept conf/usb-dfu"
+check "16 revoke end to end (BO-13): the mock's temp files stay below \$TMP (none left in its TMPDIR)" - eval "[[ -z \$(ls -A '$E2E/tmp') ]]"
 
 # ---- 4c. BO-12 item 2 (G6 D-opus.2, D-sonnet.1): before the base go-live, the plugin projects whose
 # image labels differ from the new base's are named (golive_label_warning, stubs for the label readers)

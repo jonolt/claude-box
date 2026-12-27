@@ -114,14 +114,33 @@ Mitigation, enforced by `claude-box-review`:
   `sudo claude-box-setup`, then the device command (or the other way round).
 - **Revoke-only run:** a device-only run whose device arguments are **all** `off`
   (`--usb-dfu off`, `--usb-serial off`, or both) only removes an enablement and never waits for a
-  rebuild: it checks root and that user `claude` exists, skips the installed-box checks above
-  (`podman info`, images present, `pins` and `base-inputs` labels) and steps 1–6, removes the udev
-  rule(s) and `/etc/claude-box/usb-*` (steps 6b/6c) and prints
+  rebuild. What it still needs, exactly: run as root via `sudo` from a root-only copy (step 0), a
+  usable run log folder and `tee -p` (the run log), the setup lock (another setup run that is still
+  running blocks it: "another claude-box-setup is running"), `udevadm`, and `/etc/claude-box` a
+  root-owned folder nobody else can write (or absent). It does **not** need user `claude`, podman
+  (nor its version), `newuidmap`, `visudo`, `loginctl`, set PINS, the folder checks of steps
+  4c/4d/4e, or current images (`podman info`, images present, `pins` and `base-inputs` labels), and
+  skips steps 1–6. It removes the udev rule and `/etc/claude-box/usb-*` file of each class given
+  `off` (steps 6b/6c); the other class is not touched – its stored file is not read, so a broken
+  `usb-dfu` does not block `--usb-serial off` and a broken `usb-serial` does not turn
+  `--usb-dfu off` into an ABORT (6b/6c print `not changed`). It ends with
   `devices only, all 'off' – steps 1–6 skipped, images not checked or changed (rebuild: sudo claude-box-setup)`.
   A stale, older (e.g. built by main's setup, without labels) or broken image store does not block
   it. Any `VID:PID` argument keeps the full checks; when they abort for a stale base image, the
   hint names the route without a plugin rebuild: `sudo claude-box-setup --base-only --usb-… …`
   (the same device options).
+  **Manual route**, when setup itself is blocked (one of the needs above fails, or another setup
+  run is still going – it can take hours, and its lock stays until it ends; meanwhile start still
+  passes the device): remove the rule and the stored file, then reload and re-apply the rules –
+  `sudo rm -f /etc/udev/rules.d/71-claude-box-dfu.rules /etc/claude-box/usb-dfu` (USB/DFU) and/or
+  `sudo rm -f /etc/udev/rules.d/72-claude-box-serial.rules /etc/claude-box/usb-serial` (serial),
+  then `sudo udevadm control --reload` and `sudo udevadm trigger`. start reads the enablement from
+  the stored file, so a new session gets no device of that class; a session already running keeps
+  what it got at its start until it ends (re-plug the device to reset its node). The other setup
+  run's lock stays until that run ends; it re-enables the device only if it has not reached step
+  6b/6c yet and was started with that device's `VID:PID` option (its image builds come after 6c,
+  so a run that has been building for a while is past them) – check the removal once it has ended.
+  (The manual route is NOT host-measured.)
 - **Run log:** every setup run (any options, also an abort or Ctrl-C; exceptions below) writes a copy of its terminal
   output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (the name in UTC, so names sort by time
   also across a DST change; folder `root:root 0750`, file `0600`:
