@@ -228,33 +228,50 @@ their sha256), user claude, sudo.
 - **Checks:** `sudo claude-box-setup --usb-serial off` removes the serial enablement and does not read
   /etc/claude-box/usb-dfu even when it is broken: setup prints `6b ✓ USB: not changed (this run only removes the
   serial enablement; /etc/claude-box/usb-dfu not read)` and `6c ✓ serial: no enablement (rule and
-  /etc/claude-box/usb-serial removed)` (setup fb36913 lines 2567, 2840), rc 0.
-- **Needs:** T11a's needs; an enabled USB (DFU) device (`/etc/claude-box/usb-dfu`) and serial port
-  (`/etc/claude-box/usb-serial`, every entry in setup's `VID:PID[:SERIAL]` form).
+  /etc/claude-box/usb-serial removed)` (setup fb36913 lines 2567, 2840), rc 0. Then the serial port(s) are
+  re-enabled, and usb-serial, the serial udev rule and usb-dfu (which the re-enable rewrites, setup 6b) must
+  equal their backups.
+- **Needs:** T11a's needs; flock, timeout, sync; an enabled USB (DFU) device (`/etc/claude-box/usb-dfu`) and serial
+  port (`/etc/claude-box/usb-serial`, every entry in setup's `VID:PID[:SERIAL]` form, and its rule
+  `/etc/udev/rules.d/72-claude-box-serial.rules`); no running `claude-box-start --serial` or `--usb` session:
+  start's lock `/run/user/<your uid>/claude-box.serial.lock` or `claude-box.usb.lock` held (setup's own probe,
+  session_lock_held) = `needs: no-claude-box-session(…)` (end the session first; setup itself only warns).
 - **Re-run when:** after installing a setup change that touches steps 6b/6c
 - **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. It resolves claude-box-setup like T11a (as root, real path,
   setup's step-0 rule, hashed as root; refused: `needs: root-only-claude-box-setup(…)`), records `setup: <real
   path> sha256 <hash>` and uses that path for every root run (root first re-runs the resolution and the walk and
-  re-checks the sha256: `FAIL setup-walk-as-root` / `FAIL setup-sha256-as-root`, nothing changed). As root it checks each serial entry against setup's format
-  (refuses otherwise, nothing changed), backs up usb-dfu and usb-serial into a new `/root/ht-T11.XXXXXX` and
-  checks both hashes, writes both restore commands into `<folder>/RESTORE.txt`, `sync`s the backups and
-  RESTORE.txt, breaks usb-dfu, runs `--usb-serial off`, restores usb-dfu and compares the hash, then re-enables
-  the serial port(s) (`<that path> --usb-serial <each entry>`) and compares the regenerated usb-serial with
-  the backup. A hangup (closed terminal), Ctrl-C or TERM restores usb-dfu at once and notes it in RESTORE.txt.
-- **Expect:** `setup: /…/claude-box-setup sha256 …`, the serial entries, `backup sha256: …`, `serial backup sha256: …`, `synced: …`, `RESTORE COMMAND
-  …`, `RESTORE SERIAL FILE: …`, setup's 6b and 6c lines, `setup rc=0`, `restored sha256:` = backup,
-  `re-enable rc=0`, `serial file equal to the backup`, `removed (root): /root/ht-T11.…`, `RESULT: PASS`.
+  re-checks the sha256: `FAIL setup-walk-as-root` / `FAIL setup-sha256-as-root`, nothing changed). Root part 1
+  (nothing broken): checks each serial entry against setup's format (refuses otherwise), backs up usb-dfu,
+  usb-serial and the serial rule into a new `/root/ht-T11.XXXXXX` and checks the hashes, writes root's own
+  RESTORE.txt there (the restore commands) and `sync`s, then runs the re-enable command once as a dry check:
+  it must end with rc 0 and leave all three files equal to their backups (else `FAIL re-enable-dry-check` or
+  `FAIL dry-check-<file>-differs`, nothing broken, backup kept). Then T11b – as you – copies root's RESTORE.txt
+  into `<folder>/RESTORE.txt` (root never writes into a folder you own). Root part 2: breaks usb-dfu, runs
+  `--usb-serial off`, restores usb-dfu and compares the hash, re-enables the serial port(s) (`<that path>
+  --usb-serial <each entry>`) and compares usb-serial, the rule and usb-dfu with the backups. A hangup (closed
+  terminal), Ctrl-C or TERM restores usb-dfu at once and notes it in root's RESTORE.txt (and in yours while T11b
+  still runs).
+- **Expect:** `setup: /…/claude-box-setup sha256 …`, the serial entries, `backup sha256: …`, `serial backup sha256:
+  …`, `serial rule backup sha256: …`, `synced: …`, `RESTORE COMMAND …`, `RESTORE SERIAL FILE: …`, `RESTORE SERIAL
+  RULE: …`, `dry check rc=0`, `dry check: rc 0, … equal to their backups`, `INNER-END`, `RESTORE.txt: …`, setup's 6b
+  and 6c lines, `setup rc=0`, `restored sha256:` = backup, `re-enable rc=0`, `serial file equal to the backup`,
+  `serial rule equal to the backup`, `usb-dfu equal to the backup`, `RESTORE.txt+ restored at the end …`,
+  `removed (root): /root/ht-T11.…`, `INNER-END`, `RESULT: PASS`.
 - **If not:** RESTORE.txt says what happened; if its last line is not "restored …", run its `restore:` command
-  and compare the sha256; if serial is not re-enabled, run the re-enable command (or its `restore serial
-  file:` command). `FAIL serial-differs`: the regenerated usb-serial differs from your file (the diff is
-  printed; e.g. comments you added by hand) – the backup is kept; choose one of the two printed restore
-  commands. The backup folder is kept on any FAIL or signal (`left for you:`). A run cut off by a signal has
-  RESTORE.txt but no RESULT line, so plain Send skips it; send it on its own with `bash
-  $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`) once that
-  run has ended: Send refuses while a T11b run may still be going (see Send, Expect), and prints RESTORE.txt's
-  `signal …` line (or `no signal recorded – make sure the T11b run has ended`). If the listed process is an
-  editor or viewer (`less`, `vim`, `tail` …) on claude-box-setup or on a file in that folder, close it and run
-  Send again (Send says so).
+  and compare the sha256; if serial is not re-enabled, run the re-enable command (or its `restore serial file:`
+  and `restore serial rule:` commands). `FAIL serial-differs` / `serial-rule-differs` / `dfu-differs`: the file
+  the re-enable wrote differs from yours (the diff is printed; e.g. comments you added by hand, or an older
+  setup's header) – the backup is kept; restore with the printed command or keep setup's file. `FAIL
+  re-enable-dry-check`: setup's device-only checks refuse (e.g. the base image predates the installed setup:
+  run `sudo claude-box-setup` first) – nothing was broken. The backup folder is kept on any FAIL or signal
+  (`left for you:`). After a closed terminal the signal line is in root's copy (`sudo cat --
+  /root/ht-T11.…/RESTORE.txt`, named in your RESTORE.txt). A run cut off by a signal has RESTORE.txt but no
+  RESULT line, so plain Send skips it; send it on its own with `bash $R/devtools/host-tests/t/Send.sh
+  --interrupted <folder>` (it arrives as `<name>.interrupted`) once that run has ended: Send refuses while a T11b
+  run may still be going (see Send, Expect), and prints RESTORE.txt's `signal …` line (or `no signal recorded
+  here (the copy in the backup folder has it, if any: …)`). If the listed process is an editor or viewer
+  (`less`, `vim`, `tail` …) on claude-box-setup or on a file in that folder, close it and run Send again (Send
+  says so).
 - **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
   test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
 

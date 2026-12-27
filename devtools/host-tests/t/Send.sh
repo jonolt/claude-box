@@ -34,15 +34,18 @@ case $# in
            # claude-box-setup process. RESTORE.txt's "signal …" line (T11b on_sig) is shown, not required.
            bk=
            if [ -f "$isrc/RESTORE.txt" ]; then
-             sl=$(grep -E '^(FAIL )?signal ' -- "$isrc/RESTORE.txt" 2>/dev/null | tail -n 1)
-             if [ -n "$sl" ]; then smsg="RESTORE.txt signal line: $sl"
-             else smsg="RESTORE.txt: no signal recorded – make sure the T11b run has ended"; fi
-             echo "$smsg"
              # "backup of /etc/claude-box/usb-dfu: /root/ht-T11.XXXXXX/usb-dfu (sha256 …)" (T11b.sh, RESTORE.txt line 1)
              while IFS= read -r l; do
                case $l in "backup of "*": /root/ht-T11."??????"/usb-dfu (sha256 "*) bk=${l#*: }; bk=${bk%%/usb-dfu (sha256 *}; break ;; esac
              done < "$isrc/RESTORE.txt" 2>/dev/null
-             case $bk in /root/ht-T11.??????) echo "backup folder (RESTORE.txt): $bk" ;; *) bk= ;; esac
+             case $bk in /root/ht-T11.??????) ;; *) bk= ;; esac
+             # a signal line reaches this copy only while T11b's frame still runs; root's own copy in the backup
+             # folder always gets it (T11b root part 2, HT-F5 B3)
+             sl=$(grep -E '^(FAIL )?signal ' -- "$isrc/RESTORE.txt" 2>/dev/null | tail -n 1)
+             if [ -n "$sl" ]; then smsg="RESTORE.txt signal line: $sl"
+             else smsg="RESTORE.txt: no signal recorded here${bk:+ (the copy in the backup folder has it, if any: sudo cat -- $bk/RESTORE.txt)} – make sure the T11b run has ended"; fi
+             echo "$smsg"
+             [ -z "$bk" ] || echo "backup folder (RESTORE.txt): $bk"
            fi
            if ! ht_procs_visible; then
              echo "cannot see other users' processes (/proc hidepid?) – cannot tell whether T11b has ended"
