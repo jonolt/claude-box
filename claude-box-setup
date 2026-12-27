@@ -718,6 +718,32 @@ plugins_snapshot() {
   chmod -R a+rX "$snap"
 }
 
+# empty_mapping_check SNAPFILE – an EXISTING $PROJECT_PLUGINS that maps no project while
+# $PROJECT_IMAGES still has entries would unmap every project in step 7 and remove their plugin
+# images – and an emptied or truncated file (a failed edit, a full disk) looks just like that
+# (G6 S-sonnet.4). Abort before step 1, unless the file asks for it with the line '# unmap-all'
+# (exactly that, on a line of its own). Why a line in the file and not an option: the intent then
+# sits in the root-owned file itself, which a truncated or emptied file cannot carry by accident,
+# and the option allowlist (device-only detection) stays as it is; it is a comment, so start's
+# grammar check and plugins_snapshot skip it, and it may stay (it only allows an empty mapping).
+# SNAPFILE: the snapshot copy plugins_snapshot read (the same bytes as PROJECTS).
+empty_mapping_check() {
+  local f=$1 line n=0
+  (( MAPPING_PRESENT && ${#PROJECTS[@]} == 0 )) || return 0
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || return 0   # (the caller's own check aborts on it first)
+  while IFS= read -r line || [[ -n $line ]]; do   # the entry regex of read_project_images
+    if [[ $line =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*:\ [0-9a-f]{64}$ ]]; then n=$((n + 1)); fi
+  done < "$PROJECT_IMAGES"
+  (( n )) || return 0
+  if grep -qx '# unmap-all' -- "$f"; then return 0; fi
+  abort "✗ ABORT: $PROJECT_PLUGINS maps no project, but $PROJECT_IMAGES has $n entry/entries – this run would unmap" \
+        "every project and remove its plugin image; nothing changed. Emptied or truncated by mistake? restore it from your" \
+        "reviewed copy (or a backup), then run setup again. To unmap every project on purpose, add the line" \
+        "  # unmap-all" \
+        "to it (sudoedit $PROJECT_PLUGINS), then run setup again (the line may stay: it only allows an empty mapping)"
+}
+
 # The plugin images' three Containerfiles, written into OUTDIR (from the base Containerfile BASE):
 #   Containerfile.sys     the base lines up to the Claude Code install + one apt layer per plugin
 #                         with @apt (packages are trusted like the base's)
@@ -2058,6 +2084,7 @@ else
       || abort "✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink) – nothing changed" \
                "make it a regular file, owner root, mode 644 (a symlink: replace it by the file), then run setup again"
   fi
+  empty_mapping_check "$snap/project-plugins"   # an emptied mapping does not unmap everything (G6 S-sonnet.4)
 fi
 
 # STEP 1 – dedicated user "claude"
@@ -2394,7 +2421,7 @@ echo "6 ✓ network '$NET' ($NET_SUBNET, internal, without DNS), proxy DNS: $dns
 # Image plugins (step 7): the folder for the plugin files and an empty mapping to fill in
 install -d -m 755 -o root -g root "$PLUGIN_DIR"
 # Only on a first install: in no mode is the template created when plugin images exist
-# ($PROJECT_IMAGES or $PROJECT_MANIFESTS/) – an EMPTY mapping unmaps every project in the next
+# ($PROJECT_IMAGES or $PROJECT_MANIFESTS/) – an EMPTY mapping (with '# unmap-all') unmaps every project in the next
 # full or --plugins-only run. Step 7 prints the notice instead (unmap_projects, base_only_step7).
 # (a dangling symlink counts as present, as in plugins_snapshot: never written through)
 plugins_template=0
@@ -2958,7 +2985,7 @@ base_only_step7() {
   if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]] && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
     echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
     echo "    or $PROJECT_MANIFESTS/); no project is unmapped. Put it back from your reviewed copy (until then"
-    echo "    no run unmaps or creates anything) – or create it on purpose: an EMPTY file unmaps every project"
+    echo "    no run unmaps or creates anything) – or create it on purpose: an EMPTY file with the line '# unmap-all' unmaps every project"
     echo "    (setup then removes all plugin images not in use – mapping them again means full rebuilds)"
   fi
   # the live base image (as in a full run's step 7): compared with base_prev_id below, and kept out
@@ -3189,7 +3216,7 @@ cleanup_unmapped() {
 # unmap_projects – run after the project loop, i.e. only when every mapped project was built and
 # verified: projects no longer in $PROJECT_PLUGINS leave the keep set and $PROJECT_IMAGES, then
 # cleanup_unmapped. If $PROJECT_PLUGINS does not exist at all, nothing is unmapped (more likely a
-# mistake than "unmap all" – that is an empty file); step 6 did not create the template either
+# mistake than "unmap all" – that is an empty file with the line '# unmap-all', empty_mapping_check); step 6 did not create the template either
 # when plugin images exist (plugins_template), so the notice holds for the next run too.
 unmap_projects() {
   local p
@@ -3198,7 +3225,7 @@ unmap_projects() {
       echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
       echo "    or $PROJECT_MANIFESTS/); no project is unmapped (images and records kept). Put it back from your"
       echo "    reviewed copy (until then no run unmaps or creates anything; to unmap one project, remove just its"
-      echo "    line) – or create it on purpose: an EMPTY file unmaps every project (setup then removes all plugin"
+      echo "    line) – or create it on purpose: an EMPTY file with the line '# unmap-all' unmaps every project (setup then removes all plugin"
       echo "    images not in use – mapping them again means full rebuilds)"
     fi
     return 0

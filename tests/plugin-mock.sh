@@ -72,6 +72,7 @@ SETUP_FUNCS=(abort env_key_denied plugin_path_ok writes_path_ok parse_plugin plu
              cleanup_podman manifest_parents unmap_projects plugin_go_live write_project_images in_image
              parents_unknown rmi_refused_hint on_signal stale_build_containers
              stale_debian_id ours_stale_ctr stale_images_notice inspect_id image_pins
+             empty_mapping_check   # BO-12 item 5: called in the snapshot block
              step_ts)   # BO-9: SDL's step-7 time-stamp lines (f1ae31e) – step 7 harnesses run them
 : >"$TMP/setup.sh"
 missing=()
@@ -1347,7 +1348,7 @@ pie snapdevice
 check "T7b: entry present, project-plugins missing -> abort" "$PIE/out" aborted 'does not exist'
 check "T7b (BO-7 item 1, BO-6 F.3): project-plugins missing -> leads with the missing file, put it back; no --plugins-only advice" "$PIE/out" eval \
   "aborted \"has a verified image in $PIE/images, but $PIE/plugins does not exist\" && [[ \$(head -1 '$PIE/out') == *'does not exist' ]] \
-   && has '$PIE/out' 'put it back from your reviewed' && has '$PIE/out' 'unmaps nothing' && has '$PIE/out' 'An EMPTY file unmaps every project' \
+   && has '$PIE/out' 'put it back from your reviewed' && has '$PIE/out' 'unmaps nothing' && has '$PIE/out' 'unmap-all' && has '$PIE/out' 'unmaps every project' \
    && ! has '$PIE/out' 'plugins-only' && ! has '$PIE/out' 'it drops the entry' && ! has '$PIE/out' 'but no line in'"
 # root_policy: each existing file is checked, whatever the other holds
 printf 'snapdevice: %s\n' "$ID2" >"$PIE/images"; printf 'snapdevice: esp-idf\n' >"$PIE/plugins"; RP_BAD=$PIE/images
@@ -2277,7 +2278,7 @@ s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW" BO_RM_PP=1
 check "base-only step 7 (F.3): project-plugins missing, plugin images exist -> one notice: put it back" "$BO/out" eval \
   "(( rc == 0 )) && [[ \$(grep -c 'project-plugins does not exist' '$BO/out') == 1 ]] \
    && has '$BO/out' 'Put it back from your reviewed copy' && has '$BO/out' 'no project is unmapped' \
-   && has '$BO/out' 'or create it on purpose: an EMPTY file unmaps every project' && ! has '$BO/out' 'writes the empty template' \
+   && has '$BO/out' 'or create it on purpose: an EMPTY file with the line' && has '$BO/out' 'unmap-all' && ! has '$BO/out' 'writes the empty template' \
    && [[ ! -e '$BO/conf/project-plugins' ]] && only_pins_inspects"
 s7 1 "BOP_${BOID1:0:12}=$BO_NEW" "BOP_${BOID2:0:12}=$BO_NEW"
 check "base-only step 7 (F.3) control: project-plugins present -> no such notice" "$BO/out" eval \
@@ -2384,7 +2385,7 @@ check "full run (BO-5 item 2): ... then a second run -> no unmap: no untag/rmi i
 fr_notice() {  # fr_notice OUT – exactly one notice: missing, not created, nothing unmapped, put back / on purpose
   [[ $(grep -c 'project-plugins does not exist' "$1") == 1 ]] && has "$1" 'does not exist – not created, plugin images exist' \
     && has "$1" 'no project is unmapped (images and records kept)' && has "$1" 'Put it back from your' \
-    && has "$1" 'or create it on purpose: an EMPTY file unmaps every project' && ! has "$1" 'writes the empty template'
+    && has "$1" 'or create it on purpose: an EMPTY file with the line' && has "$1" 'unmap-all' && ! has "$1" 'writes the empty template'
 }
 check "full run (BO-5 item 2): one notice per run – missing, not created, nothing unmapped, put it back or create it on purpose" "$BO/fr-out.2" eval \
   "fr_notice '$BO/fr-out.1' && fr_notice '$BO/fr-out.2'"

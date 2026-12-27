@@ -426,6 +426,41 @@ check "fd 9 (BO-12 item 3): as_claude's program does not get setup's lock fd 9 (
 check "TMPDIR (BO-12 item 3): 'export TMPDIR=/tmp' right after the PATH reset" - eval \
   "[[ \$(grep -A3 -xF 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin' '$SETUP' | grep -cx 'export TMPDIR=/tmp') == 1 ]] && (( \$(grep -c '^export TMPDIR=' '$SETUP') == 1 ))"
 
+# ---- 4e. BO-12 item 5 (G6 S-sonnet.4): an existing mapping with no project while project-images has
+# entries aborts before step 1, unless the file has the line '# unmap-all'
+extract "$SETUP" empty_mapping_check >"$TMP/emc.sh"
+emc() {  # emc OUT MAPPING_TEXT PRESENT NPROJ IMAGES_TEXT – MAPPING_TEXT '-': a 0-byte file
+  local out=$1
+  mkdir -p "$TMP/emc"; if [[ $2 == - ]]; then : >"$TMP/emc/pp"; else printf '%s' "$2" >"$TMP/emc/pp"; fi
+  printf '%s' "$5" >"$TMP/emc/pi"
+  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/emc.sh"
+    PROJECT_PLUGINS=/etc/claude-box/project-plugins PROJECT_IMAGES=$TMP/emc/pi MAPPING_PRESENT=$3
+    PROJECTS=(); (( $4 == 0 )) || PROJECTS=(p1)
+    root_policy() { return 0; }
+    empty_mapping_check "$TMP/emc/pp"; echo "rc=0" ) >"$out" 2>&1
+  rc=$?
+}
+E1="proj: $(printf 'a%.0s' {1..64})"$'\n'
+emc "$TMP/e1" $'# Image plugins per project\n# myproject: hello\n' 1 0 "$E1"
+check "emptied mapping (BO-12 item 5): comments only, project-images has an entry -> abort before step 1, remedy: restore or '# unmap-all'" "$TMP/e1" eval \
+  "(( rc == 1 )) && has '$TMP/e1' 'maps no project, but $TMP/emc/pi has 1 entry/entries' && has '$TMP/e1' 'nothing changed' \
+   && has '$TMP/e1' 'restore it from your' && grep -qxF '      # unmap-all' '$TMP/e1' && hasnt '$TMP/e1' rc=0"
+emc "$TMP/e2" - 1 0 "$E1"
+check "emptied mapping (BO-12 item 5): a 0-byte (truncated) file -> abort" "$TMP/e2" eval "(( rc == 1 )) && has '$TMP/e2' 'maps no project'"
+emc "$TMP/e3" $'# x\n# unmap-all\n' 1 0 "$E1"
+check "emptied mapping (BO-12 item 5): opt-in line '# unmap-all' -> passes (step 7 then unmaps every project)" "$TMP/e3" eval "(( rc == 0 )) && has '$TMP/e3' rc=0"
+emc "$TMP/e4" $'#  unmap-all\n# unmap-all please\n' 1 0 "$E1"
+check "emptied mapping (BO-12 item 5): only the exact line counts ('#  unmap-all', '# unmap-all please' -> abort)" "$TMP/e4" eval "(( rc == 1 ))"
+emc "$TMP/e5" 'p1: hello' 1 1 "$E1"
+check "emptied mapping (BO-12 item 5) control: a mapping with a project -> passes" "$TMP/e5" eval "(( rc == 0 ))"
+emc "$TMP/e6" - 1 0 $'# none\n'
+check "emptied mapping (BO-12 item 5) control: project-images without entries (first install) -> passes" "$TMP/e6" eval "(( rc == 0 ))"
+emc "$TMP/e7" - 0 0 "$E1"
+check "emptied mapping (BO-12 item 5) control: no mapping file (MAPPING_PRESENT=0: step 7 unmaps nothing) -> passes" "$TMP/e7" eval "(( rc == 0 ))"
+l_emc=$(line "$SETUP" '  empty_mapping_check "$snap/project-plugins"   # an emptied mapping does not unmap everything (G6 S-sonnet.4)')
+check "emptied mapping wiring (BO-12 item 5): checked in the snapshot branch, after plugins_snapshot and before step 1" - eval \
+  "[[ -n \$l_emc && -n \$l_snap && -n \$l_step1 ]] && (( l_snap < l_emc && l_emc < l_step1 ))"
+
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).

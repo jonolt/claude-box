@@ -455,7 +455,11 @@ a bad one aborts before anything changes (`--base-only` only reports it, in step
 Setup writes the empty template of that file only on a first install: while `project-images` or
 `project-manifests/` exists, no run (full, `--plugins-only` or `--base-only`) creates it, so a
 missing file keeps unmapping nothing until you put it back from your reviewed copy – or create
-it on purpose (an empty file unmaps every project in the next run).
+it on purpose (an empty file with the line `# unmap-all` unmaps every project in the next run).
+An **existing** `project-plugins` that maps no project while `project-images` still has entries
+(emptied or truncated by mistake) makes a full or `--plugins-only` run abort before step 1 –
+restore the file from your reviewed copy, or, to unmap every project on purpose, add the line
+`# unmap-all` to it (a comment, so start ignores it; it may stay – it only allows an empty mapping).
 When a project's image is replaced, the previous image and its sys/bodies images go the same way.
 If podman refuses because a container uses the image (also a stopped or leftover build container),
 setup names the container and prints `sudo -u claude podman ps -a --external --filter id=<ctr>` and
@@ -567,7 +571,7 @@ again (this applies to hello v2 and v3 too; v3's smoke works in its own `mktemp 
   the entry once every mapped project builds (setup stops at the first one that fails – fix it or
   remove its line first). If `project-plugins` is missing altogether, start says so first: a
   missing file unmaps nothing (setup does not recreate it while plugin images exist, and a setup
-  run would not drop the entry) – put it back from your reviewed copy. An empty file unmaps every
+  run would not drop the entry) – put it back from your reviewed copy. An empty file with the line `# unmap-all` unmaps every
   project, and setup then removes all plugin images not in use (mapping them again means full
   rebuilds);
 - the project's build record `project-manifests/<p>` (written by setup with the entry) must have a
