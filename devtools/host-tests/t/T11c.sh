@@ -30,7 +30,8 @@ earlier_result() {
   local k=1 rf last r x res rs
   while [ "$k" -le 99 ]; do
     rf=${1:?}/check-$k/result.txt
-    if [ -f "$rf" ] && [ ! -L "$rf" ] && [ "$(tail -c 1 -- "$rf" | wc -l)" = 1 ]; then
+    # ends with a newline (no wc: $(…) strips one newline, so an empty last byte = a newline; HT-F3 A)
+    if [ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] && [ -z "$(tail -c 1 -- "$rf")" ]; then
       last=$(tail -n 1 -- "$rf")
       if [ "$last" = "RESULT: PASS" ]; then echo "check-$k PASSed"; return 0; fi
       if [[ $last =~ ^RESULT:\ FAIL\ \((.*)\)$ ]]; then

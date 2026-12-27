@@ -95,7 +95,9 @@ rstate() {
     'RESULT:'*) ;;
     *) echo none; return ;;
   esac
-  if [[ $l =~ $ht_result_re ]] && [ "$(tail -c 1 -- "$1" | wc -l)" = 1 ]; then echo ok; else echo "bad $l"; fi
+  # the trailing newline without wc (its output form differs between implementations): $(…) strips one
+  # newline, so the last byte is a newline exactly when it gives the empty string (HT-F3 A)
+  if [[ $l =~ $ht_result_re ]] && [ -s "$1" ] && [ -z "$(tail -c 1 -- "$1")" ]; then echo ok; else echo "bad $l"; fi
 }
 # the files the T9 / T10 Run steps ask you to save into the folder (HOST-TESTS.md T9 steps 4-5, T10 step 7
 # and "Answers into"): each must exist, be a regular file (not a symlink) and not be empty
