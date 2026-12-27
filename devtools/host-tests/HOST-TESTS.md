@@ -206,7 +206,9 @@ their sha256), user claude, sudo.
   and compare the sha256; if serial is not re-enabled, run the re-enable command (or its `restore serial
   file:` command). `FAIL serial-differs`: the regenerated usb-serial differs from your file (the diff is
   printed; e.g. comments you added by hand) – the backup is kept; choose one of the two printed restore
-  commands. The backup folder is kept on any FAIL or signal (`left for you:`).
+  commands. The backup folder is kept on any FAIL or signal (`left for you:`). A run cut off by a signal has
+  RESTORE.txt but no RESULT line, so plain Send skips it; send it on its own with `bash
+  $R/devtools/host-tests/t/Send.sh --interrupted <folder>` (it arrives as `<name>.interrupted`).
 - **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
   test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
 
@@ -253,6 +255,9 @@ their sha256), user claude, sudo.
   copy against the source's) and only then renamed to `<name>`.
 - **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …, the same
   for the inbox copy)` for folders sent before (same files, sizes and content), `RESULT: PASS`.
+  `Send.sh --interrupted <folder>` sends exactly one folder: a T11b folder with RESTORE.txt and no RESULT line
+  (a run cut off by a signal), as `<name>.interrupted`, with the same .partial / compare / refuse rules; any
+  other folder is refused (`needs: interrupted-…`).
 - **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`
   (an earlier send, not this run, left a different copy – file list, sizes or content): the lines say what is wrong, then give two numbered
   choices – (1) recommended, keeps it: `mv -n -T -- '<folder>' '<folder>.aside-<date>'`; (2) removes it: `rm -rf

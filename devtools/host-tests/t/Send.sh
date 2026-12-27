@@ -2,6 +2,9 @@
 # Send results – copies each folder under ~/host-results into the sandbox's inbox under the same
 # name, readable for claude. Never overwrites or removes anything in the inbox.
 # Run: bash <reviewed copy>/devtools/host-tests/t/Send.sh
+#      bash <reviewed copy>/devtools/host-tests/t/Send.sh --interrupted <folder>
+#        sends exactly that one T11b folder cut off by a signal (RESTORE.txt there, no RESULT line in its
+#        result.txt), as <inbox>/<name>.interrupted; nothing else (no glob)
 # Each folder is copied into <inbox>/.partial-<name> (a new folder) and renamed to <name> only when
 # the copy, setfacl, a file-list/size comparison and the folder sha256 comparison (content) succeeded.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
@@ -11,6 +14,25 @@ in=/srv/claude-work-inbox
 
 need_cmd setfacl find stat sort mv cp tail grep sed date
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
+isrc=
+case $# in
+  0) ;;
+  2) if [ "$1" != --interrupted ]; then need_add "usage(Send.sh-or-Send.sh---interrupted-<folder>)"
+     else
+       isrc=$2
+       case $isrc in
+         "${HOME:?}"/host-results/T11b-*.??????)
+           { [ -d "$isrc" ] && [ ! -L "$isrc" ]; } || need_add "interrupted-folder-is-a-folder($isrc)"
+           { [ -f "$isrc/RESTORE.txt" ] && [ ! -L "$isrc/RESTORE.txt" ]; } || need_add "interrupted-folder-has-RESTORE.txt($isrc)"
+           if [ -e "$isrc/result.txt" ] && { [ ! -f "$isrc/result.txt" ] || [ -L "$isrc/result.txt" ] ||
+                                              grep -q '^RESULT: ' -- "$isrc/result.txt"; }; then
+             need_add "interrupted-folder-has-no-RESULT-line($isrc/result.txt-has-one:-send-it-without---interrupted)"
+           fi ;;
+         *) need_add "interrupted-folder-is-~/host-results/T11b-<date>.XXXXXX($isrc)" ;;
+       esac
+     fi ;;
+  *) need_add "usage(Send.sh-or-Send.sh---interrupted-<folder>)" ;;
+esac
 HT_ANY_HEAD=1      # Send runs no test code from the tree: it also runs after the switch back (on main)
 ht_tree
 ht_begin Send
@@ -69,20 +91,19 @@ finished() {
   return 0
 }
 
-for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.??????; do
-  { [ -d "$src" ] && [ ! -L "$src" ]; } || continue
-  n=${src##*/}
-  [ "${src:?}" = "${o:?}" ] && continue            # this run's own folder is still being written
-  finished "$src" || continue
+# send_one SRC NAME – copy SRC into <inbox>/.partial-NAME, compare, rename to <inbox>/NAME; never
+# overwrites or removes anything in the inbox
+send_one() {
+  local src=$1 n=$2 fs dst part
   if ! fs=$(ht_folder_sha "$src"); then
-    echo "FAIL read $n: a file in $src could not be read (nothing sent)"; fail "read-$n"; continue
+    echo "FAIL read $n: a file in $src could not be read (nothing sent)"; fail "read-$n"; return 1
   fi
   dst="$in/$n"; part="$in/.partial-$n"
   if [ -e "$part" ] || [ -L "$part" ]; then
     echo "FAIL partial copy in the inbox: $part"
     echo "  an earlier send of $n was cut off (not this run); its copy there may be incomplete."
     remedies "$part"
-    fail "partial-$n"; continue
+    fail "partial-$n"; return 1
   fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then
     if [ -d "$dst" ] && [ ! -L "$dst" ] && [ "$(listing "$src")" = "$(listing "$dst")" ] &&
@@ -95,10 +116,10 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
       remedies "$dst"
       fail "differs-$n"
     fi
-    continue
+    return 0
   fi
   if ! mkdir -- "$part"; then
-    echo "FAIL mkdir $part (not created by this run; nothing changed)"; fail "mkdir-$n"; continue
+    echo "FAIL mkdir $part (not created by this run; nothing changed)"; fail "mkdir-$n"; return 1
   fi
   if cp -R -- "$src/." "$part/" && setfacl -R -m u:claude:rX -- "$part" &&
      [ "$(listing "$src")" = "$(listing "$part")" ] && [ "$(ht_folder_sha "$part")" = "$fs" ]; then
@@ -115,5 +136,17 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
     echo "  remove it after checking (rm -rf -- '$part'), then run Send again"
     fail "copy-$n"
   fi
+}
+
+if [ -n "$isrc" ]; then
+  echo "interrupted T11b run: sending only $isrc (RESTORE.txt there, no RESULT line) as ${isrc##*/}.interrupted"
+  send_one "$isrc" "${isrc##*/}.interrupted"
+  ht_end
+fi
+for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.??????; do
+  { [ -d "$src" ] && [ ! -L "$src" ]; } || continue
+  [ "${src:?}" = "${o:?}" ] && continue            # this run's own folder is still being written
+  finished "$src" || continue
+  send_one "$src" "${src##*/}"
 done
 ht_end
