@@ -12,14 +12,17 @@ ht_begin T3
 echo "claude uid=$u"
 # as claude (claude cannot enter your home: cd / first)
 ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
-cd / || exit 1
+{                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
+ie() { echo INNER-END; exit "$1"; }
+cd / || ie 1
 rb=0
 st=$(systemctl --user is-system-running 2>&1); echo "state: $st"
 n=$(systemctl --user list-units --all --no-legend 2>/dev/null | wc -l); echo "units: $n"
 systemctl --user list-units --all --failed --no-legend 2>&1 | head -30
 case $st in running|degraded) ;; *) echo "FAIL manager-state"; rb=1 ;; esac
 [ "$n" -gt 0 ] || { echo "FAIL unit-count"; rb=1; }
-exit "$rb"
+ie "$rb"
+} </dev/null
 CLAUDE
-) || fail "claude-part(see FAIL lines)"
+) 2>&1 | ht_inner; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "claude-part(see FAIL lines)"
 ht_end

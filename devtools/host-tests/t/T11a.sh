@@ -28,9 +28,11 @@ sudo -- "${sp:?}"
 r=$?; echo "setup rc=$r"; [ "$r" = 0 ] || fail setup
 # as claude: every claude-box image carries the same 64-hex base-inputs label
 ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
-cd / || exit 1
+{                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
+ie() { echo INNER-END; exit "$1"; }
+cd / || ie 1
 lb=0; first=; count=0
-imgs=$(podman images --format '{{.Repository}}:{{.Tag}}') || { echo "FAIL podman-images"; exit 1; }
+imgs=$(podman images --format '{{.Repository}}:{{.Tag}}') || { echo "FAIL podman-images"; ie 1; }
 for i in $(printf '%s\n' "$imgs" | grep -E '^localhost/claude-box(:latest$|-p-[0-9a-f]+:)' | sort -u); do
   l=$(podman image inspect --format '{{index .Labels "claude-box.base-inputs"}}' "$i" 2>&1)
   echo "label $i: $l"
@@ -41,7 +43,8 @@ for i in $(printf '%s\n' "$imgs" | grep -E '^localhost/claude-box(:latest$|-p-[0
 done
 [ "$count" -ge 2 ] || { echo "FAIL fewer-than-2-images"; lb=1; }
 [ "$lb" = 0 ] && echo "labels equal"
-exit "$lb"
+ie "$lb"
+} </dev/null
 CLAUDE
-) || fail "labels(see FAIL lines)"
+) 2>&1 | ht_inner; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "labels(see FAIL lines)"
 ht_end

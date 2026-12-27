@@ -8,10 +8,12 @@ need_cmd sudo
 ht_tree
 ht_begin T4
 
-sudo bash -s <<'ROOT' || fail "root-part(see FAIL lines)"
+sudo /bin/bash -s <<'ROOT' 2>&1 | ht_inner; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part(see FAIL lines)"
+{                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
+ie() { echo INNER-END; exit "$1"; }
 rb=0
-cd / || exit 1
-d=$(mktemp -d /root/ht-T4.XXXXXX) || { echo "FAIL root-mktemp"; exit 1; }
+cd / || ie 1
+d=$(mktemp -d /root/ht-T4.XXXXXX) || { echo "FAIL root-mktemp"; ie 1; }
 echo "created (root): $d"
 exec 5</var/log
 a=$(stat -L -c '%u %a' -- /proc/self/fd/5)
@@ -32,6 +34,7 @@ if [ "$rb" = 0 ]; then
 else
   echo "left for you: $d (remove: sudo rm -rf -- '$d')"
 fi
-exit "$rb"
+ie "$rb"
+} </dev/null
 ROOT
 ht_end

@@ -56,7 +56,10 @@ If tee failed or result.txt does not end with the printed RESULT line (full disk
 `RESULT FILE INCOMPLETE – result.txt is not valid evidence` and the exit status is 1; result.txt then gets a
 last line `INVALID: <reason>` (also when the scratch cleanup fails after the RESULT line), so Send skips it. After the RESULT line the
 terminal (only) shows `removed: …`, `folder sha256: …` and the switch-back line. An interrupt
-removes nothing. Send results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
+removes nothing. A part a script runs as root or as claude from a here-doc (`bash -s <<'ROOT'`, T3-T6, T11a, T11b)
+is one `{ …; } </dev/null` group (no child can read the rest of the script from stdin) whose last output line is
+`INNER-END`; without that line the frame prints `FAIL inner-cut-short`, whatever the part's exit status. Send
+results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
 accepts that one tree; result.txt then says `tree override` and the result does not count.
 
 ## Overview

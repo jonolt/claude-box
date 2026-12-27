@@ -31,9 +31,11 @@ fi
 
 # as claude: build a tiny image with a per-run tag, read its labels, remove only that tag
 out=$( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s -- "$run" "$bad" "$u" <<'CLAUDE'
-cd / || exit 1
+{                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
+ie() { echo INNER-END; exit "$1"; }
+cd / || ie 1
 run=$1; before=$2; u=$3; cb=0
-c=$(mktemp -d /tmp/ht-T6c.XXXXXX) || { echo "FAIL claude-mktemp"; exit 1; }
+c=$(mktemp -d /tmp/ht-T6c.XXXXXX) || { echo "FAIL claude-mktemp"; ie 1; }
 echo "created (claude): $c"
 printf '%s\n' 'FROM localhost/claude-box:latest' 'ARG BI' 'LABEL t.bi="${BI}"' > "${c:?}/Containerfile"
 tag="localhost/ht-t6:${run:?}"
@@ -55,9 +57,9 @@ else
   echo "  remove: cd / && sudo -u claude env XDG_RUNTIME_DIR=/run/user/$u podman rmi -- '$tag'"
   echo "  remove: cd / && sudo -u claude rm -rf -- '$c'"
 fi
-exit "$cb"
+ie "$cb"
+} </dev/null
 CLAUDE
 ); r=$?
-printf '%s\n' "$out"
-[ "$r" = 0 ] || fail "claude-part($(printf '%s\n' "$out" | sed -n 's/^FAIL //p' | tr '\n' ' '))"
+printf '%s\n' "$out" | ht_inner; ht_inner_end "$r" "${PIPESTATUS[1]}" "claude-part($(printf '%s\n' "$out" | sed -n 's/^FAIL //p' | tr '\n' ' '))"
 ht_end

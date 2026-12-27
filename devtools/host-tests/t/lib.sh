@@ -152,6 +152,30 @@ h=$(sha256sum < "$r" | cut -c1-64)
 [ "${#h}" = 64 ] || { echo "refused sha256($r)"; exit 1; }
 echo "ok $c $r $h"'
 
+# ht_inner [FD] – the frame side of a `bash -s <<'X'` script (T3-T6, T11a, T11b; HT-F5 B9). The inner script is
+# one { …; } </dev/null group – bash reads the whole group before it runs a line, and every child gets stdin
+# /dev/null, so no child can read (swallow) the rest of the script – and its last line is "INNER-END" (ie N:
+# echo INNER-END; exit N). ht_inner passes every line through and returns 0 only if the last one was INNER-END.
+# With FD: a line "RESTORE.txt+ <text>" is also appended (<text>) to that open fd (T11b's RESTORE.txt).
+ht_inner() {
+  local l last=
+  while IFS= read -r l || [ -n "$l" ]; do
+    printf '%s\n' "$l"
+    case $l in 'RESTORE.txt+ '*) [ -z "${1:-}" ] || printf '%s\n' "${l#RESTORE.txt+ }" >&"$1" ;; esac
+    last=$l
+  done
+  [ "$last" = INNER-END ]
+}
+# ht_inner_end RC SEEN LABEL – after `… | ht_inner`: RC the inner script's status, SEEN ht_inner's; no INNER-END
+# line = FAIL inner-cut-short (the script did not run to its end, whatever its status), a non-zero RC = FAIL LABEL
+ht_inner_end() {
+  if [ "$2" != 0 ]; then
+    echo "no INNER-END line at the end: the inner script did not run to its end (cut short, e.g. a child read its stdin)"
+    fail inner-cut-short
+  fi
+  [ "$1" = 0 ] || fail "$3"
+}
+
 # git without your global/system config, hooks, fsmonitor or attributes file, and without
 # optional index writes (claude-box-review's gitn, plus --no-optional-locks)
 ht_git() {
