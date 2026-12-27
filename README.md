@@ -180,7 +180,7 @@ Mitigation, enforced by `claude-box-review`:
   child holds its pipe; later output may be missing), if `tee`'s status cannot be read
   (`tee status unknown` – a gap cannot be ruled out), or if the log's last line could not be
   written. The `tee` reasons are written into the log's own last line too
-  (`… end, <n> s, done – INCOMPLETE: <why>`). An unsafe
+  (`… end, <n> s, done – INCOMPLETE: <why>`). A Ctrl-C does not stop `tee` (it ignores INT, TERM and HUP, set by a fresh bash right before `tee` starts: bash 5.3.9 left SIGINT not ignored in the old form, measured on Ubuntu, D-250); a `tee` that died anyway is restarted for the `✗ interrupted` line, the cleanup and the last line, which then reads `INCOMPLETE: the log tee ended before setup …`. An unsafe
   folder state (above) still aborts.
   Not logged (no file, no `log:` line): a run stopped by the very first checks (script placement,
   not run via sudo), and a run stopped while the log is being set up – an unsafe log folder (above),
