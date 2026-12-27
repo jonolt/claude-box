@@ -36,7 +36,8 @@ HT_SELF=$(readlink -f -- "$0")
 HT_DIR=$(dirname -- "$HT_SELF")
 # the last line of a run: the order is run the tests, then Send, then switch back. Send BEFORE the switch back:
 # until box/host-tests is merged, main has no devtools/host-tests, so Send.sh is not there after the switch.
-# HT_NO_BACK=1 (T11c start, a needs-FAIL of T11c check) prints HT_NOBACK instead.
+# HT_NO_BACK=1 (a needs-FAIL of T11c check) prints HT_NOBACK instead; HT_NO_BACK=start (T11c start) prints
+# HT_NOBACK only when start passed, else "run start again" and HT_BACK (no check can follow a failed start).
 HT_SWITCH="switch back: cbr-main (or: git -C $HT_WANT_TREE -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main)"
 HT_BACK="when your tests are done: first Send (bash $HT_DIR/Send.sh), then $HT_SWITCH"
 HT_NOBACK="do NOT switch the reviewed copy until 'check' has run"
@@ -47,10 +48,13 @@ need='' bad=0 failed='' o='' HT_NAME='' HT_TREE='' HT_REAL='' HT_OVERRIDE='' HT_
 HT_ST0='' HT_SCRATCH='' HT_TEE='' HT_RF=''
 
 fail() { bad=1; failed="$failed $1"; echo "FAIL $1"; }
-# ht_back – the last line: HT_NOBACK with HT_NO_BACK=1;
+# ht_back – the last line: HT_NOBACK with HT_NO_BACK=1, or with HT_NO_BACK=start while start has not failed;
 # Send (HT_ANY_HEAD=1): "when every folder is sent: switch back"; nothing to switch back on a branch (only Send runs there)
 ht_back() {
-  if [ -n "${HT_NO_BACK:-}" ]; then echo "$HT_NOBACK"
+  if [ "${HT_NO_BACK:-}" = start ] && { [ "$bad" != 0 ] || [ -n "$need" ]; }; then
+    echo "start FAILed: no check can follow it; fix the cause, then run start again (it makes a new folder)"
+    echo "$HT_BACK"
+  elif [ -n "${HT_NO_BACK:-}" ]; then echo "$HT_NOBACK"
   elif [ "$HT_DETACHED" = no ]; then echo "the reviewed copy is on a branch (not detached): nothing to switch back"
   elif [ -n "${HT_ANY_HEAD:-}" ]; then echo "when every folder is sent: $HT_SWITCH"
   else echo "$HT_BACK"; fi

@@ -234,7 +234,8 @@ their sha256), user claude, sudo.
   (2) in a SECOND terminal `sudo claude-box-setup --base-only`; once the "image … built" lines start, close
   that window; (3) back in the first: `bash $R/devtools/host-tests/t/T11c.sh check <folder>`. Check waits until
   no claude-box-setup process is left (at most 300 s). Do not switch the reviewed copy between start and check
-  (start's last line says so: `do NOT switch the reviewed copy until 'check' has run`): check refuses (`needs:
+  (a passed start's last line says so: `do NOT switch the reviewed copy until 'check' has run`; a failed start
+  says `start FAILed: no check can follow it; … run start again` and the normal switch-back line): check refuses (`needs:
   same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt. Running check again
   on the same folder is fine (after Ctrl-C, a closed terminal or a FAIL): each attempt writes into its own new
   subfolder `<folder>/check-1`, `check-2`, …; start's files are only read.

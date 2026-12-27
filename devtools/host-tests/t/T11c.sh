@@ -17,7 +17,8 @@ setup_procs() {
 
 case ${1:-} in
 start)
-  HT_NO_BACK=1      # the last line says: do NOT switch the reviewed copy until 'check' has run
+  HT_NO_BACK=start  # a passed start's last line: do NOT switch the reviewed copy until 'check' has run;
+                    # a failed start (needs or RESULT: FAIL): 'run start again' and the normal switch-back line
   need_cmd sudo ps awk
   ht_tree
   HT_RESULT_FILE=start.txt ht_begin T11c
