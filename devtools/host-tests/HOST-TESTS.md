@@ -282,7 +282,10 @@ their sha256), user claude, sudo.
   MANUAL (result in <notes file>)`) are sent only once their notes file exists and is not empty, else `manual
   notes missing, skipped: <name>`. Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
   skipped: <name>`; e.g. T11c between start and check – for T11c the newest `check-<n>/result.txt` counts); a `result.txt` ending in `INVALID: …` (the run itself
-  found its record incomplete) gives `not valid, skipped: <name>`. Each new folder is copied into
+  found its record incomplete), or whose last line starts `RESULT:` but is not one of the full forms `RESULT:
+  PASS`, `RESULT: FAIL (…)`, `RESULT: MANUAL (result in <file>)` or has no newline at its end (e.g. a truncated
+  `RESULT: FAI` on a full disk), gives `not valid, skipped: <name>`; so does a T11c start.txt ending in
+  `INVALID: …`. Each new folder is copied into
   `.partial-<name>`, given `setfacl -R -m u:claude:rX`, compared (file list, sizes, and the folder sha256 of the
   copy against the source's) and only then renamed to `<name>`.
 - **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …, the same

@@ -81,16 +81,36 @@ remedies() {
   echo "  (2) removes it: rm -rf -- '$1'"
 }
 
+# rstate FILE – the state of a record file's last line: "ok" (a full RESULT line, see below, and the file ends with
+# a newline), "invalid <line>" (an INVALID: line), "none" (no file, or no RESULT line at its end) or "bad <line>"
+# (a last line that starts "RESULT: " but is not one of the full forms, or no trailing newline, e.g. a
+# truncated "RESULT: FAI" on a full disk). The full forms (lib.sh ht_end):
+ht_result_re='^RESULT: (PASS|FAIL \(.*\)|MANUAL \(result in [A-Za-z0-9._-]+\))$'
+rstate() {
+  local l
+  { [ -f "$1" ] && [ ! -L "$1" ]; } || { echo none; return; }
+  l=$(tail -n 1 -- "$1") || { echo none; return; }
+  case $l in
+    'INVALID: '*) echo "invalid $l"; return ;;
+    'RESULT:'*) ;;
+    *) echo none; return ;;
+  esac
+  if [[ $l =~ $ht_result_re ]] && [ "$(tail -c 1 -- "$1" | wc -l)" = 1 ]; then echo ok; else echo "bad $l"; fi
+}
 # finished SRC – 0 if SRC is a finished run that may be sent; else prints why it is skipped and returns 1.
 # The record is SRC/result.txt; for T11c the newest SRC/check-<n>/result.txt (check may run more than
 # once), and start.txt must end with its RESULT line too (a failed start with no check: start.txt).
+# A record whose last line is INVALID, or a RESULT line that is not a full form or lacks its newline: "not valid".
 finished() {
-  local src=$1 n=${1##*/} rf=$1/result.txt d k=0 last mf
+  local src=$1 n=${1##*/} rf=$1/result.txt d k=0 last mf st
   case $n in
     T11c-*)
-      if ! { [ -f "$src/start.txt" ] && tail -n 1 -- "$src/start.txt" | grep -q '^RESULT: '; }; then
-        echo "not finished, skipped: $n (start.txt does not end with its RESULT line)"; return 1
-      fi
+      st=$(rstate "$src/start.txt")
+      case $st in
+        ok) ;;
+        none) echo "not finished, skipped: $n (start.txt does not end with its RESULT line)"; return 1 ;;
+        *) echo "not valid, skipped: $n (start.txt: ${st#* })"; return 1 ;;
+      esac
       for d in "$src"/check-*; do
         case ${d##*/} in check-[1-9]|check-[1-9][0-9]) [ "${d##*/check-}" -gt "$k" ] && k=${d##*/check-} ;; esac
       done
@@ -98,11 +118,12 @@ finished() {
       elif tail -n 1 -- "$src/start.txt" | grep -q '^RESULT: FAIL'; then rf=$src/start.txt   # a failed start: finished
       else echo "not finished, skipped: $n (T11c: no check-<n> folder yet – run check)"; return 1; fi ;;
   esac
-  last=$( [ -f "$rf" ] && tail -n 1 -- "$rf" ) || last=
-  case $last in
-    'INVALID: '*) echo "not valid, skipped: $n (${rf#"$src"/}: $last)"; return 1 ;;
-    'RESULT: '*) ;;
-    *) echo "not finished, skipped: $n (no ${rf#"$src"/} whose last line is the RESULT line)"; return 1 ;;
+  st=$(rstate "$rf")
+  case $st in
+    ok) last=$(tail -n 1 -- "$rf") ;;
+    none) echo "not finished, skipped: $n (no ${rf#"$src"/} whose last line is the RESULT line)"; return 1 ;;
+    invalid*) echo "not valid, skipped: $n (${rf#"$src"/}: ${st#invalid })"; return 1 ;;
+    *) echo "not valid, skipped: $n (${rf#"$src"/}: last line '${st#bad }' is not a full RESULT line with its newline)"; return 1 ;;
   esac
   # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once that notes file exists and is not empty
   case $last in
