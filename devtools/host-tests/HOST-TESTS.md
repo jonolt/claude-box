@@ -221,7 +221,9 @@ their sha256), user claude, sudo.
   that window; (3) back in the first: `bash $R/devtools/host-tests/t/T11c.sh check <folder>`. Check waits until
   no claude-box-setup process is left (at most 300 s). Do not switch the reviewed copy between start and check
   (start's last line says so: `do NOT switch the reviewed copy until 'check' has run`): check refuses (`needs:
-  same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt.
+  same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt. Running check again
+  on the same folder is fine (after Ctrl-C, a closed terminal or a FAIL): each attempt writes into its own new
+  subfolder `<folder>/check-1`, `check-2`, …; start's files are only read.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
@@ -232,7 +234,9 @@ their sha256), user claude, sudo.
   `abort-<rc>-hangup-not-seen` (the end line is there, but the run was not shown to be ended by the hangup: it
   may have aborted by itself before the window was closed), `setup-still-running-after-300s`, `podman-query`,
   `new-images-left` (do not remove them by hand before the team has looked). Send.
-- **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, `result.txt`) and setup's run log.
+- **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, one `check-<n>/result.txt` per
+  check attempt) and setup's run log. Send sends the folder once the newest `check-<n>/result.txt` ends with
+  its RESULT line; a later check attempt makes the inbox copy differ (Send then prints its two choices).
 
 ## Send results
 - **Checks:** nothing; copies each folder under ~/host-results into /srv/claude-work-inbox under its own name,
@@ -243,7 +247,7 @@ their sha256), user claude, sudo.
 - **Run:** `bash $R/devtools/host-tests/t/Send.sh` – after the tests are finished. T9/T10 folders (`RESULT:
   MANUAL (result in <notes file>)`) are sent only once their notes file exists and is not empty, else `manual
   notes missing, skipped: <name>`. Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
-  skipped: <name>`; e.g. T11c between start and check); a `result.txt` ending in `INVALID: …` (the run itself
+  skipped: <name>`; e.g. T11c between start and check – for T11c the newest `check-<n>/result.txt` counts); a `result.txt` ending in `INVALID: …` (the run itself
   found its record incomplete) gives `not valid, skipped: <name>`. Each new folder is copied into
   `.partial-<name>`, given `setfacl -R -m u:claude:rX`, compared (file list, sizes, and the folder sha256 of the
   copy against the source's) and only then renamed to `<name>`.

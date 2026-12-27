@@ -35,26 +35,45 @@ remedies() {
   echo "  (2) removes it: rm -rf -- '$1'"
 }
 
+# finished SRC – 0 if SRC is a finished run that may be sent; else prints why it is skipped and returns 1.
+# The record is SRC/result.txt; for T11c the newest SRC/check-<n>/result.txt (check may run more than
+# once), and start.txt must end with its RESULT line too.
+finished() {
+  local src=$1 n=${1##*/} rf=$1/result.txt d k=0 last mf
+  case $n in
+    T11c-*)
+      if ! { [ -f "$src/start.txt" ] && tail -n 1 -- "$src/start.txt" | grep -q '^RESULT: '; }; then
+        echo "not finished, skipped: $n (start.txt does not end with its RESULT line)"; return 1
+      fi
+      for d in "$src"/check-*; do
+        case ${d##*/} in check-[1-9]|check-[1-9][0-9]) [ "${d##*/check-}" -gt "$k" ] && k=${d##*/check-} ;; esac
+      done
+      [ "$k" -gt 0 ] || { echo "not finished, skipped: $n (T11c: no check-<n> folder yet – run check)"; return 1; }
+      rf=$src/check-$k/result.txt ;;
+  esac
+  last=$( [ -f "$rf" ] && tail -n 1 -- "$rf" ) || last=
+  case $last in
+    'INVALID: '*) echo "not valid, skipped: $n (${rf#"$src"/}: $last)"; return 1 ;;
+    'RESULT: '*) ;;
+    *) echo "not finished, skipped: $n (no ${rf#"$src"/} whose last line is the RESULT line)"; return 1 ;;
+  esac
+  # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once that notes file exists and is not empty
+  case $last in
+    'RESULT: MANUAL'*)
+      mf=$(printf '%s\n' "$last" | sed -n 's/^RESULT: MANUAL (result in \([A-Za-z0-9._-]*\))$/\1/p')
+      if [ -z "$mf" ]; then echo "not valid, skipped: $n (a MANUAL RESULT line without a notes file name)"; return 1; fi
+      if ! { [ -f "$src/$mf" ] && [ ! -L "$src/$mf" ] && [ -s "$src/$mf" ]; }; then
+        echo "manual notes missing, skipped: $n ($mf is missing or empty; write it, then run Send again)"; return 1
+      fi ;;
+  esac
+  return 0
+}
+
 for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.??????; do
   { [ -d "$src" ] && [ ! -L "$src" ]; } || continue
   n=${src##*/}
   [ "${src:?}" = "${o:?}" ] && continue            # this run's own folder is still being written
-  # only finished runs: result.txt whose last line is the RESULT line (T11c between start and check,
-  # a test still running, … are skipped)
-  if [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^INVALID: '; then
-    echo "not valid, skipped: $n ($(tail -n 1 -- "$src/result.txt"))"; continue
-  fi
-  if ! { [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: '; }; then
-    echo "not finished, skipped: $n (no result.txt whose last line is the RESULT line)"; continue
-  fi
-  # T9/T10: "RESULT: MANUAL (result in <notes file>)" – sent only once that notes file exists and is not empty
-  mf=$(tail -n 1 -- "$src/result.txt" | sed -n 's/^RESULT: MANUAL (result in \([A-Za-z0-9._-]*\))$/\1/p')
-  if tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: MANUAL'; then
-    if [ -z "$mf" ]; then echo "not valid, skipped: $n (a MANUAL RESULT line without a notes file name)"; continue; fi
-    if ! { [ -f "$src/$mf" ] && [ ! -L "$src/$mf" ] && [ -s "$src/$mf" ]; }; then
-      echo "manual notes missing, skipped: $n ($mf is missing or empty; write it, then run Send again)"; continue
-    fi
-  fi
+  finished "$src" || continue
   if ! fs=$(ht_folder_sha "$src"); then
     echo "FAIL read $n: a file in $src could not be read (nothing sent)"; fail "read-$n"; continue
   fi

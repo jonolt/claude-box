@@ -94,15 +94,20 @@ ht_tree() {
   HT_ST0=$(ht_status_all) || need_add git-status
 }
 
-# ht_begin NAME [FOLDER] – stop on needs; else make the results folder (or, with FOLDER, use that
-# existing one, checked by the caller) and start the record. HT_RESULT_FILE overrides result.txt.
-ht_begin() {
-  HT_NAME=${1:?}
+# ht_needs – stop with "RESULT: FAIL (needs: …)" if anything is missing (before anything is created)
+ht_needs() {
   if [ -n "$need" ]; then
     echo "RESULT: FAIL (needs:$need)"
     if [ "$HT_DETACHED" = yes ] && { [ "$HT_REAL" = "$HT_WANT_TREE" ] || [ -n "$HT_OVERRIDE" ]; }; then ht_back; fi
     exit 1
   fi
+}
+
+# ht_begin NAME [FOLDER] – stop on needs; else make the results folder (or, with FOLDER, use that
+# existing one, made or checked by the caller) and start the record. HT_RESULT_FILE overrides result.txt.
+ht_begin() {
+  HT_NAME=${1:?}
+  ht_needs
   if [ -n "${2:-}" ]; then
     o=$2
   elif ! o=$(mkdir -p -- "${HOME:?}/host-results" &&

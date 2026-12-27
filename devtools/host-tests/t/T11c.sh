@@ -3,6 +3,8 @@
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh start           makes the results folder, records the existing run logs
 #   (in a SECOND terminal: sudo claude-box-setup --base-only, close that window while it builds)
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh check <folder>  checks the log of THAT run and the images
+# check may run again on the same folder (after an interrupt or a FAIL): each attempt writes into its own NEW
+# subfolder <folder>/check-<n> (mkdir, never overwritten); start's files are only read.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
@@ -35,7 +37,7 @@ check)
     "${HOME:?}"/host-results/T11c-*.??????) { [ -d "$O" ] && [ ! -L "$O" ] && [ -f "$O/logs-before.txt" ]; } || need_add "results-folder-of-T11c-start($O)" ;;
     *) need_add "results-folder-of-T11c-start(give-the-folder-printed-by-start)" ;;
   esac
-  { [ -e "$O/result.txt" ] || [ -L "$O/result.txt" ]; } && need_add "new-start(result.txt-exists-in-$O)"
+  [ -f "$O/start.txt" ] && tail -n 1 -- "$O/start.txt" | grep -q '^RESULT: PASS$' || need_add "start-passed(start.txt-of-$O-must-end-with-RESULT:-PASS)"
   if [ -z "$need" ]; then
     ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman --version ) >/dev/null 2>&1 ||
       need_add podman-as-claude
@@ -48,7 +50,16 @@ check)
     [ -n "$h0" ] && [ "$h0" = "$HT_HEAD" ] || need_add "same-HEAD-as-start(start:${h0:-none},now:$HT_HEAD;switch-back-to-the-start-commit-or-run-start-again)"
     [ -n "$s0" ] && [ "$s0" = "$HT_SHA" ] || need_add "same-T11c.sh-as-start(start:${s0:-none},now:$HT_SHA)"
   fi
-  HT_NO_BACK=1 ht_begin T11c "$O"     # a needs-FAIL here: check has not run yet, do not switch
+  HT_NO_BACK=1 ht_needs     # a needs-FAIL here: check has not run yet, do not switch
+  # this attempt's own new subfolder check-<n> (the first free n; mkdir fails on an existing name)
+  C=; k=1
+  while [ "$k" -le 99 ]; do
+    if [ ! -e "$O/check-$k" ] && [ ! -L "$O/check-$k" ] && mkdir -- "${O:?}/check-$k" 2>/dev/null; then C=$O/check-$k; break; fi
+    k=$((k + 1))
+  done
+  [ -n "$C" ] || { echo "RESULT: FAIL (check-folder: no new $O/check-<n> could be made, n 1..99)"; exit 1; }
+  ht_begin T11c "$C"
+  echo "start folder: $O (start.txt, logs-before.txt: read only); this attempt: $C"
 
   echo "=== waiting until no claude-box-setup process is left (at most 300 s)"
   i=0
