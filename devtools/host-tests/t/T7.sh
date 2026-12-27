@@ -152,7 +152,8 @@ elif ht_scratch; then
   sk=0
   if command -v sudo >/dev/null 2>&1; then
     sudo -k </dev/null >/dev/null 2>&1
-    if sudo -n true </dev/null >/dev/null 2>&1; then
+    # `true` with ht_sudo's fixed PATH (HT-F6): with a NOPASSWD rule it runs as root, so never a `true` from your PATH
+    if ht_sudo -n true </dev/null >/dev/null 2>&1; then
       echo "sudo -n true still works after sudo -k (a NOPASSWD rule?): the suites are NOT run"; fail sudo-without-password; sk=1
     else
       echo "sudo: timestamp cleared (sudo -k); sudo -n true fails"

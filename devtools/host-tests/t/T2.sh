@@ -5,6 +5,9 @@
 # itself with --inner there. Its full output is <results>/t2-run.txt; result.txt gets the summary.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
+# lib.sh for both parts: the test part needs ht_sudo (every root command with setup's fixed PATH, HT-F6); it then
+# defines its own fail() and never calls the frame functions
+. "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
 if [ "${1:-}" = --inner ]; then
   # ---- the test part (runs under script, in a new terminal; writes only $T2_OUT/inner-status.txt)
@@ -18,67 +21,67 @@ if [ "${1:-}" = --inner ]; then
 
   echo "=== prompt 1: sudo -v (a password prompt here, unless sudo has a cached timestamp for this new terminal)"
   sudo -v || fail sudo-v
-  R=$(sudo mktemp -d /root/ht-T2.XXXXXX) || R=
-  S=$(sudo mktemp -d /dev/shm/ht-T2.XXXXXX) || S=
-  G=$(sudo mktemp -d /var/tmp/ht-T2.XXXXXX) || G=
+  R=$(ht_sudo mktemp -d /root/ht-T2.XXXXXX) || R=
+  S=$(ht_sudo mktemp -d /dev/shm/ht-T2.XXXXXX) || S=
+  G=$(ht_sudo mktemp -d /var/tmp/ht-T2.XXXXXX) || G=
   echo "created: R=$R S=$S G=$G"
   if [ -z "$R" ] || [ -z "$S" ] || [ -z "$G" ]; then
     fail setup-folders
   else
-    sudo chmod 755 -- "${G:?}" || fail chmod-G
+    ht_sudo chmod 755 -- "${G:?}" || fail chmod-G
     h=$(printf 'hi\n' | sha256sum | cut -d' ' -f1)
-    printf 'hi\n' | sudo tee -- "${R:?}/src" >/dev/null || fail src
+    printf 'hi\n' | ht_sudo tee -- "${R:?}/src" >/dev/null || fail src
 
     echo "=== run 1 (no password prompt expected)"
     t=
-    t=$(sudo mktemp "${R:?}/t.XXXXXX") &&
-      sudo install -m 644 -- "${R:?}/src" "$t" &&
-      echo "$h  $t" | sudo sha256sum -c - &&
-      sudo mv -f -T -- "$t" "${R:?}/done" &&
-      sudo cat -- "${R:?}/done" &&
-      sudo stat -c 'mode %a' -- "${R:?}/done"
+    t=$(ht_sudo mktemp "${R:?}/t.XXXXXX") &&
+      ht_sudo install -m 644 -- "${R:?}/src" "$t" &&
+      echo "$h  $t" | ht_sudo sha256sum -c - &&
+      ht_sudo mv -f -T -- "$t" "${R:?}/done" &&
+      ht_sudo cat -- "${R:?}/done" &&
+      ht_sudo stat -c 'mode %a' -- "${R:?}/done"
     r=$?; echo "run1 rc=$r"; [ "$r" = 0 ] || fail run1
 
     echo "=== run 2 (sudo -k right before the pipe: prompt 2, exactly ONE password prompt, must appear here)"
     t=
-    t=$(sudo mktemp "${R:?}/t.XXXXXX") &&
-      sudo install -m 644 -- "${R:?}/src" "$t" &&
+    t=$(ht_sudo mktemp "${R:?}/t.XXXXXX") &&
+      ht_sudo install -m 644 -- "${R:?}/src" "$t" &&
       sudo -k
-    if sudo -n true 2>/dev/null; then echo "WARN: sudo needs no password – run 2 does NOT test a prompt"; fail run2-no-prompt; fi
+    if ht_sudo -n true 2>/dev/null; then echo "WARN: sudo needs no password – run 2 does NOT test a prompt"; fail run2-no-prompt; fi
     [ -n "$t" ] &&
-      echo "$h  $t" | sudo sha256sum -c - &&
-      sudo mv -f -T -- "$t" "${R:?}/done2" &&
-      sudo cat -- "${R:?}/done2"
+      echo "$h  $t" | ht_sudo sha256sum -c - &&
+      ht_sudo mv -f -T -- "$t" "${R:?}/done2" &&
+      ht_sudo cat -- "${R:?}/done2"
     r=$?; echo "run2 rc=$r"; [ "$r" = 0 ] || fail run2
 
     echo "=== mv -T onto a directory and onto a symlink"
-    sudo mkdir -m 755 -- "${R:?}/d" && sudo ln -s d "${R:?}/lnk" || fail make-d-lnk
-    t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-dir-case
-    [ -n "$t" ] && sudo mv -f -T -- "$t" "${R:?}/d"
+    ht_sudo mkdir -m 755 -- "${R:?}/d" && ht_sudo ln -s d "${R:?}/lnk" || fail make-d-lnk
+    t=; t=$(ht_sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-dir-case
+    [ -n "$t" ] && ht_sudo mv -f -T -- "$t" "${R:?}/d"
     r=$?; echo "mvT-onto-dir rc=$r (want non-zero)"; [ "$r" != 0 ] || fail mvT-onto-dir
-    t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-lnk-case
-    [ -n "$t" ] && sudo mv -f -T -- "$t" "${R:?}/lnk"
+    t=; t=$(ht_sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-lnk-case
+    [ -n "$t" ] && ht_sudo mv -f -T -- "$t" "${R:?}/lnk"
     r=$?; echo "mvT-onto-symlink rc=$r"
-    sudo ls -ld -- "${R:?}/lnk"
+    ht_sudo ls -ld -- "${R:?}/lnk"
     if [ "$r" = 0 ]; then
-      { sudo test -f "${R:?}/lnk" && sudo test ! -L "${R:?}/lnk"; } || fail lnk-not-replaced
+      { ht_sudo test -f "${R:?}/lnk" && ht_sudo test ! -L "${R:?}/lnk"; } || fail lnk-not-replaced
     fi
-    dc=$(sudo ls -A -- "${R:?}/d"); echo "d contents (want empty): [$dc]"
+    dc=$(ht_sudo ls -A -- "${R:?}/d"); echo "d contents (want empty): [$dc]"
     [ -z "$dc" ] || fail d-not-empty
 
     echo "=== mv -T across filesystems (/root -> /dev/shm, tmpfs)"
-    t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-cross-fs
-    [ -n "$t" ] && sudo mv -f -T -- "$t" "${S:?}/x"
+    t=; t=$(ht_sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-cross-fs
+    [ -n "$t" ] && ht_sudo mv -f -T -- "$t" "${S:?}/x"
     r=$?; echo "mvT-cross-fs rc=$r (want 0)"; [ "$r" = 0 ] || fail mvT-cross-fs
-    sudo ls -l -- "${S:?}/x"
+    ht_sudo ls -l -- "${S:?}/x"
 
     echo "=== folder-guard forms of the line, on a new folder inside G (stat runs as you, as in start)"
-    sudo mkdir -m 755 -- "${G:?}/g" &&
+    ht_sudo mkdir -m 755 -- "${G:?}/g" &&
       [ -d "${G:?}/g" ] &&
       [ ! -L "${G:?}/g" ] &&
       [ "$(stat -c %u -- "${G:?}/g")" = 0 ] &&
-      sudo chmod 755 -- "${G:?}/g" &&
-      sudo chown -h root:root -- "${G:?}/g" &&
+      ht_sudo chmod 755 -- "${G:?}/g" &&
+      ht_sudo chown -h root:root -- "${G:?}/g" &&
       echo "guard-forms ok" || fail guard-forms
   fi
 
@@ -86,17 +89,17 @@ if [ "${1:-}" = --inner ]; then
   if [ "$bad" = 0 ]; then
     for p in "$R" "$S" "$G"; do
       case $p in
-        /root/ht-T2.??????|/dev/shm/ht-T2.??????|/var/tmp/ht-T2.??????) sudo rm -rf -- "${p:?}" || fail cleanup ;;
+        /root/ht-T2.??????|/dev/shm/ht-T2.??????|/var/tmp/ht-T2.??????) ht_sudo rm -rf -- "${p:?}" || fail cleanup ;;
         *) echo "NOT REMOVED (unexpected path): '$p'"; fail cleanup ;;
       esac
     done
     for p in "$R" "$S" "$G"; do
-      if sudo test -e "$p" || sudo test -L "$p"; then echo "LEFT: $p"; fail cleanup-left; fi
+      if ht_sudo test -e "$p" || ht_sudo test -L "$p"; then echo "LEFT: $p"; fail cleanup-left; fi
     done
     [ "$bad" = 0 ] && echo "cleanup ok"
   else
     echo "a step gave an unexpected result – NOTHING removed"
-    for p in "$R" "$S" "$G"; do [ -n "$p" ] && echo "left for you: $p (remove: sudo rm -rf -- '$p')"; done
+    for p in "$R" "$S" "$G"; do [ -n "$p" ] && echo "left for you: $p (remove: sudo /usr/bin/rm -rf -- '$p')"; done
   fi
   if [ "$bad" = 0 ]; then st=PASS; else st="FAIL (${failed# })"; fi
   echo "T2-INNER: $st"
@@ -104,8 +107,7 @@ if [ "${1:-}" = --inner ]; then
   exit "$bad"
 fi
 
-# ---- the frame (runs in your terminal)
-. "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
+# ---- the frame (runs in your terminal; lib.sh is sourced above)
 need_cmd sudo script
 script --version 2>&1 | grep -q util-linux || need_add 'script(util-linux)'
 bash_path=$(command -v bash) || need_add bash
@@ -127,7 +129,7 @@ if [ -f "${o:?}/t2-run.txt" ]; then
   # no inner status (interrupted, e.g. Ctrl-C at a prompt): the test part's cleanup did not run, so the root-owned
   # folders it made may still be there – name them (HT-F5 B10)
   if [ -z "$st" ]; then
-    echo "--- created: line(s) of t2-run.txt (no inner status: these folders may be left; check, then sudo rm -rf -- each):"
+    echo "--- created: line(s) of t2-run.txt (no inner status: these folders may be left; check, then sudo /usr/bin/rm -rf -- each):"
     grep -a -e '^created: ' -- "${o:?}/t2-run.txt" | tr -d '\r' || echo "(none: the test part ended before it made any)"
   fi
 fi

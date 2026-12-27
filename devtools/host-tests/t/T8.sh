@@ -28,7 +28,7 @@ for t in reinstall:bash:0 reinstall:zsh:0 reinstall:fish:127 move-aside:bash:0 m
 done
 
 echo "=== root's tools"
-sudo sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; echo "root timeout: $(command -v timeout) $(timeout --version | head -1)"; echo "root sh: $(readlink -f /bin/sh)"'
+ht_sudo /bin/sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; echo "root timeout: $(command -v timeout) $(timeout --version | head -1)"; echo "root sh: $(readlink -f /bin/sh)"'
 # what start's reinstall line relies on (claude-box-start fb36913 lines 363-364: "/root is root's alone, so nobody
 # else can change or swap the copy"): /root owned by uid 0 and not writable for group or others – not a fixed mode
 # (700 on Ubuntu, 750 elsewhere; HT-F5 B8)
@@ -43,7 +43,7 @@ fi
 
 echo "=== copy pipe on test files (sources in your scratch folder; targets are new files in root's own /root/ht-T8.XXXXXX)"
 # root writes only inside its own new folder (as T2 does), never by path into a folder you own (HT-F5 B3)
-R=$(sudo mktemp -d /root/ht-T8.XXXXXX) || { R=; fail root-mktemp; }
+R=$(ht_sudo mktemp -d /root/ht-T8.XXXXXX) || { R=; fail root-mktemp; }
 [ -z "$R" ] || echo "created (root): $R"
 if [ -n "$R" ] && ht_scratch; then
   s=$HT_SCRATCH
@@ -60,11 +60,11 @@ if [ -n "$R" ] && ht_scratch; then
     else
       h=$(printf x | sha256sum | cut -d' ' -f1)
     fi
-    tt=$(sudo mktemp "${R:?}/t.XXXXXX") || { fail "mktemp-$n"; continue; }
+    tt=$(ht_sudo mktemp "${R:?}/t.XXXXXX") || { fail "mktemp-$n"; continue; }
     SECONDS=0
     if [ -f "${P:?}/$n.plugin" ] && [ ! -L "${P:?}/$n.plugin" ] &&
-       timeout 10 head -c 1048576 -- "${P:?}/$n.plugin" | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$tt" &&
-       echo "$h  $tt" | sudo sha256sum -c - >/dev/null 2>&1; then
+       timeout 10 head -c 1048576 -- "${P:?}/$n.plugin" | ht_sudo /bin/sh -c 'cat >"$1" && chmod 644 "$1"' sh "$tt" &&
+       echo "$h  $tt" | ht_sudo sha256sum -c - >/dev/null 2>&1; then
       res="COPY OK"
     else
       res="not installed"
@@ -77,11 +77,11 @@ fi
 if [ -n "$R" ]; then
   if [ "$bad" = 0 ]; then
     case $R in
-      /root/ht-T8.??????) sudo rm -rf -- "${R:?}" && echo "removed (root): $R" || fail cleanup-root ;;
+      /root/ht-T8.??????) ht_sudo rm -rf -- "${R:?}" && echo "removed (root): $R" || fail cleanup-root ;;
       *) echo "NOT REMOVED (unexpected path): '$R'"; fail cleanup-root ;;
     esac
   else
-    echo "left for you: $R (remove: sudo rm -rf -- '$R')"
+    echo "left for you: $R (remove: sudo /usr/bin/rm -rf -- '$R')"
   fi
 fi
 ht_end
