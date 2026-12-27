@@ -8,16 +8,22 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
 need_cmd sudo claude-box-setup
+# the setup both root runs use: its full path as T11a resolves it (not sudo's own PATH lookup), hashed here
+sp=$(command -v claude-box-setup 2>/dev/null) || sp=
+case $sp in /*) ;; *) need_add "claude-box-setup-full-path(found:${sp:-none})" ;; esac
+ssh=; [ -z "$sp" ] || ssh=$(ht_sha "$sp")
+[ -n "$ssh" ] || need_add "claude-box-setup-sha256"
 if [ -z "$need" ]; then
   sudo sh -c 'test -f /etc/claude-box/usb-dfu && test ! -L /etc/claude-box/usb-dfu' || need_add "/etc/claude-box/usb-dfu(enable-a-USB-device-first)"
   sudo sh -c 'test -f /etc/claude-box/usb-serial' || need_add "/etc/claude-box/usb-serial(enable-a-serial-port-first)"
 fi
 ht_tree
 ht_begin T11b
+echo "setup: $sp sha256 $ssh   (both root runs use this full path; RESULTS.md: T11b's tested subject)"
 
-sudo bash -s -- "$o" <<'ROOT' || fail "root-part(see FAIL lines)"
+sudo bash -s -- "$o" "$sp" "$ssh" <<'ROOT' || fail "root-part(see FAIL lines)"
 # NOTE: this here-doc is root's script; every line below runs as root.
-O=$1
+O=$1 SP=$2 SSH=$3
 f=/etc/claude-box/usb-dfu
 sf=/etc/claude-box/usb-serial
 rb=0; broken=0; serial_off=0; hb=; hr=; hs=; B=
@@ -36,7 +42,10 @@ SERIAL_RE='^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._:-]{1,64})?$'
 mapfile -t ents < <(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$sf" | tr -d '[:blank:]\r')
 echo "serial entries enabled before the test:"; printf '  %s\n' "${ents[@]}"
 if [ "${#ents[@]}" -lt 1 ] || [ "${#ents[@]}" -gt 4 ]; then echo "FAIL serial-entry-count(${#ents[@]}) (nothing changed)"; exit 1; fi
-re="sudo claude-box-setup"; rargs=()
+# the same file the caller hashed (as root now; it must not have changed)
+hsp=$(sha256sum < "${SP:?}" 2>/dev/null | cut -d' ' -f1)
+[ -n "$hsp" ] && [ "$hsp" = "$SSH" ] || { echo "FAIL setup-sha256-as-root($SP: ${hsp:-unreadable}, caller: $SSH) (nothing changed)"; exit 1; }
+re="sudo $SP"; rargs=()
 for e in "${ents[@]}"; do
   [[ $e =~ $SERIAL_RE ]] || { echo "FAIL serial-entry-format('$e' is not VID:PID[:SERIAL]) (nothing changed)"; exit 1; }
   re="$re --usb-serial $e"; rargs+=(--usb-serial "$e")
@@ -99,7 +108,7 @@ broken=1
 printf 'broken-by-T11b\n' > "$f" || { echo "FAIL break"; rb=1; }
 if [ "$rb" = 0 ]; then
   serial_off=1
-  claude-box-setup --usb-serial off < /dev/null 2>&1 | tee -- "${B:?}/setup.out"
+  "${SP:?}" --usb-serial off < /dev/null 2>&1 | tee -- "${B:?}/setup.out"
   r=${PIPESTATUS[0]}
   echo "setup rc=$r"
   [ "$r" = 0 ] || { echo "FAIL setup-rc"; rb=1; }
@@ -114,7 +123,7 @@ echo "restored sha256: $hr"
 sr=0
 if [ "$serial_off" = 1 ] && [ "$broken" = 0 ]; then
   echo "=== re-enable: $re"
-  claude-box-setup "${rargs[@]}" < /dev/null 2>&1 | tee -- "${B:?}/setup-re.out"
+  "${SP:?}" "${rargs[@]}" < /dev/null 2>&1 | tee -- "${B:?}/setup-re.out"
   r=${PIPESTATUS[0]}
   echo "re-enable rc=$r"
   if [ "$r" != 0 ]; then echo "FAIL serial-re-enable"; sr=1

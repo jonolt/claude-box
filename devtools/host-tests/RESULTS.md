@@ -6,8 +6,9 @@ travel with regular branches.
 
 - **scripts commit:** the HEAD in result.txt (the host-tests scripts that ran).
 - **tested subject:** what the test checked – T7: the base-only rev whose suites ran; T8: the fixture set
-  (lines/ sha256 as in T8.sh) and the start rev it mirrors; T11a-c: the installed setup/start (their sha256
-  from T11a, or setup's own sha256 in its run log for T11c); all others: `host`.
+  (lines/ sha256 as in T8.sh) and the start rev it mirrors; T11a: the installed setup/start (their sha256 as
+  T11a prints them); T11b: the setup sha256 on its `setup: <path> sha256 <hash>` line (the file both root runs
+  used); T11c: setup's own sha256 in the first line of its run log; all others: `host`.
 - **folder sha256:** over every file in the results folder: `cd <folder> && find . -type f -exec sha256sum --
   {} + | LC_ALL=C sort | sha256sum`. The value recorded is the one **Send prints** (`sent:` / `already in the
   inbox:`), which is also the inbox copy's; the script's own last line can be older (T9/T10 notes, T11c check

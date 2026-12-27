@@ -193,13 +193,15 @@ their sha256), user claude, sudo.
 - **Needs:** T11a's needs; an enabled USB (DFU) device (`/etc/claude-box/usb-dfu`) and serial port
   (`/etc/claude-box/usb-serial`, every entry in setup's `VID:PID[:SERIAL]` form).
 - **Re-run when:** after installing a setup change that touches steps 6b/6c
-- **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. As root it checks each serial entry against setup's format
+- **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. It resolves claude-box-setup like T11a (`command -v`, the full
+  path), records `setup: <path> sha256 <hash>` and uses that full path for both root runs (root re-checks the
+  sha256 first: `FAIL setup-sha256-as-root`, nothing changed). As root it checks each serial entry against setup's format
   (refuses otherwise, nothing changed), backs up usb-dfu and usb-serial into a new `/root/ht-T11.XXXXXX` and
   checks both hashes, writes both restore commands into `<folder>/RESTORE.txt`, `sync`s the backups and
   RESTORE.txt, breaks usb-dfu, runs `--usb-serial off`, restores usb-dfu and compares the hash, then re-enables
-  the serial port(s) (`claude-box-setup --usb-serial <each entry>`) and compares the regenerated usb-serial with
+  the serial port(s) (`<that path> --usb-serial <each entry>`) and compares the regenerated usb-serial with
   the backup. A hangup (closed terminal), Ctrl-C or TERM restores usb-dfu at once and notes it in RESTORE.txt.
-- **Expect:** the serial entries, `backup sha256: …`, `serial backup sha256: …`, `synced: …`, `RESTORE COMMAND
+- **Expect:** `setup: /…/claude-box-setup sha256 …`, the serial entries, `backup sha256: …`, `serial backup sha256: …`, `synced: …`, `RESTORE COMMAND
   …`, `RESTORE SERIAL FILE: …`, setup's 6b and 6c lines, `setup rc=0`, `restored sha256:` = backup,
   `re-enable rc=0`, `serial file equal to the backup`, `removed (root): /root/ht-T11.…`, `RESULT: PASS`.
 - **If not:** RESTORE.txt says what happened; if its last line is not "restored …", run its `restore:` command
