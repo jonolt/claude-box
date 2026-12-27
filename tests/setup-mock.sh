@@ -564,12 +564,14 @@ glw() {  # glw OUT BASE_ONLY – project-images: same (both labels equal), oldpi
   local out=$1
   mkdir -p "$TMP/glw"
   { printf 'same: %s\n' "$(printf 'a%.0s' {1..64})"; printf 'oldpins: %s\n' "$(printf 'b%.0s' {1..64})"
-    printf '# x\nnobi: %s\n' "$(printf 'c%.0s' {1..64})"; } >"$TMP/glw/pi"
+    printf '# x\nnobi: %s\n' "$(printf 'c%.0s' {1..64})"
+    [[ ${GLW_GONE:-0} == 0 ]] || printf 'gone: %s\n' "$(printf 'd%.0s' {1..64})"; } >"$TMP/glw/pi"
   [[ ${GLW_ALLSAME:-0} == 0 ]] || printf 'same: %s\n' "$(printf 'a%.0s' {1..64})" >"$TMP/glw/pi"
   ( set -euo pipefail; source "$TMP/glw.sh"
     PROJECT_IMAGES=$TMP/glw/pi pins_str=P base_inputs=B base_only=$2
     root_policy() { return 0; }
-    image_pins() { case $1 in b*) echo OLD ;; *) echo P ;; esac; }
+    # GLW_EAT=1: the reader eats its stdin, as sudo with use_pty may (G6 D-opus.1); d…: no such image
+    image_pins() { [[ ${GLW_EAT:-0} == 0 ]] || cat >/dev/null; case $1 in b*) echo OLD ;; d*) return 125 ;; *) echo P ;; esac; }
     image_base_inputs() { case $1 in c*) echo "" ;; *) echo B ;; esac; }
     golive_label_warning; echo "rc=$?" ) >"$out" 2>&1
 }
@@ -579,6 +581,45 @@ check "upgrade window (BO-12 item 2): full run -> '7 !' warning names the projec
 glw "$TMP/g2" 1
 check "upgrade window (BO-12 item 2): --base-only -> 'until sudo claude-box-setup --plugins-only'" "$TMP/g2" eval \
   "grep -qxF '    oldpins nobi' '$TMP/g2' && has '$TMP/g2' 'refused by start until sudo claude-box-setup --plugins-only' && hasnt '$TMP/g2' 'step 7 rebuilds'"
+GLW_EAT=1 glw "$TMP/g4" 0
+check "upgrade window (BO-13 item 2, G6 D-opus.1): a label reader that eats stdin (sudo use_pty) still lets every project be listed" "$TMP/g4" eval \
+  "grep -qxF '    oldpins nobi' '$TMP/g4' && has '$TMP/g4' rc=0"
+check "upgrade window (BO-13 item 2, G6 D-opus.2): the full-run text says a failed rebuild keeps it and every later one refused" "$TMP/g1" eval \
+  "has '$TMP/g1' '(a failed rebuild keeps it and every later one refused)' && hasnt '$TMP/g1' 'keeps one refused'"
+GLW_GONE=1 glw "$TMP/g5" 0
+check "upgrade window (BO-13 item 2, G6 D-sonnet rt.2): an image podman cannot inspect is named 'image missing or unreadable'" "$TMP/g5" eval \
+  "grep -qxF '    oldpins nobi gone (image missing or unreadable)' '$TMP/g5' && has '$TMP/g5' 'or their image is missing'"
+check "upgrade window wiring (BO-13 item 2): project-images is read into an array first, every label read gets </dev/null" - eval \
+  "grep -qxF '  mapfile -t lines < \"\$PROJECT_IMAGES\" || return 0' '$TMP/glw.sh' && ! grep -q 'done < ' '$TMP/glw.sh' \
+   && [[ \$(grep -c 'image_pins\|image_base_inputs' '$TMP/glw.sh') == \$(grep -c '</dev/null)' '$TMP/glw.sh') ]]"
+# BO-13 item 2 (G6 D-opus.2): a failed plugin build says, as the verify abort does, that the mapped
+# projects after it are not rebuilt (build_stop_note, set per project in step 7); a base build does not
+extract "$SETUP" podman_build >"$TMP/pb.sh"
+pb() {  # pb OUT RC NOTE
+  ( set -euo pipefail; source "$TMP/abort.sh"; source "$TMP/pb.sh"; U=claude BUILD_TIMEOUT=7200 BUILD_KILL_AFTER=30
+    as_claude() { return "$RC"; }
+    RC=$2 build_stop_note=$3; podman_build "localhost/claude-box-p-x:proj" -t y; echo "rc=0" ) >"$1" 2>&1
+}
+NOTE="setup stopped here: 'proj' and the mapped projects after it are not rebuilt (and unmapped projects not removed) – fix 'proj' or remove its line in /etc/claude-box/project-plugins, then run setup again"
+for brc in 1 124 137; do
+  pb "$TMP/pb$brc" $brc "$NOTE"
+  check "plugin build abort (BO-13 item 2, G6 D-opus.2): exit $brc with step 7's note -> the abort names the mapped projects after it as not rebuilt" "$TMP/pb$brc" eval \
+    "has '$TMP/pb$brc' '✗ ABORT: the build of localhost/claude-box-p-x:proj' && grep -qxF \"    \$NOTE\" '$TMP/pb$brc' && hasnt '$TMP/pb$brc' rc=0"
+done
+pb "$TMP/pb0" 1 ""
+check "plugin build abort (BO-13 item 2) control: no note (the base builds) -> the abort as before, one line" "$TMP/pb0" eval \
+  "[[ \$(cat '$TMP/pb0') == '✗ ABORT: the build of localhost/claude-box-p-x:proj failed (podman build exit code 1) – not used' ]]"
+pbwire() {
+  local l_note l_psys l_unmap
+  l_note=$(grep -n '^  build_stop_note="setup stopped here: ' "$SETUP" | cut -d: -f1)
+  l_psys=$(grep -nF '  podman_build "$psys"' "$SETUP" | head -1 | cut -d: -f1)
+  l_unmap=$(grep -n '^unmap_projects$' "$SETUP" | cut -d: -f1)
+  [[ -n $l_note && -n $l_psys && -n $l_unmap ]] && (( l_note < l_psys )) \
+    && [[ $(grep -c '^build_stop_note=""$' "$SETUP") == 2 && $(sed -n "$((l_unmap - 3)),$((l_unmap - 2))p" "$SETUP") == $'done\nbuild_stop_note=""' ]] \
+    && grep -qF "  build_stop_note=\"setup stopped here: '\$proj' and the mapped projects after it are not rebuilt (and unmapped projects not removed)" "$SETUP" \
+    && grep -qF "\"setup stopped here: '\$proj' and the mapped projects after it are not rebuilt (and unmapped\" \\" "$SETUP"
+}
+check "plugin build abort wiring (BO-13 item 2): step 7 sets the note before its first plugin build with the verify abort's wording, and clears it after the loop" - pbwire
 GLW_ALLSAME=1 glw "$TMP/g3" 0
 check "upgrade window (BO-12 item 2): all labels equal -> no warning" "$TMP/g3" eval "[[ \$(cat '$TMP/g3') == rc=0 ]]"
 l_glw=$(line "$SETUP" 'golive_label_warning'); l_tag=$(line "$SETUP" 'as_claude podman tag "$IMAGE:new" "$IMAGE"')

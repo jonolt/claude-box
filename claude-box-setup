@@ -423,20 +423,26 @@ in_image() {
 # --foreground: Ctrl-C still reaches the build as before (timeout stays in the terminal's group).
 # Under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and setup
 # aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap covers runs without sudo's pty.
+# build_stop_note: step 7 sets it per project (cleared after the loop) – the "setup stopped here"
+# line of its verify abort, added to every build abort here, so a failed plugin build says too that
+# the mapped projects after it are not rebuilt (G6 D-opus.2; BO-13 item 2). Empty for the base builds.
+build_stop_note=""
 podman_build() {  # podman_build WHAT BUILD-ARG…
   local what=$1 rc=0
+  local -a note=()
   shift
+  [[ -z ${build_stop_note:-} ]] || note=("$build_stop_note")
   as_claude timeout --foreground --kill-after="$BUILD_KILL_AFTER" "$BUILD_TIMEOUT" podman build "$@" || rc=$?
   if (( rc == 124 )); then
     abort "✗ ABORT: the build of $what did not finish within $BUILD_TIMEOUT s (BUILD_TIMEOUT) – stopped, not used" \
           "a build container may be left over: sudo -u $U podman ps --external" \
-          "remove it with: sudo -u $U podman rm -f <id>"
+          "remove it with: sudo -u $U podman rm -f <id>" "${note[@]}"
   elif (( rc == 137 )); then
     abort "✗ ABORT: the build of $what was killed (SIGKILL: the time limit's kill, or out of memory) – not used" \
           "a build container may be left over: sudo -u $U podman ps --external" \
-          "remove it with: sudo -u $U podman rm -f <id>"
+          "remove it with: sudo -u $U podman rm -f <id>" "${note[@]}"
   elif (( rc != 0 )); then
-    abort "✗ ABORT: the build of $what failed (podman build exit code $rc) – not used"
+    abort "✗ ABORT: the build of $what failed (podman build exit code $rc) – not used" "${note[@]}"
   fi
   return 0
 }
@@ -2992,24 +2998,31 @@ base_prev_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_prev_id=""
 # never aborts: a missing or bad $PROJECT_IMAGES says nothing here (step 7 / base_only_step7 report
 # it); the entry regex is read_project_images'.
 golive_label_warning() {
-  local line p ppins pbi
-  local -a stale=()
+  local line p id ppins pbi
+  local -a lines=() stale=()
   [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
   root_policy f "$PROJECT_IMAGES" || return 0
-  while IFS= read -r line || [[ -n $line ]]; do
+  # The file is read into an array FIRST and podman gets </dev/null (G6 D-opus.1): sudo -u (as_claude)
+  # inside a 'while read … < FILE' loop inherits the file as its stdin and may read the rest of it
+  # (with use_pty, from memory), which would end the loop after the first project. As
+  # read_project_images and base_only_step7 do.
+  mapfile -t lines < "$PROJECT_IMAGES" || return 0
+  for line in "${lines[@]}"; do
     [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]] || continue
-    p=${BASH_REMATCH[1]}
-    ppins=$(image_pins "${BASH_REMATCH[2]}") || ppins=""
-    pbi=$(image_base_inputs "${BASH_REMATCH[2]}") || pbi=""
+    p=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]}
+    # an image podman cannot inspect (gone, or the store unreadable) is named so, not as one with
+    # other labels (G6 D-sonnet rt.2); a main-era image without labels reads "" and counts as other
+    ppins=$(image_pins "$id" </dev/null) || { stale+=("$p (image missing or unreadable)"); continue; }
+    pbi=$(image_base_inputs "$id" </dev/null) || pbi=""
     [[ $ppins == "$pins_str" && $pbi == "$base_inputs" ]] || stale+=("$p")
-  done < "$PROJECT_IMAGES"
+  done
   (( ${#stale[@]} )) || return 0
-  echo "7 ! upgrade window: the new base image's labels (pins, base-inputs) differ from the plugin images of ${#stale[@]} project(s):"
+  echo "7 ! upgrade window: the new base image's labels (pins, base-inputs) differ from the plugin images of ${#stale[@]} project(s), or their image is missing:"
   echo "    ${stale[*]}"
   if (( base_only )); then
     echo "    from the go-live now on they are refused by start until sudo claude-box-setup --plugins-only"
   else
-    echo "    from the go-live now on they are refused by start until step 7 rebuilds them (a failed rebuild keeps one refused)"
+    echo "    from the go-live now on they are refused by start until step 7 rebuilds them (a failed rebuild keeps it and every later one refused)"
   fi
   return 0
 }
@@ -3449,6 +3462,8 @@ for proj in "${PROJECTS[@]}"; do
   fi
   # From here until it goes live, an abort untags these names and removes the IDs read (on_exit)
   building_tags=("$pnew" "$pbod" "$psys") building_ids=()
+  # a failed build of this project names what else is not rebuilt (podman_build; the verify abort's line)
+  build_stop_note="setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped projects not removed) – fix '$proj' or remove its line in $PROJECT_PLUGINS, then run setup again"
   # 1. sys: base + @apt
   step_ts "'$proj': sys build start"
   podman_build "$psys" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
@@ -3584,6 +3599,7 @@ sys: $sys_id
   plugin_go_live
   step_ts "'$proj': recorded"
 done
+build_stop_note=""
 # Only now – every mapped project is built and verified – unmapped projects lose their images
 unmap_projects
 echo "Start with: claude-box-start"
