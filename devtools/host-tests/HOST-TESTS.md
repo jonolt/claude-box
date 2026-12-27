@@ -209,12 +209,17 @@ their sha256), user claude, sudo.
   `claude-box.base-inputs` label (64 hex).
 - **Needs:** sudo; user claude; installed setup/start; podman as claude.
 - **Re-run when:** right after installing a setup/start change
-- **Run:** `bash $R/devtools/host-tests/t/T11a.sh` (runs `sudo <full path of claude-box-setup>`, the file it
-  hashes; the first run after an install rebuilds the plugin images). Afterwards start each project once and
-  `/exit`.
-- **Expect:** the sha256 of both installed scripts, `setup rc=0`, one `label <image>: <64 hex>` line per
+- **Run:** `bash $R/devtools/host-tests/t/T11a.sh`. It finds claude-box-setup AS ROOT (`sudo /bin/sh -c 'command -v
+  claude-box-setup'`: root's PATH under sudo, its secure_path where set – never yours), takes its real path and
+  applies setup's own step-0 rule to it (the file and every folder above it owned by root and not writable for
+  group or others), hashes it as root, and runs exactly that real path with sudo (the first run after an install
+  rebuilds the plugin images). Afterwards start each project once and `/exit`.
+- **Expect:** `setup (resolved as root, …): <command -v path> <real path> <sha256>`, `setup: <real path> sha256 …`,
+  the sha256 of claude-box-start, `setup rc=0`, one `label <image>: <64 hex>` line per
   claude-box image (at least 2), `labels equal`, `RESULT: PASS`; every project starts.
-- **If not:** send; nothing is removed.
+- **If not:** `FAIL (needs: root-only-claude-box-setup(refused …))` = root's claude-box-setup is not where only root
+  can change it (or root finds none): nothing ran; install it as README says (e.g. /usr/local/bin root:root 755).
+  Other FAILs: send; nothing is removed.
 - **Leaves behind:** the results folder; setup's own run log in /var/log/claude-box/.
 
 ### T11b Revoking the serial port does not read the USB (DFU) file
@@ -225,9 +230,10 @@ their sha256), user claude, sudo.
 - **Needs:** T11a's needs; an enabled USB (DFU) device (`/etc/claude-box/usb-dfu`) and serial port
   (`/etc/claude-box/usb-serial`, every entry in setup's `VID:PID[:SERIAL]` form).
 - **Re-run when:** after installing a setup change that touches steps 6b/6c
-- **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. It resolves claude-box-setup like T11a (`command -v`, the full
-  path), records `setup: <path> sha256 <hash>` and uses that full path for both root runs (root re-checks the
-  sha256 first: `FAIL setup-sha256-as-root`, nothing changed). As root it checks each serial entry against setup's format
+- **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. It resolves claude-box-setup like T11a (as root, real path,
+  setup's step-0 rule, hashed as root; refused: `needs: root-only-claude-box-setup(…)`), records `setup: <real
+  path> sha256 <hash>` and uses that path for every root run (root first re-runs the resolution and the walk and
+  re-checks the sha256: `FAIL setup-walk-as-root` / `FAIL setup-sha256-as-root`, nothing changed). As root it checks each serial entry against setup's format
   (refuses otherwise, nothing changed), backs up usb-dfu and usb-serial into a new `/root/ht-T11.XXXXXX` and
   checks both hashes, writes both restore commands into `<folder>/RESTORE.txt`, `sync`s the backups and
   RESTORE.txt, breaks usb-dfu, runs `--usb-serial off`, restores usb-dfu and compares the hash, then re-enables

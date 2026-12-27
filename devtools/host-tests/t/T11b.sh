@@ -7,23 +7,29 @@
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
-need_cmd sudo claude-box-setup
-# the setup both root runs use: its full path as T11a resolves it (not sudo's own PATH lookup), hashed here
-sp=$(command -v claude-box-setup 2>/dev/null) || sp=
-case $sp in /*) ;; *) need_add "claude-box-setup-full-path(found:${sp:-none})" ;; esac
-ssh=; [ -z "$sp" ] || ssh=$(ht_sha "$sp")
-[ -n "$ssh" ] || need_add "claude-box-setup-sha256"
+need_cmd sudo
+# the setup both root runs use: resolved AS ROOT as T11a does it, checked with setup's step-0 rule and hashed as
+# root (lib.sh HT_SETUP_WALK; HT-F5 B2) – nothing from your PATH; root re-runs the walk before it uses the path
+sp= ssh= sw=
+if [ -z "$need" ]; then
+  sw=$(sudo /bin/sh -c "$HT_SETUP_WALK" sh 2>&1 </dev/null)
+  case $sw in
+    'ok '*) read -r _ _ sp ssh <<< "$sw" ;;
+    *) need_add "root-only-claude-box-setup(${sw:-no-answer})" ;;
+  esac
+fi
 if [ -z "$need" ]; then
   sudo sh -c 'test -f /etc/claude-box/usb-dfu && test ! -L /etc/claude-box/usb-dfu' || need_add "/etc/claude-box/usb-dfu(enable-a-USB-device-first)"
   sudo sh -c 'test -f /etc/claude-box/usb-serial' || need_add "/etc/claude-box/usb-serial(enable-a-serial-port-first)"
 fi
 ht_tree
 ht_begin T11b
-echo "setup: $sp sha256 $ssh   (both root runs use this full path; RESULTS.md: T11b's tested subject)"
+echo "setup (resolved as root, step-0 rule checked, hashed as root): ${sw#ok }"
+echo "setup: $sp sha256 $ssh   (both root runs use this real path; RESULTS.md: T11b's tested subject)"
 
-sudo bash -s -- "$o" "$sp" "$ssh" <<'ROOT' || fail "root-part(see FAIL lines)"
+sudo /bin/bash -s -- "$o" "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT' || fail "root-part(see FAIL lines)"
 # NOTE: this here-doc is root's script; every line below runs as root.
-O=$1 SP=$2 SSH=$3
+O=$1 SP=$2 SSH=$3 WALK=$4 SW=$5
 f=/etc/claude-box/usb-dfu
 sf=/etc/claude-box/usb-serial
 rb=0; broken=0; serial_off=0; hb=; hr=; hs=; B=
@@ -42,7 +48,9 @@ SERIAL_RE='^([0-9a-fA-F]{4}:[0-9a-fA-F]{4})(:[A-Za-z0-9._:-]{1,64})?$'
 mapfile -t ents < <(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$sf" | tr -d '[:blank:]\r')
 echo "serial entries enabled before the test:"; printf '  %s\n' "${ents[@]}"
 if [ "${#ents[@]}" -lt 1 ] || [ "${#ents[@]}" -gt 4 ]; then echo "FAIL serial-entry-count(${#ents[@]}) (nothing changed)"; exit 1; fi
-# the same file the caller hashed (as root now; it must not have changed)
+# the same resolution, step-0 walk and hash as in the needs check (as root again; nothing may have changed)
+w=$(/bin/sh -c "$WALK" sh 2>&1 </dev/null)
+[ "$w" = "$SW" ] || { echo "FAIL setup-walk-as-root(now: '$w'; at the needs check: '$SW') (nothing changed)"; exit 1; }
 hsp=$(sha256sum < "${SP:?}" 2>/dev/null | cut -d' ' -f1)
 [ -n "$hsp" ] && [ "$hsp" = "$SSH" ] || { echo "FAIL setup-sha256-as-root($SP: ${hsp:-unreadable}, caller: $SSH) (nothing changed)"; exit 1; }
 re="sudo $SP"; rargs=()

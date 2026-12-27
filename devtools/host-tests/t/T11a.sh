@@ -5,14 +5,25 @@
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
-need_cmd sudo claude-box-setup claude-box-start
+need_cmd sudo claude-box-start
 u=$(id -u claude 2>/dev/null) || { u=; need_add user-claude; }
+# the setup root runs: resolved AS ROOT, checked with setup's step-0 rule and hashed as root (lib.sh HT_SETUP_WALK;
+# HT-F5 B2) – nothing from your PATH; root runs exactly that real path
+sp= ssh= sw=
+if [ -z "$need" ]; then
+  sw=$(sudo /bin/sh -c "$HT_SETUP_WALK" sh 2>&1 </dev/null)
+  case $sw in
+    'ok '*) read -r _ _ sp ssh <<< "$sw" ;;
+    *) need_add "root-only-claude-box-setup(${sw:-no-answer})" ;;
+  esac
+fi
 ht_tree
 ht_begin T11a
 
-# the setup that is hashed is the one sudo runs (its full path, not sudo's own PATH lookup)
-sp=$(command -v claude-box-setup); stp=$(command -v claude-box-start)
-sha256sum -- "${sp:?}" "${stp:?}"
+stp=$(command -v claude-box-start)
+echo "setup (resolved as root, step-0 rule checked, hashed as root): ${sw#ok }"
+echo "setup: $sp sha256 $ssh   (root runs this real path)"
+sha256sum -- "${stp:?}"
 sudo -- "${sp:?}"
 r=$?; echo "setup rc=$r"; [ "$r" = 0 ] || fail setup
 # as claude: every claude-box image carries the same 64-hex base-inputs label

@@ -127,6 +127,31 @@ ht_procs() {
   return 0
 }
 
+# HT_SETUP_WALK – the sh script T11a and T11b run AS ROOT (`sudo /bin/sh -c "$HT_SETUP_WALK" sh`; HT-F5 B2) to find
+# the claude-box-setup that root runs: resolved with root's PATH under sudo (`command -v`; sudo's secure_path where
+# it is set), never yours; then realpath, and setup's own step-0 rule (claude-box-setup fb36913 lines 1479-1496):
+# the file and every folder above it up to / owned by uid 0 and not writable for group or others
+# (find -perm /022); hashed as root. The walk's own tools run with setup's fixed PATH (line 114). Prints one line
+# "ok <command -v path> <real path> <sha256>", or "refused <reason>" and exits 1. Lib.sh itself runs no sudo.
+# ASSUMPTION: the path holds no blank (as ht_base_is); a blank is refused.
+HT_SETUP_WALK='c=$(command -v claude-box-setup) || { echo "refused not-in-roots-PATH"; exit 1; }
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+case $c in /*) ;; *) echo "refused not-a-full-path($c)"; exit 1 ;; esac
+case $c in *[[:space:]]*) echo "refused blank-in-path"; exit 1 ;; esac
+r=$(realpath -- "$c") && [ -n "$r" ] || { echo "refused realpath($c)"; exit 1; }
+case $r in *[[:space:]]*) echo "refused blank-in-path"; exit 1 ;; esac
+[ -f "$r" ] || { echo "refused not-a-file($r)"; exit 1; }
+p=$r
+while :; do
+  u=$(stat -c %u -- "$p") && [ "$u" = 0 ] && [ -z "$(find "$p" -maxdepth 0 -perm /022)" ] ||
+    { echo "refused not-root-only($p:owner-${u:-?}-or-group/other-writable)"; exit 1; }
+  [ "$p" = / ] && break
+  p=$(dirname -- "$p")
+done
+h=$(sha256sum < "$r" | cut -c1-64)
+[ "${#h}" = 64 ] || { echo "refused sha256($r)"; exit 1; }
+echo "ok $c $r $h"'
+
 # git without your global/system config, hooks, fsmonitor or attributes file, and without
 # optional index writes (claude-box-review's gitn, plus --no-optional-locks)
 ht_git() {
