@@ -20,7 +20,7 @@ start)
   HT_RESULT_FILE=start.txt ht_begin T11c
   p=$(setup_procs); [ -z "$p" ] || { echo "$p"; fail setup-already-running; }
   # the run logs that exist now (names only); 'check' looks for the one new name
-  sudo sh -c 'cd "$1" && for f in setup-*.log; do [ -f "$f" ] && echo "$f"; done' sh "$LOGD" > "${o:?}/logs-before.txt" || fail list-logs
+  sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD" > "${o:?}/logs-before.txt" || fail list-logs
   echo "run logs before: $(wc -l < "${o:?}/logs-before.txt")"
   echo "next: in a SECOND terminal run 'sudo claude-box-setup --base-only'; once the 'image … built' lines start, close that window;"
   echo "then here: bash $HT_SELF check $o"
@@ -40,6 +40,13 @@ check)
       need_add podman-as-claude
   fi
   ht_tree
+  # start and check must run the same commit and the same T11c.sh (start.txt lines 2 and 4)
+  if [ -z "$need" ]; then
+    h0=$(sed -n 's/^HEAD: \([0-9a-f]\{40,64\}\) .*/\1/p' "$O/start.txt" 2>/dev/null | head -1)
+    s0=$(sed -n 's/^script sha256: \([0-9a-f]\{64\}\) .*/\1/p' "$O/start.txt" 2>/dev/null | head -1)
+    [ -n "$h0" ] && [ "$h0" = "$HT_HEAD" ] || need_add "same-HEAD-as-start(start:${h0:-none},now:$HT_HEAD;switch-back-to-the-start-commit-or-run-start-again)"
+    [ -n "$s0" ] && [ "$s0" = "$HT_SHA" ] || need_add "same-T11c.sh-as-start(start:${s0:-none},now:$HT_SHA)"
+  fi
   ht_begin T11c "$O"
 
   echo "=== waiting until no claude-box-setup process is left (at most 300 s)"
@@ -48,7 +55,7 @@ check)
   if [ -n "$p" ]; then echo "$p"; fail setup-still-running-after-300s; else echo "no claude-box-setup process left (waited $((i * 2)) s)"; fi
 
   echo "=== the run log of THIS run (the one new name since 'start')"
-  now=$(sudo sh -c 'cd "$1" && for f in setup-*.log; do [ -f "$f" ] && echo "$f"; done' sh "$LOGD") || { now=; fail list-logs; }
+  now=$(sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD") || { now=; fail list-logs; }
   new=$(printf '%s\n' "$now" | grep -vxF -f "${O:?}/logs-before.txt" | grep -E '^setup-[0-9]{8}-[0-9]{6}\.log$')
   nn=$(printf '%s' "$new" | grep -c .)
   echo "new run logs: $nn ${new//$'\n'/ }"
@@ -60,17 +67,37 @@ check)
     printf '%s\n' "$lg" | tail -n 4 | sed 's/^/  | /'
     # claude-box-setup fb36913: line 1 is printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' (line 1404),
     # the last line printf '%s claude-box-setup end, %s s, %s\n' with 'done' or 'ABORT <rc>' and an optional
-    # ' – INCOMPLETE: <why>' (lines 1457-1459); a hangup is 'exit 130' (on_signal, lines 105-106).
+    # ' – INCOMPLETE: <why>' (lines 1457-1459); a hangup runs on_signal: echo "✗ interrupted" >&2, exit 130
+    # (lines 105-106; its stderr reaches the log through tee, line 1414).
     # ASSUMPTION: the host's date -Iseconds prints 2026-12-27T10:00:00+01:00 like GNU date (uutils not checked).
-    # ASSUMPTION: a hangup ends setup with ABORT 130; another ABORT rc is only noted (still PASS), 'done' is FAIL.
+    # PASS (D-217): ABORT 130, or another ABORT rc with a '✗ interrupted' line in the log; 'done' or any other
+    # end is FAIL. After a hangup the INCOMPLETE suffix is the likely case (tee's copy to the closed terminal fails).
     dt='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([+-][0-9]{2}:[0-9]{2}|Z)'
+    endre="^$dt claude-box-setup end, [0-9]+ s, "
     [[ $first =~ ^$dt\ claude-box-setup\ start,\ sha256\ [0-9a-f]{64}\ \(.*\),\ options:.*--base-only ]] || fail first-line-not-this-run
     if [[ $last =~ ^$dt\ claude-box-setup\ end,\ [0-9]+\ s,\ ABORT\ ([0-9]+)( –\ INCOMPLETE:\ .*)?$ ]]; then
-      echo "end line: ABORT ${BASH_REMATCH[2]}${BASH_REMATCH[3]:+ (with INCOMPLETE)}"
-      [ "${BASH_REMATCH[2]}" = 130 ] || echo "note: ABORT ${BASH_REMATCH[2]}, not 130 (on_signal) – send the results folder"
+      rc=${BASH_REMATCH[2]}
+      echo "end line: ABORT $rc${BASH_REMATCH[3]:+ (with INCOMPLETE – the likely case after a hangup)}"
+      if [ "$rc" = 130 ]; then
+        echo "ended by a signal: yes (ABORT 130, on_signal)"
+      elif printf '%s\n' "$lg" | grep -qx '✗ interrupted'; then
+        echo "ended by a signal: yes (ABORT $rc, and the log has a '✗ interrupted' line)"
+      else
+        echo "ended by a signal: not seen (ABORT $rc, no '✗ interrupted' line in the log)"
+        echo "  If not: the end line is there, but the run was not shown to be ended by the hangup"
+        echo "  (it may have aborted by itself, e.g. a network error, before the window was closed); send"
+        fail "abort-$rc-hangup-not-seen"
+      fi
     elif [[ $last =~ ^$dt\ claude-box-setup\ end,\ [0-9]+\ s,\ done ]]; then
       fail run-not-cut-off-ended-done
     else
+      ln=$(printf '%s\n' "$lg" | grep -nE "$endre" | tail -1 | cut -d: -f1)
+      if [ -n "$ln" ]; then
+        echo "the last end line is line $ln; the lines after it:"
+        printf '%s\n' "$lg" | tail -n +"$((ln + 1))" | head -20 | sed 's/^/  > /'
+      else
+        echo "no end line in the log"
+      fi
       fail last-line-not-an-end-line
     fi
   elif [ "$nn" = 0 ]; then
