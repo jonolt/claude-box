@@ -105,7 +105,7 @@ fi
 
 # ---- the frame (runs in your terminal)
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
-need_cmd sudo script findmnt
+need_cmd sudo script
 script --version 2>&1 | grep -q util-linux || need_add 'script(util-linux)'
 bash_path=$(command -v bash) || need_add bash
 ht_tree

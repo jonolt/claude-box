@@ -34,6 +34,10 @@ check)
     *) need_add "results-folder-of-T11c-start(give-the-folder-printed-by-start)" ;;
   esac
   { [ -e "$O/result.txt" ] || [ -L "$O/result.txt" ]; } && need_add "new-start(result.txt-exists-in-$O)"
+  if [ -z "$need" ]; then
+    ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman --version ) >/dev/null 2>&1 ||
+      need_add podman-as-claude
+  fi
   ht_tree
   ht_begin T11c "$O"
 
