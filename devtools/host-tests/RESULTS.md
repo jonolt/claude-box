@@ -1,19 +1,27 @@
 # Host test results – last run per test and machine
 
 One row per test × machine, the LAST run only. History: `git log -p RESULTS.md`. Rows are entered by Gibbs
-from the raw files you send (t/Send.sh) and can be checked against the sha256 of their `result.txt`. No raw
-result files, paths or uids are kept in git. Result updates travel with regular branches.
+from the raw folders you send (t/Send.sh). No raw result files, paths or uids are kept in git. Result updates
+travel with regular branches.
 
-| test | machine | date | scripts commit | result | results folder | sha256 of result.txt | ref |
-|---|---|---|---|---|---|---|---|
-| T1 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | recorded* | raw: team/host/2026-12-26-ubuntu-A-host-setup.txt | not recorded | D-183 |
-| T2 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | pass* | raw: team/host/2026-12-26-ubuntu-A-rt12.txt | not recorded | D-183 |
-| T3 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | recorded*: degraded, 409 units, only fluidsynth failed | raw: team/host/2026-12-26-ubuntu-A-units.txt | not recorded | D-183 |
-| T4 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | pass* (0 775 / 0 600) | raw: team/host/2026-12-27-ubuntu-H1.txt | not recorded | D-200 |
-| T5 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | recorded*: fd 9 NOT passed | raw: team/host/2026-12-27-ubuntu-H2.txt | not recorded | D-200 |
-| T6 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | pass* (hash = box reference; label set; missing label = "") | raw: team/host/2026-12-27-ubuntu-H3.txt | not recorded | D-200 |
-| T7 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block; suites at box/base-only 0797b11) | fail*: 6/7, setup-mock 211/5 (fixed on fb36913, not yet re-run on the host) | raw: team/host/2026-12-27-ubuntu-H4.txt | not recorded | D-201 |
-| T8 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | pass*; fish rejects the `x=$(…)` lines (reinstall, move-aside) | raw: team/host/2026-12-27-ubuntu-H5.txt | not recorded | D-200 |
+- **scripts commit:** the HEAD in result.txt (the host-tests scripts that ran).
+- **tested subject:** what the test checked – T7: the base-only rev whose suites ran; T8: the fixture set
+  (lines/ sha256 as in T8.sh) and the start rev it mirrors; T11a-c: the installed setup/start (their sha256
+  from T11a, or setup's own sha256 in its run log for T11c); all others: `host`.
+- **folder sha256:** over every file in the results folder, as printed by the script's last lines and by
+  Send: `cd <folder> && find . -type f -exec sha256sum -- {} + | LC_ALL=C sort | sha256sum`.
+- A FAIL row keeps a pointer `last PASS: <date>, <folder sha256>` when an earlier PASS exists.
+
+| test | machine | date | scripts commit | tested subject | result | results folder | folder sha256 | ref |
+|---|---|---|---|---|---|---|---|---|
+| T1 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | host | recorded* | raw: team/host/2026-12-26-ubuntu-A-host-setup.txt | not recorded | D-183 |
+| T2 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | host | pass* | raw: team/host/2026-12-26-ubuntu-A-rt12.txt | not recorded | D-183 |
+| T3 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-26 | not recorded (old pasted block) | host | recorded*: degraded, 409 units, only fluidsynth failed | raw: team/host/2026-12-26-ubuntu-A-units.txt | not recorded | D-183 |
+| T4 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | host | pass* (0 775 / 0 600) | raw: team/host/2026-12-27-ubuntu-H1.txt | not recorded | D-200 |
+| T5 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | host | recorded*: fd 9 NOT passed | raw: team/host/2026-12-27-ubuntu-H2.txt | not recorded | D-200 |
+| T6 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | host | pass* (hash = box reference; label set; missing label = "") | raw: team/host/2026-12-27-ubuntu-H3.txt | not recorded | D-200 |
+| T7 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block; suites at box/base-only 0797b11) | base-only 0797b11 (suites) | fail*: 6/7, setup-mock 211/5 (fixed on fb36913, not yet re-run on the host); last PASS: none recorded | raw: team/host/2026-12-27-ubuntu-H4.txt | not recorded | D-201 |
+| T8 | ubuntu-laptop (Ubuntu 26.04.1) | 2026-12-27 | not recorded (old pasted block) | fixture set not recorded (old pasted block); start at base-only 0797b11 | pass*; fish rejects the `x=$(…)` lines (reinstall, move-aside) | raw: team/host/2026-12-27-ubuntu-H5.txt | not recorded | D-200 |
 
 \* Old pasted blocks (before HT-1/HT-2): no results folder and no RESULT line; the result is the one recorded
 at the time, unchanged.

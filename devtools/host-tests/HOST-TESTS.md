@@ -1,8 +1,9 @@
 # Host tests – claude-box
 One section per test. **How to run, the rules and the overview table: README.md in this folder.** Every
 `Run:` line below is run from your reviewed copy after the switch in README step 2; `$R` stands for
-`/srv/claude-reviewed/claude-box`. Each run prints `results: <folder>` (a new `~/host-results/<Tn>-<date>.XXXXXX`);
-`result.txt` in it ends with one RESULT line. Recorded results: RESULTS.md.
+`/srv/claude-reviewed/claude-box`. Each run prints `results: <folder>` (a new `~/host-results/<Tn>-<date>.XXXXXX`)
+and `HEAD: <hash>` (compare it with the hash from `claude-box-review log`); `result.txt` in it ends with one
+RESULT line; the terminal then shows `folder sha256: …` and `now switch back: …`. Recorded results: RESULTS.md.
 
 ## T1 Setup record
 - **Checks:** which host, kernel, shell, terminal and desktop the other results come from; claude's uid; the
@@ -92,20 +93,24 @@ One section per test. **How to run, the rules and the overview table: README.md 
 ## T7 All test suites on the host's bash
 - **Checks:** the seven mock suites of box/base-only fb36913 pass on the host's bash and tools with the
   sandbox's PASS counts, and bash reports a process substitution's exit status (`wait $!`).
-- **Needs:** git, tar, tee with `-p`; claude-box-review: first `claude-box-review fetch claude-box
+- **Needs:** git, tar, tee with `-p`, find, diff; claude-box-review: first `claude-box-review fetch claude-box
   box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34).
 - **Re-run when:** before every merge of setup/start changes (update the expected values first)
 - **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes).
-- **Expect:** `rev: fb36913e…`, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0` (esp-idf-plugin 96, exit 50,
-  inbox 15, plugin 737, serial 118, setup 219, warn 62), `tee wait rc=0`, `removed: /tmp/ht-T7.…`,
-  `RESULT: PASS`.
+- **Expect:** `rev: fb36913e…`, `listed before: …`, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0`
+  (esp-idf-plugin 96, exit 50, inbox 15, plugin 737, serial 118, setup 219, warn 62), `tee wait rc=0`,
+  `writes outside checked: …`, `RESULT: PASS`, then `removed: /tmp/ht-T7.…`. Close other programs that write
+  into your home or /tmp while it runs, and run no other test at the same time.
 - **If not:** `FAIL (needs: box/base-only-at-…(found:…))` = not fetched, or the branch moved on (then the
   expected values must be updated first; ask the team). A suite FAIL: its output is `<results>/<suite>.out`;
-  send. `tee wait rc=127` = bash cannot tell (setup then reports INCOMPLETE).
+  send. `tee wait rc=127` = bash cannot tell (setup then reports INCOMPLETE). `FAIL writes-outside`: the
+  `changed outside` lines name what changed in ~ (depth 2) or /tmp (depth 1) during the run – a suite, or
+  another program (a browser, a desktop service); send, the team decides which.
 - **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite); on FAIL also
   `/tmp/ht-T7.XXXXXX` (an extracted copy of fb36913 and one TMPDIR per suite). The suites run in that copy
-  with their TMPDIR inside it; NOT verified: that they write nothing outside their TMPDIR and copy (BO-14
-  measured only that each TMPDIR is empty afterwards).
+  with their TMPDIR inside it. Writes outside it are checked by a before/after listing (type, size, mtime,
+  name; `before-*.txt`, `after-*.txt` in the results folder) of ~ (depth 2, without this results folder) and
+  /tmp (depth 1, without the scratch); deeper changes show only as a changed mtime of the folder above them.
 
 ## T8 Printed recovery lines: parse only – never run – and the copy pipe
 - **Checks:** (1) start's printed recovery lines (`lines/*.parse-only` of this tree) parse in bash and zsh, and
@@ -132,7 +137,8 @@ One section per test. **How to run, the rules and the overview table: README.md 
 - **Run:** `bash $R/devtools/host-tests/t/T9.sh` (makes the results folder), then by hand: (1) in Konsole
   `echo BEFORE-SESSION; date`; (2) `claude-box-start <project>`; (3) `/exit`, note the "Session ended: exit …"
   line; (4) right away: File -> Save Output As… -> `<folder>/konsole-screen.txt`; (5) yes/no for each Expect
-  item into `<folder>/notes.txt` (a new file).
+  item into `<folder>/notes.txt` (a new file). `<folder>` = the `results:` folder T9.sh printed. Run Send
+  only after the notes file is written.
 - **Expect:** konsole-screen.txt has the BEFORE-SESSION output and the "Session ended" line; the prompt works,
   the mouse prints no escape garbage, the cursor is visible.
 - **If not:** note what failed; `reset` restores the terminal. Send.
@@ -152,7 +158,9 @@ One section per test. **How to run, the rules and the overview table: README.md 
      visible, no `reset` needed;
   6. the `tput smcup …` line again: ALT-X vanishes after 2 s and the earlier text returns (both times);
   7. `history | grep claude-box-start | tail -2 | (set -C; cat > "<folder>/start-command.txt")`.
-  Answers into `<folder>/uxterm-check.txt` (a new file).
+  Answers into `<folder>/uxterm-check.txt` (a new file). `<folder>` = the `results:` folder T10.sh printed;
+  replace `<folder>` with it (pasted literally, the line fails and writes nothing). Run Send only after the
+  notes file is written.
 - **Expect:** yes for 1-6, start-command.txt written.
 - **If not:** note what failed. Send.
 - **Leaves behind:** only the results folder.
@@ -166,8 +174,9 @@ their sha256), user claude, sudo.
   `claude-box.base-inputs` label (64 hex).
 - **Needs:** sudo; user claude; installed setup/start; podman as claude.
 - **Re-run when:** right after installing a setup/start change
-- **Run:** `bash $R/devtools/host-tests/t/T11a.sh` (runs `sudo claude-box-setup`; the first run after an install
-  rebuilds the plugin images). Afterwards start each project once and `/exit`.
+- **Run:** `bash $R/devtools/host-tests/t/T11a.sh` (runs `sudo <full path of claude-box-setup>`, the file it
+  hashes; the first run after an install rebuilds the plugin images). Afterwards start each project once and
+  `/exit`.
 - **Expect:** the sha256 of both installed scripts, `setup rc=0`, one `label <image>: <64 hex>` line per
   claude-box image (at least 2), `labels equal`, `RESULT: PASS`; every project starts.
 - **If not:** send; nothing is removed.
@@ -182,32 +191,43 @@ their sha256), user claude, sudo.
   (`/etc/claude-box/usb-serial`, every entry in setup's `VID:PID[:SERIAL]` form).
 - **Re-run when:** after installing a setup change that touches steps 6b/6c
 - **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. As root it checks each serial entry against setup's format
-  (refuses otherwise, nothing changed), backs up usb-dfu into a new `/root/ht-T11.XXXXXX` and checks the hash,
-  writes the restore command into `<folder>/RESTORE.txt`, breaks usb-dfu, runs `--usb-serial off`, restores and
-  compares the hash. A hangup (closed terminal), Ctrl-C or TERM restores at once and notes it in RESTORE.txt.
-- **Expect:** the serial entries, `backup sha256: …`, `RESTORE COMMAND …`, `re-enable serial (after the test):
-  sudo claude-box-setup --usb-serial …`, setup's 6b and 6c lines, `setup rc=0`, `restored sha256:` = backup,
-  `removed (root): /root/ht-T11.…`, `RESULT: PASS`. Then run the printed re-enable command.
+  (refuses otherwise, nothing changed), backs up usb-dfu and usb-serial into a new `/root/ht-T11.XXXXXX` and
+  checks both hashes, writes both restore commands into `<folder>/RESTORE.txt`, `sync`s the backups and
+  RESTORE.txt, breaks usb-dfu, runs `--usb-serial off`, restores usb-dfu and compares the hash, then re-enables
+  the serial port(s) (`claude-box-setup --usb-serial <each entry>`) and compares the regenerated usb-serial with
+  the backup. A hangup (closed terminal), Ctrl-C or TERM restores usb-dfu at once and notes it in RESTORE.txt.
+- **Expect:** the serial entries, `backup sha256: …`, `serial backup sha256: …`, `synced: …`, `RESTORE COMMAND
+  …`, `RESTORE SERIAL FILE: …`, setup's 6b and 6c lines, `setup rc=0`, `restored sha256:` = backup,
+  `re-enable rc=0`, `serial file equal to the backup`, `removed (root): /root/ht-T11.…`, `RESULT: PASS`.
 - **If not:** RESTORE.txt says what happened; if its last line is not "restored …", run its `restore:` command
-  and compare the sha256. The backup folder is kept on any FAIL or signal (`left for you:`).
-- **Leaves behind:** the results folder (with RESTORE.txt); serial enablement removed (by design – re-enable
-  it); on FAIL or signal also `/root/ht-T11.XXXXXX`.
+  and compare the sha256; if serial is not re-enabled, run the re-enable command (or its `restore serial
+  file:` command). `FAIL serial-differs`: the regenerated usb-serial differs from your file (the diff is
+  printed; e.g. comments you added by hand) – the backup is kept; choose one of the two printed restore
+  commands. The backup folder is kept on any FAIL or signal (`left for you:`).
+- **Leaves behind:** the results folder (with RESTORE.txt); serial enablement as before (re-enabled by the
+  test); on FAIL or signal also `/root/ht-T11.XXXXXX`.
 
 ### T11c Closing the terminal during a base build
 - **Checks:** a setup run cut off by a closed terminal ends its run log with setup's end line (`<time>
   claude-box-setup end, <n> s, ABORT <rc>`, optionally `– INCOMPLETE: …`; setup fb36913 lines 1457-1459;
   a hangup exits 130, lines 105-106) and leaves no `:new`/`-new-` build images.
-- **Needs:** sudo, ps; user claude; installed setup; podman as claude.
+- **Needs:** sudo, ps, awk; user claude; installed setup; podman as claude.
 - **Re-run when:** after installing a setup change that touches the run log or the base build
 - **Run:** (1) `bash $R/devtools/host-tests/t/T11c.sh start` (records the existing run logs, prints the folder);
   (2) in a SECOND terminal `sudo claude-box-setup --base-only`; once the "image … built" lines start, close
   that window; (3) back in the first: `bash $R/devtools/host-tests/t/T11c.sh check <folder>`. Check waits until
-  no claude-box-setup process is left (at most 300 s).
+  no claude-box-setup process is left (at most 300 s). Do not switch the reviewed copy between start and check:
+  check refuses (`needs: same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
-  (possibly `(with INCOMPLETE)`), `new images: none`, `RESULT: PASS`.
-- **If not:** `FAIL no-new-run-log` / `more-than-one-new-run-log`, `last-line-not-an-end-line`,
-  `run-not-cut-off-ended-done` (the window was closed too late), `setup-still-running-after-300s`,
-  `podman-query`, `new-images-left` (do not remove them by hand before the team has looked). Send.
+  – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
+  `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
+  `new images: none`, `RESULT: PASS`. PASS needs ABORT 130, or another ABORT rc together with a `✗ interrupted`
+  line in the log (setup's hangup handler, lines 105-106).
+- **If not:** `FAIL no-new-run-log` / `more-than-one-new-run-log`, `last-line-not-an-end-line` (the lines after
+  the last end line are printed), `run-not-cut-off-ended-done` (the window was closed too late),
+  `abort-<rc>-hangup-not-seen` (the end line is there, but the run was not shown to be ended by the hangup: it
+  may have aborted by itself before the window was closed), `setup-still-running-after-300s`, `podman-query`,
+  `new-images-left` (do not remove them by hand before the team has looked). Send.
 - **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, `result.txt`) and setup's run log.
 
 ## Send results
@@ -215,10 +235,15 @@ their sha256), user claude, sudo.
   readable for claude. Never overwrites or removes anything in the inbox.
 - **Needs:** /srv/claude-work-inbox writable by you; setfacl.
 - **Re-run when:** after tests, to send their folders
-- **Run:** `bash $R/devtools/host-tests/t/Send.sh`. Each new folder is copied into `.partial-<name>`, given
+- **Run:** `bash $R/devtools/host-tests/t/Send.sh` – only after the tests are finished (T9/T10: after their
+  notes files are written). Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
+  skipped: <name>`; e.g. T11c between start and check). Each new folder is copied into `.partial-<name>`, given
   `setfacl -R -m u:claude:rX`, compared (file list and sizes) and only then renamed to `<name>`.
-- **Expect:** `sent: …` per new folder, `already in the inbox: …` for folders sent before (same files and
-  sizes), `RESULT: PASS`.
-- **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`:
-  the printed lines say what to check and remove yourself; then run Send again.
+- **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …)` for
+  folders sent before (same files and sizes), `RESULT: PASS`.
+- **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`
+  (an earlier send, not this run, left a different copy): the lines say what is wrong, then give two numbered
+  choices – (1) recommended, keeps it: `mv -n -T -- '<folder>' '<folder>.aside-<date>'`; (2) removes it: `rm -rf
+  -- '<folder>'`. Send runs neither; do one, then run Send again. `FAIL mkdir`: the `.partial-<name>` appeared
+  meanwhile (nothing changed).
 - **Leaves behind:** the copies in the inbox and this run's own results folder (sent by the next Send).
