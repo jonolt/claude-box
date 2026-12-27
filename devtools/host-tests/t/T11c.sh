@@ -75,9 +75,14 @@ check)
   echo "=== build images left over (:new, -new-)"
   imgs=$( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" podman images --format '{{.Repository}}:{{.Tag}}' ) ||
     { imgs=; fail podman-query; }
-  nw=$(printf '%s\n' "$imgs" | grep -e ':new$' -e '-new-')
-  echo "new images: ${nw:-none}"
-  [ -z "$nw" ] || fail new-images-left
+  if [ -n "$imgs" ]; then
+    nw=$(printf '%s\n' "$imgs" | grep -e ':new$' -e '-new-')
+    echo "new images: ${nw:-none}"
+    [ -z "$nw" ] || fail new-images-left
+  else
+    echo "new images: unknown (podman listed no images, or could not be queried)"
+    fail podman-no-images
+  fi
   ht_end
   ;;
 *)
