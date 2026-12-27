@@ -932,7 +932,7 @@ bash -c 'ulimit -f 1; trap "" XFSZ; exec bash "$@"' _ "$TMP/logh.sh" "$D22" many
 F22=$(newlog "$D22")
 check "17 no log: disk full mid-run -> rc 0, terminal complete, 'log: <path> – INCOMPLETE …' last" "$TMP/l22.term" eval \
   "[[ \$rc == 0 ]] && grep -qx 'line 2000' '$TMP/l22.term' && grep -qx 'after many' '$TMP/l22.term' \
-   && [[ \$(tail -1 '$TMP/l22.term') == 'log: $F22 – INCOMPLETE: its last line could not be written (File too large); tee exited with status 1 – a write to the log failed during the run (gap)' ]] \
+   && [[ \$(tail -1 '$TMP/l22.term') == 'log: $F22 – INCOMPLETE: its last line could not be written (File too large); tee exited with status 1 – tee reported a write error (log or terminal) during the run (a gap in the log possible)' ]] \
    && head -1 '$F22' | grep -q ' claude-box-setup start, sha256 '"
 # tee fails mid-run and space "comes back" (G5 Franks@opus.2): a tee stub that behaves like GNU tee
 # after a failed write (reports it, stops writing the file, keeps the terminal, exits 1 at EOF);
@@ -951,9 +951,9 @@ mkparent "$TMP/l25"; D25=$TMP/l25/var/log/claude-box
 TEESTUB=$TMP/teefail bash "$TMP/logh.sh" "$D25" many 2>&1 | cat >"$TMP/l25.term"; rc=${PIPESTATUS[0]}
 F25=$(newlog "$D25")
 check "17 log: tee fails mid-run, the last line written (space back) -> 'INCOMPLETE: tee exited with status 1 …' last, rc 0" "$TMP/l25.term" eval \
-  "[[ \$rc == 0 ]] && grep -qx 'after many' '$TMP/l25.term' && tail -1 '$F25' | grep -q ' claude-box-setup end, .* done – INCOMPLETE: tee exited with status 1 – a write to the log failed during the run (gap)\$' \
+  "[[ \$rc == 0 ]] && grep -qx 'after many' '$TMP/l25.term' && tail -1 '$F25' | grep -q ' claude-box-setup end, .* done – INCOMPLETE: tee exited with status 1 – tee reported a write error (log or terminal) during the run (a gap in the log possible)\$' \
    && ! grep -qx 'line 2000' '$F25' \
-   && [[ \$(tail -1 '$TMP/l25.term') == 'log: $F25 – INCOMPLETE: tee exited with status 1 – a write to the log failed during the run (gap)' ]]"
+   && [[ \$(tail -1 '$TMP/l25.term') == 'log: $F25 – INCOMPLETE: tee exited with status 1 – tee reported a write error (log or terminal) during the run (a gap in the log possible)' ]]"
 # BO-12 item 6 (G6 Bishop B.2(c)): tee's status 127 ('wait' cannot tell) is INCOMPLETE, not clean;
 # the reason is in the file's last line too (B.2(a)). Stub: the real tee, then exit 127 (not for the
 # 'tee -p … /dev/null' probe).
@@ -1155,6 +1155,30 @@ check "4d fds: check_4d's sudo -u probes get none of the log's fds" "$TMP/lfd.se
 check "4 wiring: every 'sudo -u \"\$U\"/\"\$u\"' program call in setup runs after log_fds_close (as_claude's included)" - eval \
   "[[ -z \$(grep -nE 'sudo -u \"\\\$[uU]\"' '$SETUP' | grep -v '^[0-9]*: *#' | grep -vF 'log_fds_close') ]]"
 for m in 700 500 400 100 000; do chmod 700 "$TMP/iso$m"; done   # so the EXIT trap can remove them
+
+# ---- texts (BO-13 item 3, sev <= 2): the README/start/setup wording the G6 re-tests asked for
+R=$HERE/../README.md START=$HERE/../claude-box-start
+txt() { local n=$1; shift; check "texts (BO-13 item 3): $n" - "$@"; }
+txt "'Going back to main' names main 8345406 and says to re-check if main changes (R-opus.1, S-opus.4)" eval \
+  "grep -qF 'main 8345406' '$R' && grep -qF 'change after 8345406, re-check each point against them' '$R' && ! grep -qF 'main 76dbdac, read in the box' '$R'"
+txt "the parse claims are dated to the 41e3811-era lines, the current lines not re-parsed (R-opus.2)" eval \
+  "grep -qF 'Measured on Ubuntu (D-183) on the 41e3811-era lines' '$R' && grep -qF 'were not re-parsed (NOT host-measured, H5; G6' '$R' \
+   && grep -qF 'on the 41e3811-era lines; the current ones' '$START'"
+txt "the /root cleanup-glob explanation is marked NOT host-measured in README and start (R-opus.3)" eval \
+  "grep -qF 'this explanation is NOT host-measured' '$R' && grep -qF \"nothing – and stops with \\\"no matches found\\\" in zsh; NOT host-measured\" '$START'"
+txt "'within 10 s' notes the cold sudo prompt case (R-opus.4, Bishop N.2) and the user-side open (Bishop N.1)" eval \
+  "grep -qF 'if sudo' '$R' && grep -qF 'asks for your password there' '$R' && grep -qF 'G6 R-opus.4, Bishop N.2' '$R' && grep -qF 'Bishop N.1)' '$R'"
+txt "exit 125 carries the from-memory caveat (Todd T.6)" eval "grep -qF 'podman uses 125 for its own errors is from memory, not host-measured' '$R'"
+txt "the first-install line's second reason is claude-box-review's symlink report (F.9-new.1)" eval \
+  "grep -qF '\`claude-box-review\` reports committed symlinks (mode 120000)' '$R' && ! grep -qF 'the next setup run hashes the installed file into the build record' '$R'"
+txt "tee's non-zero status reads 'tee reported a write error (log or terminal)' (Bishop N.3)" eval \
+  "grep -qF 'tee reported a write error (log or terminal) during the run' '$SETUP' && ! grep -qF 'a write to the log failed during the run (gap)' '$SETUP'"
+txt "devices_only_ok registers bctx_cleanup before the mktemp (F.2-RT)" eval \
+  "grep -qF '  exit_hooks+=(bctx_cleanup); bctx=\$(mktemp -d)' '$SETUP' && ! grep -qF 'bctx=\$(mktemp -d); exit_hooks+=(bctx_cleanup)' '$SETUP'"
+txt "README states what a revoke needs and the manual route with both rule files, both stored files, reload and trigger (S-opus.1, S-opus.2)" eval \
+  "grep -qF 'What it still needs, exactly:' '$R' && grep -qF '**Manual route**' '$R' && grep -qF 'sudo rm -f /etc/udev/rules.d/71-claude-box-dfu.rules /etc/claude-box/usb-dfu' '$R' \
+   && grep -qF 'sudo rm -f /etc/udev/rules.d/72-claude-box-serial.rules /etc/claude-box/usb-serial' '$R' && grep -qF 'sudo udevadm control --reload' '$R' && grep -qF 'sudo udevadm trigger' '$R' \
+   && grep -qF \"run's lock stays until that run ends\" '$R' && ! grep -qF 'it checks root and that user \`claude\` exists' '$R'"
 
 echo
 echo "bash $BASH_VERSION – $npass passed, $nfail failed"

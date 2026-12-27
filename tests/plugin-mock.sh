@@ -1469,7 +1469,10 @@ pf_reinst() {
     && grep -qF "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" "$PIE/out" \
     && [[ $(grep -cF "| sudo sh -c 'cat >" "$PIE/out") == 1 ]] && ! grep -qF "sudo sh -c '[ -f" "$PIE/out" && ! grep -qF 'sudo install' "$PIE/out" \
     && grep -qF "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" "$PIE/out" \
-    && grep -qxF "    interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'" "$PIE/out"
+    && grep -qxF "    interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'" "$PIE/out" \
+    && grep -qxF "    'not installed' because your reviewed copy has moved past this version? find the commit whose file has this sha256 and run the line from a checkout of it: README, 'Installing a plugin file' (G6 D-opus.5)" "$PIE/out" \
+    && grep -qF "**Installing a plugin file:**" "$HERE/../README.md" && grep -qF 'git log --format=%h -- plugins/<name>.plugin' "$HERE/../README.md" \
+    && grep -qF 'wt=$(mktemp -d) && git worktree add "$wt/old" <commit>' "$HERE/../README.md" && ! grep -qF 'git worktree add /tmp/old' "$HERE/../README.md"
 }
 # pf_nosha NAME – no recorded sha256: no install line at all (it could not check), the record is
 # called unusable, a reviewed version and --plugins-only are named
@@ -1962,6 +1965,10 @@ rec_wiring() {
 check "T7b: start reads the build record setup writes (path, image and plugin lines)" - rec_wiring
 check "T7b: setup's verify abort does not promise the old image unconditionally" - eval \
   "grep -qF 'only while its' '$SETUP' && grep -qF 'remove its line in \$PROJECT_PLUGINS, then run setup again' '$SETUP'"
+# the full F.7 wording, pinned (G6 F.7-new.1, BO-13): both labels, the mapping line and the plugin files
+check "T7b (BO-13, G6 F.7-new.1): setup's verify abort names both labels, the mapping line and the plugin files" - eval \
+  "grep -qF \"pins and base-inputs labels equal the base image's, its mapping line is unchanged and each of its plugin files is still\" '$SETUP' \
+   && grep -qF \"the one it was built from (same sha256, root's, readable) – else start refuses it\" '$SETUP'"
 check "T7b: the pins-label comment in setup's Containerfile names --plugins-only" - \
   grep -qF '# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).' "$SETUP"
 check "T7b: setup and start read the same files" - eval \

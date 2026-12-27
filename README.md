@@ -114,8 +114,9 @@ Mitigation, enforced by `claude-box-review`:
   `sudo claude-box-setup`, then the device command (or the other way round).
 - **Revoke-only run:** a device-only run whose device arguments are **all** `off`
   (`--usb-dfu off`, `--usb-serial off`, or both) only removes an enablement and never waits for a
-  rebuild. What it still needs, exactly: run as root via `sudo` from a root-only copy (step 0), a
-  usable run log folder and `tee -p` (the run log), the setup lock (another setup run that is still
+  rebuild. What it still needs, exactly: run as root via `sudo` from a root-only copy (step 0), the
+  run log's checks (an unsafe log folder aborts, one that cannot be written does not – see Run log
+  below – and `tee -p` must work), the setup lock (another setup run that is still
   running blocks it: "another claude-box-setup is running"), `udevadm`, and `/etc/claude-box` a
   root-owned folder nobody else can write (or absent). It does **not** need user `claude`, podman
   (nor its version), `newuidmap`, `visudo`, `loginctl`, set PINS, the folder checks of steps
@@ -173,7 +174,9 @@ Mitigation, enforced by `claude-box-review`:
   `run not logged: <reason>` (a file whose first line could not be written is removed again). The
   terminal's last line reads `log: <path> – INCOMPLETE: <why>` if `tee` reported a failed write
   during the run (its exit status is not 0 – e.g. the disk ran full; the log keeps that gap even if
-  space came back before the end), if `tee` is still running 5 s after setup's end (a leftover
+  space came back before the end; or only the terminal copy failed, e.g. the terminal went away –
+  tee's status cannot tell which, so the reason reads `tee reported a write error (log or
+  terminal)`), if `tee` is still running 5 s after setup's end (a leftover
   child holds its pipe; later output may be missing), if `tee`'s status cannot be read
   (`tee status unknown` – a gap cannot be ruled out), or if the log's last line could not be
   written. The `tee` reasons are written into the log's own last line too
@@ -334,7 +337,7 @@ under `/srv/claude-reviewed/<repo>` (only you, no claude; setup step 4d), never 
 everyone, writable by root alone; run by root, this is the same as the
 `sudo install -o root -g root -m 644 …` in `docs/plugin-workflow.md`). This first-install line
 stays plain (G6 F.9): you run it in the reviewed folder you just checked, which only you write, and
-the next setup run hashes the installed file into the build record; the hardened form below is for
+`claude-box-review` reports committed symlinks (mode 120000); the hardened form below is for
 start's printed reinstall line, which may be pasted later and in a folder you did not just check. **Reinstalling** a file a project's image was built from (it was
 removed by mistake – `claude-box-start` aborts and prints this line with the values filled in):
 in the same reviewed folder, your shell reads the file once and root writes it into a root-only
@@ -346,22 +349,36 @@ on **that copy**, and only then moves it into place –
 when your reviewed copy has moved past the version the image was built from (G6 D-opus.5): find
 the commit whose file has the recorded sha256 –
 `git log --format=%h -- plugins/<name>.plugin | while read -r c; do git show "$c:plugins/<name>.plugin" | sha256sum | grep -q '^<hex> ' && echo "$c"; done`
-– and run the line from a checkout of it (e.g. `git worktree add /tmp/old <commit>` in the
-reviewed folder). Only a regular file that is
+– and run the line from a checkout of it in a fresh folder of your own (in the reviewed folder:
+`wt=$(mktemp -d) && git worktree add "$wt/old" <commit> && cd "$wt/old"`; afterwards
+`git worktree remove "$wt/old"`; not a fixed path such as `/tmp/old`, which another local user
+could create first – G6 D-opus.4; NOT host-measured). Only a regular file that is
 not a symlink is read, at most 1 MiB (plugin files are KB-sized;
 a larger one is cut and then fails the sha256), within 10 s: a `plugins/<name>.plugin` that is a
 symlink to `/dev/zero` or a FIFO fails at once instead of filling `/` as root or hanging (G5-RT2
-D-opus.10). If the line is interrupted (Ctrl-C at a sudo prompt), a root-only copy may be left
+D-opus.10). The 10 s count for your `head`, which runs while `sudo sh -c 'cat …'` starts: if sudo
+asks for your password there (cached credentials expired between the `sudo mktemp` and the pipe)
+and you take longer than 10 s, a file larger than the pipe buffer is cut and the line ends in
+"not installed" without naming the cause – run it again (G6 R-opus.4, Bishop N.2; NOT
+host-measured, the pipe buffer size is from memory). `head` opens the path with your own rights:
+in a folder someone else can write, a swapped-in symlink to a serial port you may open (e.g. via
+the dialout group) could toggle its DTR (from memory, NOT host-measured) – one more reason to run
+the line only in your reviewed folder (G6
+Bishop N.1). If the line is interrupted (Ctrl-C at a sudo prompt), a root-only copy may be left
 in `/root`: `sudo sh -c 'ls -l /root/claude-box-reinstall.*'`, remove with
 `sudo sh -c 'rm -f /root/claude-box-reinstall.*'` (start prints this too; the quotes let root's
-shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/…*` removes nothing).
+shell expand the `*` – yours cannot list `/root`, so a bare `sudo rm -f /root/…*` removes nothing;
+this explanation is NOT host-measured – `/root`'s mode and the bare form's result in bash and zsh
+were not recorded, H5, G6 R-opus.3).
 Start's move-aside lines (a plugin file, its folder or a build record that is a symlink or not
 root's) print `moved to: <folder>`; to find such folders later:
 `sudo sh -c 'ls -la /root/claude-box-aside.*'` (nothing is deleted there automatically). Start's abort texts mark their printed lines with
 `paste into bash (or zsh) – not fish or sh` (D-opus.11; `claude-box-review` prints no such note).
-Measured on Ubuntu (D-183): fish 4.2.1 refuses the `x=$(…)` lines; zsh 5.9 and bash 5.3.9 parse
-them (only a toy line was run in zsh) – the full lines were not run in zsh or bash there, and `sh`
-was not tested (NOT host-measured; the new pipe form of the reinstall line neither, H5).
+Measured on Ubuntu (D-183) on the 41e3811-era lines: fish 4.2.1 refuses the `x=$(…)` lines; zsh
+5.9 and bash 5.3.9 parse them (only a toy line was run in zsh) – the full lines were not run in zsh
+or bash there, and `sh` was not tested. The current lines (the pipe form of the reinstall line, the
+move-aside lines with `&& echo "moved to: $d"`) were not re-parsed (NOT host-measured, H5; G6
+R-opus.2).
 Checking the source first and then installing it by path would read it twice – a writer of the
 folder could swap it in between (G5 D-opus.6); checking the copy root installs makes a swap fail
 the check or come too late. The line start prints first creates a missing folder (`sudo mkdir -m 755`) and checks and fixes
@@ -668,7 +685,8 @@ restores the tab title, cleans up, and prints one last line with the container's
 - `exit 143` (SIGTERM – the container was stopped, e.g. `podman stop`). Measured with `--init` and a
   stand-in process (`sleep`, D-110), not with Claude Code: if Claude Code handles SIGTERM itself, a
   stopped session may end with another code (e.g. 0 or 1) and this hint does not show.
-- `exit 125` (podman itself failed, not Claude Code – see podman's message above the line).
+- `exit 125` (podman itself failed, not Claude Code – see podman's message above the line). That
+  podman uses 125 for its own errors is from memory, not host-measured (G6 Todd T.6).
 - `exit 126` / `exit 127` (the container could not start `claude` – check the image).
 - `exit 0`: normal end.
 
@@ -738,8 +756,10 @@ Host-only behaviour (podman, real ACLs, sudo, udev, `/dev` nodes) is not covered
 
 ## Going back to main
 
-This branch (base-only) adds state that main's scripts (main 76dbdac, read in the box; not
-host-tested) handle as follows:
+This branch (base-only) adds state that main's scripts handle as follows – read in the box against
+main 8345406 (`git diff 76dbdac 8345406` changes only start's exit-code and terminal handling,
+none of the points below); not host-tested. If main's `claude-box-setup` or `claude-box-start`
+change after 8345406, re-check each point against them before going back:
 
 - **Labels:** main's start checks only the `claude-box.pins` label. The `claude-box.base-inputs`
   label is ignored, so a plugin image built here on other base files (Containerfile, managed

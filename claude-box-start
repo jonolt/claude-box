@@ -279,7 +279,9 @@ project_image_entry() {
     # (G5-RT2 D-opus.11; claude-box-review prints no such note). Measured (D-183, Ubuntu,
     # team/host/2026-12-26-ubuntu-A-shell-parse.txt): fish 4.2.1 rejects the 'x=$(…)' lines (rc 127,
     # nothing runs; the mode-fix line parses), zsh 5.9 and bash 5.3.9 parse them (only a toy line was
-    # run, in zsh – the printed lines themselves were not run there). sh untested.
+    # run, in zsh – the printed lines themselves were not run there). sh untested. That was measured
+    # on the 41e3811-era lines; the current ones (the reinstall pipe form, the move-aside lines with
+    # '&& echo "moved to: $d"') were not re-parsed (NOT host-measured, H5; G6 R-opus.2).
     root_policy d "$PROJECT_MANIFESTS" && root_policy f "$mf" \
       || abort "✗ ABORT: project '$proj': its build record $mf is missing, not readable by you, or not a" \
                "root-owned file nobody else can write (or a symlink) – nothing started (no fallback to the base image)" \
@@ -378,7 +380,7 @@ project_image_entry() {
         #   root only writes its own temp file and never opens a path in a folder you (or the
         #   sandbox, in a wrong folder) control, so a swapped symlink cannot make ROOT read
         #   anything (before BO-12 root's sh ran the test and head on the path itself). NOT
-        #   host-measured (H5): this pipe form under sudo-rs and in zsh. The size cap: the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
+        #   host-measured (H5): this pipe form under sudo-rs, in bash and in zsh. The size cap: the plugin files are KB-sized (hello 5 KB, esp-idf 53 KB at
         #   BO-9), so 1 MiB is ~20x the largest, and a larger source gives a truncated copy, which
         #   then fails the sha256. A symlink to /dev/zero or a FIFO in the cwd therefore fails
         #   before anything is read; one swapped in between the test and head (a racing writer of
@@ -387,8 +389,9 @@ project_image_entry() {
         #   copied the device without end, D-opus.10.) A Ctrl-C at a sudo prompt can leave the
         #   root-only temp copy: the printed cleanup line names /root/claude-box-reinstall.*, inside
         #   'sudo sh -c' so ROOT's sh expands the glob (BO-10 F.1: your shell cannot list /root, so
-        #   'sudo ls -l /root/…*' got the literal name in bash – "No such file", rm -f removed
-        #   nothing – and stopped with "no matches found" in zsh).
+        #   'sudo ls -l /root/…*' gets the literal name in bash – "No such file", rm -f removes
+        #   nothing – and stops with "no matches found" in zsh; NOT host-measured: /root's mode and
+        #   both shells' runs are not recorded, H5, G6 R-opus.3).
         #   ASSUMPTION: test, head -c and timeout as you, sh, cat and chmod as root behave as POSIX/GNU on the hosts
         #   (box: GNU 9.7, measured by the mock only; on Ubuntu root's chmod is uutils 0.10.0, head and
         #   timeout not recorded – this copy form is NOT host-measured; a failure is fail-closed:
@@ -406,7 +409,8 @@ project_image_entry() {
                   "the folder only if ITS sha256 matches (else removes it); then it lists the current state:" \
                   "(the source must be a regular file, no symlink; at most 1 MiB of it is copied)" \
                   "{ [ -e $PLUGIN_DIR ] || [ -L $PLUGIN_DIR ] || sudo mkdir -m 755 -- $PLUGIN_DIR; } && [ -d $PLUGIN_DIR ] && [ ! -L $PLUGIN_DIR ] && [ \"\$(stat -c %u -- $PLUGIN_DIR)\" = 0 ] && sudo chmod 755 $PLUGIN_DIR && sudo chown -h root:root $PLUGIN_DIR && t=\$(sudo mktemp /root/claude-box-reinstall.XXXXXX) && { [ -f plugins/$p.plugin ] && [ ! -L plugins/$p.plugin ] && timeout 10 head -c 1048576 -- plugins/$p.plugin | sudo sh -c 'cat >\"\$1\" && chmod 644 \"\$1\"' sh \"\$t\" && echo \"${rsha[i]}  \$t\" | sudo sha256sum -c - && sudo mv -f -T -- \"\$t\" $pf || { sudo rm -f -- \"\$t\"; false; }; } || echo 'not installed – the current state:'; ls -ld -- $PLUGIN_DIR $pf" \
-                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'")
+                  "interrupted (Ctrl-C at a prompt)? a root-only copy may be left: sudo sh -c 'ls -l /root/claude-box-reinstall.*'   remove: sudo sh -c 'rm -f /root/claude-box-reinstall.*'" \
+                  "'not installed' because your reviewed copy has moved past this version? find the commit whose file has this sha256 and run the line from a checkout of it: README, 'Installing a plugin file' (G6 D-opus.5)")
         else
           reinst=("Removed by mistake: the record has no usable sha256 for '$p' (truncated or edited?), so the version to reinstall" \
                   "cannot be checked – install a reviewed version (from $REVIEWED_ROOT/<repo>, never $WORK_ROOT/…;" \

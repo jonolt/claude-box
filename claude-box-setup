@@ -1428,9 +1428,10 @@ log_unlogged() {
 # log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
 # write the rest (at most 5 s), then the last line, through the log's fd; the terminal gets one
 # more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only), or
-# 'log: <path> – INCOMPLETE: <why>' if tee exited non-zero (a write to the log failed during the
-# run – e.g. the disk ran full; tee then stops writing the file, so a gap stays even if space comes
-# back before the end – G5 Franks@opus.2), if tee is still running after the wait (later output may
+# 'log: <path> – INCOMPLETE: <why>' if tee exited non-zero (tee reported a write error, to the log
+# or to the terminal – it cannot tell which: e.g. the disk ran full, tee then stops writing the file,
+# so a gap stays even if space comes back before the end – G5 Franks@opus.2; or the terminal went
+# away and only its copy failed, G6 Bishop N.3), if tee is still running after the wait (later output may
 # be missing), or if the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
 # tee's status: 'wait' on the process substitution's PID (bash 5.1+). Status 127 = cannot tell (e.g.
 # an older bash, or tee already reaped): "tee status unknown", INCOMPLETE as well – a gap cannot be
@@ -1450,7 +1451,7 @@ log_end() {
     if (( trc == 127 )); then
       why+=("tee status unknown (wait returned 127) – a gap in the log cannot be ruled out")
     elif (( trc != 0 )); then
-      why+=("tee exited with status $trc – a write to the log failed during the run (gap)")
+      why+=("tee exited with status $trc – tee reported a write error (log or terminal) during the run (a gap in the log possible)")
     fi
   fi
   (( rc == 0 )) || res="ABORT $rc"
@@ -1905,7 +1906,7 @@ devices_only_ok() {
   # writes it (write_base_ctx) and hashed the same way. A failing write (/tmp full) ends the run
   # by set -e; the EXIT trap's hook bctx_cleanup then removes the temp folder (G6 triage; on_exit
   # is not registered yet).
-  bctx=$(mktemp -d); exit_hooks+=(bctx_cleanup)
+  exit_hooks+=(bctx_cleanup); bctx=$(mktemp -d)   # hook first: no signal window after mktemp (G6 F.2-RT; bctx_cleanup takes an empty bctx)
   write_base_ctx "$bctx"
   want=$(base_inputs_hash "$bctx") || want=""
   bctx_cleanup
