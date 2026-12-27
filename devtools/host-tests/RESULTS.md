@@ -14,8 +14,9 @@ travel with regular branches.
   inbox:`), which is also the inbox copy's; the script's own last line can be older (T9/T10 notes, T11c check
   folders are added later).
 - **result:** from the RESULT line of result.txt; for T11c the row lists the result of EVERY `check-<n>`
-  (`check-1: FAIL (list-logs); check-2: PASS`, an attempt without a RESULT line as `no result`), and its result
-  is the first one that is a result (PASS, or a FAIL with a result reason: HOST-TESTS.md T11c); for T9 and T10
+  (`check-1: FAIL (list-logs); check-2: PASS`; an attempt without a RESULT line as `no result`, or as `FAIL
+  (<reason>, cut off)` when it has a `FAIL <reason>` line with a result reason), and its result is the first one
+  that is a result (PASS, a FAIL with a result reason, or such a cut-off FAIL: HOST-TESTS.md T11c); for T9 and T10
   (`RESULT: MANUAL (result in <notes file>)`) from the notes file (notes.txt, uxterm-check.txt), not result.txt.
 - A FAIL row keeps a pointer `last PASS: <date>, <folder sha256>` when an earlier PASS exists.
 
