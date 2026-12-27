@@ -95,18 +95,26 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 - **Checks:** the seven mock suites of box/base-only fb36913 pass on the host's bash and tools with the
   sandbox's PASS counts, and bash reports a process substitution's exit status (`wait $!`).
 - **Needs:** git, tar, tee with `-p`, find with `-printf`, sort, head, tr, wc; claude-box-review: first
-  `claude-box-review fetch claude-box box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34).
+  `claude-box-review fetch claude-box box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34),
+  then `claude-box-review log claude-box box/base-only` and review it: T7 runs that commit's `tests/*-mock.sh` as
+  you, BEFORE its merge (so it cannot require an ancestor of main); it prints the tested commit
+  (`tested commit: fb36913e…`). T7 runs no sudo: it only clears your sudo timestamp (`sudo -k`) right before the
+  suites and checks that `sudo -n true` then fails.
 - **Re-run when:** before every merge of setup/start changes (update the expected values first)
 - **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes). Close other terminals and programs while T7
   runs; run no other test at the same time. Each suite runs in an extracted copy in
-  `/tmp/ht-T7.XXXXXX` with its own HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and
-  TMPDIR inside that folder, so its writes land there by design (no `.gitconfig` is needed there: the suites
-  passed that way in the sandbox).
-- **Expect:** `rev: fb36913e…`, `listed before: …` per place, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0`
+  `/tmp/ht-T7.XXXXXX` under `env -i` with only its own HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME,
+  XDG_STATE_HOME, XDG_RUNTIME_DIR and TMPDIR inside that folder, PATH=/usr/sbin:/usr/bin:/sbin:/bin (setup's own
+  fixed PATH, no ~ entries), and your LANG and TERM; stdin is /dev/null. So its writes land there by design, and
+  no SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, DISPLAY, WAYLAND_DISPLAY or GPG agent of your session reaches it
+  (no `.gitconfig` is needed there: the suites passed that way in the sandbox).
+- **Expect:** `rev: fb36913e…`, `tested commit: fb36913e…`, `listed before: …` per place, `sudo: timestamp cleared
+  (sudo -k); sudo -n true fails` (or `sudo: not installed`), the `suite environment:` line, then per suite `rc=0 PASS=<n> (want <n>) FAIL=0`
   (esp-idf-plugin 96, exit 50, inbox 15, plugin 737, serial 118, setup 219, warn 62), `tee wait rc=0`, maybe
   `notes (no FAIL): …`, `writes outside checked: …`, `RESULT: PASS`, then `removed: /tmp/ht-T7.…`.
 - **If not:** `FAIL (needs: box/base-only-at-…(found:…))` = not fetched, or the branch moved on (then the
-  expected values must be updated first; ask the team). A suite FAIL: its output is `<results>/<suite>.out`;
+  expected values must be updated first; ask the team). `FAIL sudo-without-password`: `sudo -n true` still works
+  after `sudo -k` (a NOPASSWD rule) – the suites are not run; send. A suite FAIL: its output is `<results>/<suite>.out`;
   send. `tee wait rc=127` = bash cannot tell (setup then reports INCOMPLETE). `FAIL writes-outside`: the
   `changed outside: new|removed|changed: <path>` lines (all in `outside-changes.txt`) name what changed
   outside the desktop places during the run – a suite, or another program; send, the team decides which.

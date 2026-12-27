@@ -18,8 +18,12 @@ fi
 ht_begin T7
 
 echo "rev: $rev"
-# The suites run in an extracted copy inside the scratch folder, each with its own HOME, XDG_CONFIG_HOME,
-# XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR there: their writes land in the scratch by design.
+# The suites are box/base-only at $want, BEFORE its merge: T7 cannot require an ancestor of main. It runs code
+# that you must have reviewed with claude-box-review log first (README, HOST-TESTS.md T7 Needs; HT-F5 B1).
+echo "tested commit: $want (box/base-only; T7 runs its tests/*-mock.sh as you – review it first: claude-box-review log claude-box box/base-only)"
+# The suites run in an extracted copy inside the scratch folder, each under env -i with its own HOME, XDG_CONFIG_HOME,
+# XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR and TMPDIR there (plus a fixed PATH, LANG, TERM):
+# their writes land in the scratch by design, and no credential of your session reaches them (below).
 # Writes outside: a before/after listing of the real places – $HOME (depth 2, without this run's results
 # folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1, without this run's scratch); a file
 # line has type, size, mtime, owner uid, name, a folder line type, -, mtime, owner uid, name. A
@@ -137,11 +141,34 @@ if ht_scratch; then
   ht_git archive "$want" | tar -x -C "${s:?}/tree"
   ps="${PIPESTATUS[0]} ${PIPESTATUS[1]}"; echo "archive|tar status: $ps"
   [ "$ps" = "0 0" ] || fail archive
+  # No live credentials for the suites (HT-F5 B1). T7 runs nothing as root: it only clears your sudo timestamp
+  # (sudo -k) and checks that sudo -n then fails – if it still works (a NOPASSWD rule), the suites are not run.
+  sk=0
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -k </dev/null >/dev/null 2>&1
+    if sudo -n true </dev/null >/dev/null 2>&1; then
+      echo "sudo -n true still works after sudo -k (a NOPASSWD rule?): the suites are NOT run"; fail sudo-without-password; sk=1
+    else
+      echo "sudo: timestamp cleared (sudo -k); sudo -n true fails"
+    fi
+  else
+    echo "sudo: not installed (no timestamp to clear)"
+  fi
+  # Each suite: env -i – only HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR
+  # and TMPDIR (all in the scratch), PATH (setup's own fixed PATH, claude-box-setup fb36913 line 114: no ~ entries),
+  # LANG and TERM (yours, if set); stdin /dev/null. So no SSH_AUTH_SOCK, DBUS_SESSION_BUS_ADDRESS, DISPLAY,
+  # WAYLAND_DISPLAY, GPG agent or other variable of your session reaches a suite.
+  SUITE_PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  ev=(); [ -z "${LANG:-}" ] || ev+=("LANG=$LANG"); [ -z "${TERM:-}" ] || ev+=("TERM=$TERM")
+  echo "suite environment: env -i HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR TMPDIR (scratch) PATH=$SUITE_PATH${ev[*]:+ ${ev[*]%%=*}}"
   for t in esp-idf-plugin:96 exit:50 inbox:15 plugin:737 serial:118 setup:219 warn:62; do
+    [ "$sk" = 0 ] || break
     n=${t%%:*}; wp=${t#*:}; h=${s:?}/home-$n
     mkdir -- "${s:?}/tmp-$n" "$h" "$h/.config" "$h/.cache" "$h/.local" "$h/.local/share" "$h/.local/state" || fail "tmp-$n"
-    ( cd "${s:?}/tree" && HOME=$h XDG_CONFIG_HOME=$h/.config XDG_CACHE_HOME=$h/.cache XDG_DATA_HOME=$h/.local/share \
-        XDG_STATE_HOME=$h/.local/state TMPDIR="${s:?}/tmp-$n" bash "tests/$n-mock.sh" > "${o:?}/$n.out" 2>&1 )
+    mkdir -m 700 -- "${s:?}/run-$n" || fail "run-$n"
+    ( cd "${s:?}/tree" && env -i HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_CACHE_HOME="$h/.cache" \
+        XDG_DATA_HOME="$h/.local/share" XDG_STATE_HOME="$h/.local/state" XDG_RUNTIME_DIR="${s:?}/run-$n" \
+        TMPDIR="${s:?}/tmp-$n" PATH="$SUITE_PATH" "${ev[@]}" bash "tests/$n-mock.sh" </dev/null > "${o:?}/$n.out" 2>&1 )
     r=$?
     np=$(grep -c '^PASS' "${o:?}/$n.out"); nf=$(grep -c '^FAIL' "${o:?}/$n.out")
     echo "$n rc=$r PASS=$np (want $wp) FAIL=$nf"

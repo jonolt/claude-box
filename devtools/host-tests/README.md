@@ -68,7 +68,7 @@ accepts that one tree; result.txt then says `tree override` and the result does 
 | T4 `stat -L` on a /proc fd as root | sudo, stat | coreutils (GNU or uutils) changes |
 | T5 does sudo pass fd 9 | sudo; user claude | sudo changes |
 | T6 base-inputs hash, podman label | sudo; user claude; podman as claude with image localhost/claude-box:latest | coreutils or podman changes; setup changes `base_inputs_hash` or the `claude-box.base-inputs` label |
-| T7 all suites on the host's bash | git, tar, tee with `-p`, find with `-printf`, sort, head, tr, wc; claude-box-review (box/base-only fetched at fb36913) | before every merge of setup/start changes (update the expected values first) |
+| T7 all suites on the host's bash | git, tar, tee with `-p`, find with `-printf`, sort, head, tr, wc; claude-box-review (box/base-only fetched at fb36913 and reviewed with `claude-box-review log` first: T7 runs its suites as you, without sudo, under `env -i`) | before every merge of setup/start changes (update the expected values first) |
 | T8 recovery lines: parse + copy pipe | sudo, zsh, fish, timeout, head, mkfifo, sha256sum; the fixtures in lines/ | start's printed recovery lines change (regenerate the fixtures and hashes first); head, timeout or sudo changes |
 | T9 normal screen after a session | Konsole; installed claude-box-start; a project | start's terminal-restore code changes; a start failed before the session came up |
 | T10 first session in UXTerm | UXTerm; installed claude-box-start; a project | once per terminal type; start's terminal handling changes |
