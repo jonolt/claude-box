@@ -19,29 +19,37 @@ them only from your REVIEWED copy, after `claude-box-review log`, like any other
    branch can start a filter defined in your own git config while git writes the files during the switch;
    the `-c` options in step 2 do not stop that (claude-box-review:74, :329-334).
 2. `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch --detach <hash>`
-3. `bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/<Tn>.sh` – from any folder, always with `bash`.
-   Do not switch the copy while a test runs.
-4. Back: `git -C /srv/claude-reviewed/claude-box switch main` (`claude-box-review merge` refuses on a detached
-   copy, claude-box-review:317-318).
+3. `bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/<Tn>.sh` – from any folder, always with `bash`,
+   as yourself (not with sudo). Compare the `HEAD:` line it prints first with the hash you noted in step 1.
+   Do not switch the copy while a test runs (a switch is detected: `FAIL tree-switched`).
+4. Back: `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main`
+   (`claude-box-review merge` refuses on a detached copy, claude-box-review:317-318). Every script reminds you
+   in its last line (`now switch back: …`).
 
 **Short form (recommended):** put these two functions into your OWN `~/.bashrc` (never shipped or sourced from
 the box). The caveats of step 1 apply unchanged:
 ```bash
 cbr-test() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch --detach "$1"; }
-cbr-main() { git -C /srv/claude-reviewed/claude-box switch main; }
+cbr-main() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main; }
 ```
 Then: `cbr-test <full hash from claude-box-review log>`, run the test, `cbr-main`. A planned
 `claude-box-review switch` subcommand (HANDOFF open point 26) will replace them.
 
 **Rules (all scripts, `t/lib.sh`):** needs are checked first; a missing one prints `RESULT: FAIL (needs: …)`
-and creates nothing. The tree must be clean (`git status --porcelain` empty) and is checked again at the end;
-a script never writes into it. Each run writes a NEW folder `~/host-results/<Tn>-<date>.XXXXXX`; `result.txt`
-records date, the tree's HEAD, git status, detached or not, bash version, and ends with exactly one
-`RESULT: PASS` or `RESULT: FAIL (<steps>)` line. Nothing that existed before is written to. Each folder a test
-creates elsewhere is removed with one guarded `rm -rf` (T6 also removes its one per-run image tag), only when
-every step passed; otherwise a
-`left for you: <folder> (remove: <command>)` line names it. An interrupt removes nothing. Send results with
-`t/Send.sh`.
+and creates nothing. Context needs: run as yourself (not root), from the reviewed copy
+`/srv/claude-reviewed/claude-box` (real path), with a detached HEAD (step 2) and a clean tree (`git status
+--porcelain` empty). At the end the tree's status, its HEAD and the sha256 of the script and lib.sh are checked
+again (`FAIL tree-changed` / `tree-switched`); a script never writes into the tree. Each run writes a NEW folder
+`~/host-results/<Tn>-<date>.XXXXXX`; `result.txt` starts with the folder and the HEAD, records the script and
+lib.sh sha256, date, tree, detached, git status, bash version, and ends with exactly one `RESULT: PASS` or
+`RESULT: FAIL (<steps>)` line. Nothing that existed before is written to. Each folder a test creates elsewhere
+is removed with one guarded `rm -rf` (T6 also removes its one per-run image tag), only when every step passed
+and result.txt was read back complete; otherwise a `left for you: <folder> (remove: <command>)` line names it.
+If tee failed or result.txt does not end with the printed RESULT line (full disk), the terminal shows
+`RESULT FILE INCOMPLETE – result.txt is not valid evidence` and the exit status is 1. After the RESULT line the
+terminal (only) shows `removed: …`, `folder sha256: …` (RESULTS.md) and `now switch back: …`. An interrupt
+removes nothing. Send results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
+accepts that one tree; result.txt then says `tree override` and the result does not count.
 
 ## Overview
 | test | needs | re-run when |
@@ -52,13 +60,13 @@ every step passed; otherwise a
 | T4 `stat -L` on a /proc fd as root | sudo, stat | coreutils (GNU or uutils) changes |
 | T5 does sudo pass fd 9 | sudo; user claude | sudo changes |
 | T6 base-inputs hash, podman label | sudo; user claude; podman as claude with image localhost/claude-box:latest | coreutils or podman changes; setup changes `base_inputs_hash` or the `claude-box.base-inputs` label |
-| T7 all suites on the host's bash | git, tar, tee with `-p`; claude-box-review (box/base-only fetched at fb36913) | before every merge of setup/start changes (update the expected values first) |
+| T7 all suites on the host's bash | git, tar, tee with `-p`, find, diff; claude-box-review (box/base-only fetched at fb36913) | before every merge of setup/start changes (update the expected values first) |
 | T8 recovery lines: parse + copy pipe | sudo, zsh, fish, timeout, head, mkfifo, sha256sum; the fixtures in lines/ | start's printed recovery lines change (regenerate the fixtures and hashes first); head, timeout or sudo changes |
 | T9 normal screen after a session | Konsole; installed claude-box-start; a project | start's terminal-restore code changes; a start failed before the session came up |
 | T10 first session in UXTerm | UXTerm; installed claude-box-start; a project | once per terminal type; start's terminal handling changes |
 | T11a full setup run, labels | sudo; user claude; installed setup/start; podman as claude | right after installing a setup/start change |
 | T11b serial revoke skips usb-dfu | T11a's needs; an enabled USB (DFU) device and serial port | after installing a setup change that touches steps 6b/6c |
-| T11c terminal closed during a base build | sudo, ps; user claude; installed setup; podman as claude | after installing a setup change that touches the run log or the base build |
+| T11c terminal closed during a base build | sudo, ps, awk; user claude; installed setup; podman as claude | after installing a setup change that touches the run log or the base build |
 | Send results | writable /srv/claude-work-inbox; setfacl | after tests, to send their folders |
 
-All scripts also need git and a clean reviewed copy (How to run).
+All scripts also need git, sha256sum and the context above (How to run, Rules).
