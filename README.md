@@ -112,6 +112,16 @@ Mitigation, enforced by `claude-box-review`:
   build + device change": `--update` rebuilds without cache, `--plugins-only` skips the proxy and
   base images and `--base-only` skips the plugin images, so use two runs – plain
   `sudo claude-box-setup`, then the device command (or the other way round).
+- **Revoke-only run:** a device-only run whose device arguments are **all** `off`
+  (`--usb-dfu off`, `--usb-serial off`, or both) only removes an enablement and never waits for a
+  rebuild: it checks root and that user `claude` exists, skips the installed-box checks above
+  (`podman info`, images present, `pins` and `base-inputs` labels) and steps 1–6, removes the udev
+  rule(s) and `/etc/claude-box/usb-*` (steps 6b/6c) and prints
+  `devices only, all 'off' – steps 1–6 skipped, images not checked or changed (rebuild: sudo claude-box-setup)`.
+  A stale, older (e.g. built by main's setup, without labels) or broken image store does not block
+  it. Any `VID:PID` argument keeps the full checks; when they abort for a stale base image, the
+  hint names the route without a plugin rebuild: `sudo claude-box-setup --base-only --usb-… …`
+  (the same device options).
 - **Run log:** every setup run (any options, also an abort or Ctrl-C; exceptions below) writes a copy of its terminal
   output to `/var/log/claude-box/setup-YYYYMMDD-HHMMSS.log` (the name in UTC, so names sort by time
   also across a DST change; folder `root:root 0750`, file `0600`:

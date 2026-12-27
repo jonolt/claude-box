@@ -73,7 +73,7 @@ fi
 opts() {
   # shellcheck disable=SC1090
   ( set -euo pipefail; source "$TMP/abort.sh"; show_updates() { :; }
-    set -- "$@"; source "$TMP/opts.sh"; echo "devices_only=$devices_only" )
+    set -- "$@"; source "$TMP/opts.sh"; echo "devices_only=$devices_only"; echo "revoke_only=${revoke_only-unset}" )
 }
 dcase() {  # dcase WANT ARG…
   local want=$1; shift
@@ -97,6 +97,24 @@ dcase 0 --base-only
 dcase 0 --base-only --usb-serial 10c4:ea60:ABC
 dcase 0 --usb-dfu off --base-only
 dcase 0 --update --base-only --usb-dfu 2886:0045
+# B2 revised (G6): a device-only run with ALL device arguments 'off' is revoke-only
+rcase() {  # rcase WANT ARG…
+  local want=$1; shift
+  opts "$@" >"$TMP/o" 2>&1
+  check "16 options (B2 revised): '$*' -> revoke_only=$want" "$TMP/o" grep -qx "revoke_only=$want" "$TMP/o"
+}
+rcase 1 --usb-dfu off
+rcase 1 --usb-dfu=off
+rcase 1 --usb-serial off
+rcase 1 --usb-dfu off --usb-serial off
+rcase 1 --usb-serial=off --usb-dfu off
+rcase 0 --usb-dfu 2886:0045
+rcase 0 --usb-dfu off --usb-serial 10c4:ea60:ABC
+rcase 0 --usb-serial 10c4:ea60:ABC --usb-dfu off
+rcase 0 --usb-dfu 2886:0045 --usb-serial off
+rcase 0 --usb-dfu off --base-only
+rcase 0 --usb-serial off --update
+rcase 0
 opts --base-only --usb-serial 10c4:ea60:ABC --plugins-only >"$TMP/o" 2>&1
 check "16 options (BO-9): --base-only --plugins-only with a device option still aborts (exclude each other)" "$TMP/o" eval \
   "has '$TMP/o' '--plugins-only and --base-only exclude each other (nothing changed)' && ! grep -q '^devices_only=' '$TMP/o'"
@@ -122,14 +140,14 @@ PINS='docker.io/library/debian@sha256:x 2.1.332 https://claude.ai/install.sh abc
 mkdir -p "$TMP/bctx-ref"
 BBI_GOOD=$( source "$TMP/dook.sh"; write_base_ctx "$TMP/bctx-ref"; base_inputs_hash "$TMP/bctx-ref" ) || BBI_GOOD=""
 dook() {
-  local UEX=1 RT=1 INFO=1 MISS=none BPINS=$PINS BBI=$BBI_GOOD kv
+  local UEX=1 RT=1 INFO=1 MISS=none BPINS=$PINS BBI=$BBI_GOOD REVOKE=0 kv
   for kv in "$@"; do local "${kv%%=*}=${kv#*=}"; done
   : >"$TMP/dook.log"
   mkdir -p "$TMP/rt"; rm -rf "$TMP/rt/1000"; if (( RT )); then mkdir "$TMP/rt/1000"; fi
   rm -rf "$TMP/dtmp"; mkdir "$TMP/dtmp"
   # shellcheck disable=SC1090
   ( set -euo pipefail; export TMPDIR=$TMP/dtmp; source "$TMP/abort.sh"; source "$TMP/dook.sh"
-    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS
+    U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy pins_str=$PINS revoke_only=$REVOKE
     id() { (( UEX )); }
     claude_runtime_dir() { echo "$TMP/rt/1000"; }
     as_claude() {
@@ -144,7 +162,7 @@ dook() {
         *) return 9 ;;
       esac
     }
-    devices_only_ok; echo "OK"; echo "created=$base_created" ) >"$TMP/d" 2>&1
+    devices_only_ok; echo "OK"; echo "created=${base_created-}" ) >"$TMP/d" 2>&1
   rc=$?
 }
 dook
@@ -194,6 +212,44 @@ check "16 check (BO-11) control: base-inputs label equal to the script's hash ->
 dook "BPINS=other" BBI="$(printf '6%.0s' {1..64})"
 check "16 check (BO-11): pins AND base-inputs differ -> the pins abort comes first (as --plugins-only)" "$TMP/d" eval \
   "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins' && hasnt '$TMP/d' 'other input files'"
+# B2 revised (G6 F-sonnet F.1, S.1, S-sonnet.1, D-opus.1): all device arguments 'off' -> no image check
+dook REVOKE=1 BPINS= BBI= RT=1
+check "16 check (B2 revised): all 'off' with a main-era base (no pins, no base-inputs label) -> passes, podman not asked" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ ! -s '$TMP/dook.log' ]] && [[ -z \$(ls -A '$TMP/dtmp') ]]"
+dook REVOKE=1 INFO=0 MISS=localhost/claude-box RT=0
+check "16 check (B2 revised): all 'off' with podman broken (info fails, image missing, no runtime dir) -> passes" "$TMP/d" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/d' OK && [[ ! -s '$TMP/dook.log' ]]"
+dook REVOKE=1 UEX=0
+check "16 check (B2 revised): all 'off' still needs user claude -> abort" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' \"user 'claude' does not exist yet\""
+dook REVOKE=0 BBI=
+check "16 check (B2 revised): an add (VID:PID) with a stale base still aborts, and names the --base-only route and that 'off' needs no current image" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' 'other input files' && has '$TMP/d' 'sudo claude-box-setup --base-only <the same --usb-… options>' && has '$TMP/d' \"all device options 'off' – needs no current image\""
+dook REVOKE=0 BPINS=old
+check "16 check (B2 revised): the pins abort names the --base-only route too" "$TMP/d" eval \
+  "[[ \$rc == 1 ]] && has '$TMP/d' 'other pins' && has '$TMP/d' 'sudo claude-box-setup --base-only <the same --usb-… options>'"
+# the run of steps 1–6 (top-level slice from the STEP 1 header to session_lock_held, before 6b): in a
+# revoke-only run no command runs at all. PATH is an empty folder and command_not_found_handle logs
+# every external command; as_claude/abort log too. Control: revoke_only=0 runs commands.
+slice "$SETUP" '# STEP 1 – dedicated user "claude"' '# session_lock_held FILE – true only if a lock file of claude-box-start (FILE: a regular file, no' >"$TMP/s1_6.sh"
+grep -qF '# STEP 6 – prepare the network filter' "$TMP/s1_6.sh" || { echo "FAIL extract: steps 1–6 slice"; exit 1; }
+s1_6() {  # s1_6 REVOKE
+  rm -rf "$TMP/s16"; mkdir -p "$TMP/s16/bin"; : >"$TMP/s16.log"
+  ( set -euo pipefail; source "$TMP/abort.sh"
+    command_not_found_handle() { echo "cmd $1" >>"$TMP/s16.log"; return 127; }
+    as_claude() { echo "as_claude $*" >>"$TMP/s16.log"; return 1; }
+    abort() { echo "abort $1" >>"$TMP/s16.log"; exit 1; }
+    U=claude CONF=$TMP/s16/conf PROJECT_PLUGINS=$TMP/s16/pp PROJECT_IMAGES=$TMP/s16/pi PROJECT_MANIFESTS=$TMP/s16/pm
+    revoke_only=$1 tmp="" PATH=$TMP/s16/bin
+    source "$TMP/s1_6.sh"; echo "END" ) >"$TMP/s16.out" 2>&1
+  rc=$?
+}
+s1_6 1
+check "16 revoke-only (B2 revised): steps 1–6 run no command at all (no useradd, linger, sudoers, podman, \$CONF/net)" "$TMP/s16.log" eval \
+  "[[ \$rc == 0 && ! -s '$TMP/s16.log' && ! -e '$TMP/s16/conf' ]] && has '$TMP/s16.out' END"
+s1_6 0
+check "16 revoke-only control: with revoke_only=0 the same slice runs commands (harness self-check)" "$TMP/s16.log" eval \
+  "[[ -s '$TMP/s16.log' ]] && grep -q '^cmd id' '$TMP/s16.log'"
 # the base build writes its context with the same function, and nothing else writes one: run setup's
 # own top-level lines (mktemp … base_inputs=) and compare with devices_only_ok's hash
 slice "$SETUP" '# Claude image: a Debian with Claude Code, git and dfu-util in it' 'if (( ! plugins_only )); then   # (not indented: unchanged base build)' >"$TMP/bbuild.sh"
@@ -242,7 +298,7 @@ $(cat "$TMP/wbc.sh")
 U=claude IMAGE=localhost/claude-box PROXY_IMAGE=localhost/claude-box-proxy ALPINE_REF=a DEBIAN_REF=d
 NET_SUBNET=10.89.99.0/24 PROXY_IP=10.89.99.2 CONF='$TMP/conf' PROJECT_IMAGES='$TMP/conf/project-images'
 PROJECT_PLUGINS='$TMP/conf/project-plugins' PROJECT_MANIFESTS='$TMP/conf/project-manifests'
-build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_only=${3:-0} MAPPING_PRESENT=1 base_created='2026-12-20 10:11:12 +0000 UTC'
+build_flags=() PROJECTS=() tmp="" ctx="" snap="" pwork="" devices_only=$1 plugins_only=$2 base_only=${3:-0} revoke_only=${4:-0} MAPPING_PRESENT=1 base_created='2026-12-20 10:11:12 +0000 UTC'
 declare -A proj_image=() PROJ_PLUGINS=()
 EOF
     cat "$TMP/tail.sh"
@@ -254,6 +310,9 @@ check "16 device-only: stops after 6c with rc 0 and the 'devices only' line, the
   "[[ \$rc == 0 && \$(cat '$TMP/t1') == \$'  devices only – proxy, base and plugin images unchanged (base image built 2026-12-20 10:11:12 +0000 UTC; rebuild: sudo claude-box-setup)\nStart with: claude-box-start' ]]"
 check "16 device-only: no podman call at all (no build, no run, no inspect, no step-7 cleanup)" "$TMP/t1" eval "[[ ! -e '$TMP/tail.log' ]]"
 check "16 device-only: project-images untouched" - cmp -s "$TMP/pi.before" "$TMP/conf/project-images"
+tailrun 1 0 0 1 >"$TMP/t1r" 2>&1; rc=$?
+check "16 revoke-only (B2 revised): stops after 6c with rc 0 and its own line (images not checked), no podman call" "$TMP/t1r" eval \
+  "[[ \$rc == 0 && \$(wc -l <'$TMP/t1r') == 2 && \$(tail -1 '$TMP/t1r') == 'Start with: claude-box-start' && ! -e '$TMP/tail.log' ]] && has '$TMP/t1r' \"  devices only, all 'off' – steps 1–6 skipped, images not checked or changed\" && cmp -s '$TMP/pi.before' '$TMP/conf/project-images'"
 tailrun 0 0 >"$TMP/t2" 2>&1; rc=$?
 check "16 full run (no device-only): goes on to the proxy image build as before" "$TMP/t2" eval \
   "[[ \$rc == 99 ]] && [[ \$(head -1 '$TMP/tail.log') == 'podman_build localhost/claude-box-proxy:new' ]] && hasnt '$TMP/t2' 'devices only'"
