@@ -14,8 +14,11 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 - **Re-run when:** first run on a host; the host's OS, terminal or desktop changes
 - **Run:** `bash $R/devtools/host-tests/t/T1.sh` (sudo may ask for your password once).
 - **Expect:** kernel, `PRETTY_NAME=…`, the SHELL/TERM/LANG/SESSION line, Konsole and XTerm versions (or `not
-  installed`), `claude uid: <n>`, one `root <tool>:` line per tool, two findmnt tables (or `no
-  /etc/claude-box/plugins`), `RESULT: PASS`.
+  installed`), `claude uid: <n>`, `root PATH under sudo: …` (sudo's PATH: its secure_path, or yours if it has none),
+  one `root <tool>:` line per tool (run with the fixed PATH of ht_sudo; the names are only looked up in sudo's PATH,
+  never run from it), two findmnt tables (or `no /etc/claude-box/plugins`), `RESULT: PASS`. A `NOTE root <tool>:
+  sudo's own PATH finds …` line means a bare-name `sudo <tool>` (as in start's printed lines) would run another
+  file than /usr/bin's: send it (no FAIL).
 - **If not:** `FAIL (needs: user-claude)` = claude-box-setup has not run on this host yet. Other FAILs: send.
 - **Leaves behind:** only the results folder.
 
@@ -79,18 +82,20 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 - **Leaves behind:** the results folder; on FAIL also `/root/ht-T5.XXXXXX`.
 
 ## T6 Base-inputs hash pipeline and podman label
-- **Checks:** (1) root's find/sort/sha256sum pipeline of setup's base-inputs hash gives the sandbox's hash;
+- **Checks:** (1) root's find/sort/sha256sum pipeline of setup's base-inputs hash gives the sandbox's hash (root
+  makes the three test files itself in its own new `/root/ht-T6.XXXXXX` and hashes them there – it never reads by
+  path in a folder you own);
   (2) podman sets a label from `--build-arg` and reads a missing label as empty.
 - **Needs:** sudo; user claude; podman as claude with image localhost/claude-box:latest.
 - **Re-run when:** coreutils or podman changes; setup changes `base_inputs_hash` or the `claude-box.base-inputs`
   label
 - **Run:** `bash $R/devtools/host-tests/t/T6.sh`
-- **Expect:** three lines `<hash>  ./s/z`, `./x`, `./y`; `hash:` = `expected:` (c2628687…ba69); `label set:
-  [xyz]`; `label absent: []` (`[<no value>]`: note it); `removed image tag: localhost/ht-t6:<run>`; both scratch
-  folders removed; `RESULT: PASS`.
+- **Expect:** `created (root): /root/ht-T6.XXXXXX`, three lines `<hash>  ./s/z`, `./x`, `./y`, `removed (root): …`;
+  `hash:` = `expected:` (c2628687…ba69); `label set: [xyz]`; `label absent: []` (`[<no value>]`: note it);
+  `removed image tag: localhost/ht-t6:<run>`; claude's folder removed; `RESULT: PASS`.
 - **If not:** another hash = the pipeline differs here (send before any setup run); label FAILs = podman
   differs. Nothing is removed; `left for you` lines give the commands.
-- **Leaves behind:** the results folder; on FAIL also `/tmp/ht-T6.XXXXXX` (yours), `/tmp/ht-T6c.XXXXXX`
+- **Leaves behind:** the results folder; on FAIL also `/root/ht-T6.XXXXXX` (root's), `/tmp/ht-T6c.XXXXXX`
   (claude's) and the tag `localhost/ht-t6:<run>`. The tag carries the run's folder name, so removing it never
   touches an older image.
 
@@ -221,7 +226,8 @@ their sha256), user claude, sudo.
 - **Needs:** sudo; user claude; installed setup/start; podman as claude.
 - **Re-run when:** right after installing a setup/start change
 - **Run:** `bash $R/devtools/host-tests/t/T11a.sh`. It finds claude-box-setup AS ROOT (`sudo /bin/sh -c 'command -v
-  claude-box-setup'`: root's PATH under sudo, its secure_path where set – never yours), takes its real path and
+  claude-box-setup'`: sudo's PATH – its secure_path where set, else yours; a file in a folder you own is then refused
+  by the step-0 rule below), takes its real path and
   applies setup's own step-0 rule to it (the file and every folder above it owned by root and not writable for
   group or others), hashes it as root, and runs exactly that real path with sudo (the first run after an install
   rebuilds the plugin images). Afterwards start each project once and `/exit`.
@@ -249,8 +255,8 @@ their sha256), user claude, sudo.
 - **Re-run when:** after installing a setup change that touches steps 6b/6c
 - **Run:** `bash $R/devtools/host-tests/t/T11b.sh`. It resolves claude-box-setup like T11a (as root, real path,
   setup's step-0 rule, hashed as root; refused: `needs: root-only-claude-box-setup(…)`), records `setup: <real
-  path> sha256 <hash>` and uses that path for every root run (root first re-runs the resolution and the walk and
-  re-checks the sha256: `FAIL setup-walk-as-root` / `FAIL setup-sha256-as-root`, nothing changed). Root part 1
+  path> sha256 <hash>` and uses that path for every root run (root first re-runs the walk on the same looked-up
+  path – not a new lookup: its parts run with ht_sudo's fixed PATH – and re-checks the sha256: `FAIL setup-walk-as-root` / `FAIL setup-sha256-as-root`, nothing changed). Root part 1
   (nothing broken): checks each serial entry against setup's format (refuses otherwise), backs up usb-dfu,
   usb-serial and the serial rule into a new `/root/ht-T11.XXXXXX` and checks the hashes, writes root's own
   RESTORE.txt there (the restore commands) and `sync`s, then runs the re-enable command once as a dry check:

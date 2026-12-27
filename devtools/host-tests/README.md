@@ -59,7 +59,13 @@ last line `INVALID: <reason>` (also when the scratch cleanup fails after the RES
 terminal (only) shows `removed: …`, `folder sha256: …` and the switch-back line. An interrupt
 removes nothing. A part a script runs as root or as claude from a here-doc (`bash -s <<'ROOT'`, T3-T6, T11a, T11b)
 is one `{ …; } </dev/null` group (no child can read the rest of the script from stdin) whose last output line is
-`INNER-END`; without that line the frame prints `FAIL inner-cut-short`, whatever the part's exit status. Send
+`INNER-END`; without that line the frame prints `FAIL inner-cut-short`, whatever the part's exit status. Every
+command a script runs through sudo (as root or `-u claude`) goes through lib.sh `ht_sudo`: sudo runs `/bin/sh`, which
+sets setup's fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin` before it looks up the tool, so no tool name (nor any name
+inside a root or claude here-doc) is found through your PATH – which sudo keeps on a host without `secure_path`
+(Arch/CachyOS). Only the claude-box-setup lookup itself uses sudo's PATH (T11a, T11b; then checked with setup's
+step-0 rule). Root never reads by path inside a folder you own. The `sudo …` commands printed for you use absolute
+tool paths (`/usr/bin/rm`, `/usr/bin/cp`, …). Send
 results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
 accepts that one tree; result.txt then says `tree override` and the result does not count.
 
