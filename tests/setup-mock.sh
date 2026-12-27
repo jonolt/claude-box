@@ -722,9 +722,22 @@ mkparent "$TMP/l25"; D25=$TMP/l25/var/log/claude-box
 TEESTUB=$TMP/teefail bash "$TMP/logh.sh" "$D25" many 2>&1 | cat >"$TMP/l25.term"; rc=${PIPESTATUS[0]}
 F25=$(newlog "$D25")
 check "17 log: tee fails mid-run, the last line written (space back) -> 'INCOMPLETE: tee exited with status 1 …' last, rc 0" "$TMP/l25.term" eval \
-  "[[ \$rc == 0 ]] && grep -qx 'after many' '$TMP/l25.term' && tail -1 '$F25' | grep -q ' claude-box-setup end, .* done\$' \
+  "[[ \$rc == 0 ]] && grep -qx 'after many' '$TMP/l25.term' && tail -1 '$F25' | grep -q ' claude-box-setup end, .* done – INCOMPLETE: tee exited with status 1 – a write to the log failed during the run (gap)\$' \
    && ! grep -qx 'line 2000' '$F25' \
    && [[ \$(tail -1 '$TMP/l25.term') == 'log: $F25 – INCOMPLETE: tee exited with status 1 – a write to the log failed during the run (gap)' ]]"
+# BO-12 item 6 (G6 Bishop B.2(c)): tee's status 127 ('wait' cannot tell) is INCOMPLETE, not clean;
+# the reason is in the file's last line too (B.2(a)). Stub: the real tee, then exit 127 (not for the
+# 'tee -p … /dev/null' probe).
+mkdir -p "$TMP/tee127"
+printf '#!/bin/bash\n%q "$@"; r=$?\n[[ ${@: -1} == /dev/null ]] && exit $r\nexit 127\n' "$REAL_TEE" >"$TMP/tee127/tee"; chmod 755 "$TMP/tee127/tee"
+mkparent "$TMP/l27"; D27=$TMP/l27/var/log/claude-box
+TEESTUB=$TMP/tee127 bash "$TMP/logh.sh" "$D27" many 2>&1 | cat >"$TMP/l27.term"; rc=${PIPESTATUS[0]}
+F27=$(newlog "$D27")
+check "17 log (BO-12 item 6): tee status 127 -> 'INCOMPLETE: tee status unknown …' on the terminal and in the file's last line, rc 0" "$TMP/l27.term" eval \
+  "[[ \$rc == 0 && -n '$F27' ]] && [[ \$(tail -1 '$TMP/l27.term') == 'log: $F27 – INCOMPLETE: tee status unknown (wait returned 127) – a gap in the log cannot be ruled out' ]] \
+   && tail -1 '$F27' | grep -q ' claude-box-setup end, .* done – INCOMPLETE: tee status unknown (wait returned 127) – a gap in the log cannot be ruled out\$'"
+check "17 log (BO-12 item 6) control: a clean run's file ends with '… done' (no INCOMPLETE)" "$TMP/l1b.term" eval \
+  "f=\$(tail -1 '$TMP/l1b.term' | sed 's/^log: //'); [[ -f \$f ]] && tail -1 \"\$f\" | grep -q ' claude-box-setup end, .* done\$'"
 # a child still holding tee's pipe after the 5 s wait -> INCOMPLETE (later output may be missing)
 mkparent "$TMP/l26"; D26=$TMP/l26/var/log/claude-box
 bash "$TMP/logh.sh" "$D26" linger 2>&1 | cat >"$TMP/l26.term"; rc=${PIPESTATUS[0]}

@@ -155,8 +155,10 @@ Mitigation, enforced by `claude-box-review`:
   terminal's last line reads `log: <path> – INCOMPLETE: <why>` if `tee` reported a failed write
   during the run (its exit status is not 0 – e.g. the disk ran full; the log keeps that gap even if
   space came back before the end), if `tee` is still running 5 s after setup's end (a leftover
-  child holds its pipe; later output may be missing), or if the log's last line could not be
-  written. An unsafe
+  child holds its pipe; later output may be missing), if `tee`'s status cannot be read
+  (`tee status unknown` – a gap cannot be ruled out), or if the log's last line could not be
+  written. The `tee` reasons are written into the log's own last line too
+  (`… end, <n> s, done – INCOMPLETE: <why>`). An unsafe
   folder state (above) still aborts.
   Not logged (no file, no `log:` line): a run stopped by the very first checks (script placement,
   not run via sudo), and a run stopped while the log is being set up – an unsafe log folder (above),

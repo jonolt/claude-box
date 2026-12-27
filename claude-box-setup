@@ -1425,8 +1425,11 @@ log_unlogged() {
 # run – e.g. the disk ran full; tee then stops writing the file, so a gap stays even if space comes
 # back before the end – G5 Franks@opus.2), if tee is still running after the wait (later output may
 # be missing), or if the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
-# tee's status: 'wait' on the process substitution's PID (bash 5.1+; status 127 = cannot tell, e.g.
-# an older bash – then only the other two causes count).
+# tee's status: 'wait' on the process substitution's PID (bash 5.1+). Status 127 = cannot tell (e.g.
+# an older bash, or tee already reaped): "tee status unknown", INCOMPLETE as well – a gap cannot be
+# ruled out (G6 Bishop B.2(c)). The tee reasons are also written into the log's own last line
+# ('… done – INCOMPLETE: <why>', G6 Bishop B.2(a)), so the file says it, not only the terminal; the
+# last-line failure itself can only go to the terminal.
 log_end() {
   local rc=$1 i=0 res=done m why=() trc
   if [[ -n ${log_nolog:-} ]]; then echo "run not logged: $log_nolog" 2>/dev/null || true; return 0; fi
@@ -1437,9 +1440,14 @@ log_end() {
     why+=("tee still running after 5 s (a child holds its pipe) – later output may be missing")
   elif [[ -n $log_tee ]]; then
     wait "$log_tee" 2>/dev/null; trc=$?
-    (( trc == 0 || trc == 127 )) || why+=("tee exited with status $trc – a write to the log failed during the run (gap)")
+    if (( trc == 127 )); then
+      why+=("tee status unknown (wait returned 127) – a gap in the log cannot be ruled out")
+    elif (( trc != 0 )); then
+      why+=("tee exited with status $trc – a write to the log failed during the run (gap)")
+    fi
   fi
   (( rc == 0 )) || res="ABORT $rc"
+  if (( ${#why[@]} )); then m=$(printf '%s; ' "${why[@]}"); res="$res – INCOMPLETE: ${m%; }"; fi
   if ! m=$(printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" 2>&1 >&"$log_fd"); then
     why=("its last line could not be written (${m##*: })" "${why[@]}")
   fi
