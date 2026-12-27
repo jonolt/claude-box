@@ -237,8 +237,15 @@ their sha256), user claude, sudo.
   (a passed start's last line says so: `do NOT switch the reviewed copy until 'check' has run`; a failed start
   says `start FAILed: no check can follow it; … run start again` and the normal switch-back line): check refuses (`needs:
   same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt. Running check again
-  on the same folder is fine (after Ctrl-C, a closed terminal or a FAIL): each attempt writes into its own new
-  subfolder `<folder>/check-1`, `check-2`, …; start's files are only read.
+  on the same folder is fine only after an attempt that gave no result: Ctrl-C or a closed terminal (no RESULT
+  line), `INVALID: …`, or a FAIL whose reasons are all harness reasons (`list-logs`, `read-log`, `podman-query`,
+  `podman-no-images`, `tree-changed`, `tree-switched`, `git-status-end`; needs). Each attempt writes into its own
+  new subfolder `<folder>/check-1`, `check-2`, …; start's files are only read. After a `RESULT: PASS` or a FAIL
+  with any other reason (a result of the cut-off run: `setup-still-running-after-300s`, `no-new-run-log`,
+  `more-than-one-new-run-log`, `first-line-not-this-run`, `abort-<rc>-hangup-not-seen`,
+  `run-not-cut-off-ended-done`, `last-line-not-an-end-line`, `new-images-left`, or a reason not listed here)
+  check refuses: `check-<n> FAILed (<reason>): that is the result of this run; run start again for a new run`
+  (`needs: no-earlier-result(…)`), so a re-check cannot turn a real FAIL into a PASS.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
@@ -248,10 +255,12 @@ their sha256), user claude, sudo.
   the last end line are printed), `run-not-cut-off-ended-done` (the window was closed too late),
   `abort-<rc>-hangup-not-seen` (the end line is there, but the run was not shown to be ended by the hangup: it
   may have aborted by itself before the window was closed), `setup-still-running-after-300s`, `podman-query`,
-  `new-images-left` (do not remove them by hand before the team has looked). Send.
+  `new-images-left` (do not remove them by hand before the team has looked). Send. A harness FAIL (`list-logs`,
+  `read-log`, `podman-query`, `podman-no-images`, `tree-…`, `git-status-end`): fix it, run check again.
 - **Leaves behind:** only the results folder (`start.txt`, `logs-before.txt`, one `check-<n>/result.txt` per
   check attempt) and setup's run log. Send sends the folder once the newest `check-<n>/result.txt` ends with
-  its RESULT line; a later check attempt makes the inbox copy differ (Send then prints its two choices).
+  its RESULT line; a later check attempt makes the inbox copy differ (Send then prints its two choices). The
+  RESULTS.md row lists the result of every `check-<n>`.
 
 ## Send results
 - **Checks:** nothing; copies each folder under ~/host-results into /srv/claude-work-inbox under its own name,

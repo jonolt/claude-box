@@ -3,8 +3,9 @@
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh start           makes the results folder, records the existing run logs
 #   (in a SECOND terminal: sudo claude-box-setup --base-only, close that window while it builds)
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh check <folder>  checks the log of THAT run and the images
-# check may run again on the same folder (after an interrupt or a FAIL): each attempt writes into its own NEW
-# subfolder <folder>/check-<n> (mkdir, never overwritten); start's files are only read.
+# check may run again on the same folder only after an attempt that gave no result (interrupted: no RESULT line;
+# INVALID; a harness FAIL, see check_harness): each attempt writes into its own NEW subfolder <folder>/check-<n>
+# (mkdir, never overwritten); start's files are only read. After a PASS or a result FAIL check refuses.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
@@ -13,6 +14,35 @@ LOGD=/var/log/claude-box
 # setup_procs – claude-box-setup processes still running (argv[0..2] named claude-box-setup)
 setup_procs() {
   ps -eo pid=,args= | awk '{ for (i = 2; i <= 4 && i <= NF; i++) { n = $i; sub(/.*\//, "", n); if (n == "claude-box-setup") { print; next } } }'
+}
+
+# FAIL reasons of check, for a re-check (HT-F2 B). Harness (no result yet; check may run again):
+#   list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end, and needs.
+# Result (the outcome of the cut-off run; check refuses a new attempt, run start again for a new run):
+#   setup-still-running-after-300s no-new-run-log more-than-one-new-run-log first-line-not-this-run
+#   abort-<rc>-hangup-not-seen run-not-cut-off-ended-done last-line-not-an-end-line new-images-left,
+#   and ANY other reason not in the harness list (unknown = result).
+check_harness=' list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end '
+# earlier_result FOLDER – prints "check-<n> FAILed (<reasons>)" / "check-<n> PASSed" for the first earlier attempt
+# whose result.txt ends with a full RESULT line that is a result (PASS, or FAIL with a result reason); else nothing.
+# No RESULT line (interrupted), INVALID, a malformed line or a FAIL with only harness/needs reasons: nothing.
+earlier_result() {
+  local k=1 rf last r x res rs
+  while [ "$k" -le 99 ]; do
+    rf=${1:?}/check-$k/result.txt
+    if [ -f "$rf" ] && [ ! -L "$rf" ] && [ "$(tail -c 1 -- "$rf" | wc -l)" = 1 ]; then
+      last=$(tail -n 1 -- "$rf")
+      if [ "$last" = "RESULT: PASS" ]; then echo "check-$k PASSed"; return 0; fi
+      if [[ $last =~ ^RESULT:\ FAIL\ \((.*)\)$ ]]; then
+        r=${BASH_REMATCH[1]}; res=
+        case $r in needs:*) r= ;; esac
+        read -r -a rs <<< "$r"
+        for x in "${rs[@]}"; do case $check_harness in *" $x "*) ;; *) res=1 ;; esac; done
+        [ -z "$res" ] || { echo "check-$k FAILed ($r)"; return 0; }
+      fi
+    fi
+    k=$((k + 1))
+  done
 }
 
 case ${1:-} in
@@ -51,7 +81,17 @@ check)
     [ -n "$h0" ] && [ "$h0" = "$HT_HEAD" ] || need_add "same-HEAD-as-start(start:${h0:-none},now:$HT_HEAD;switch-back-to-the-start-commit-or-run-start-again)"
     [ -n "$s0" ] && [ "$s0" = "$HT_SHA" ] || need_add "same-T11c.sh-as-start(start:${s0:-none},now:$HT_SHA)"
   fi
-  HT_NO_BACK=1 ht_needs     # a needs-FAIL here: check has not run yet, do not switch
+  # an earlier attempt with a result: that is the result of this run (a re-check must not replace it)
+  er=
+  if [ -z "$need" ]; then
+    er=$(earlier_result "$O")
+    if [ -n "$er" ]; then
+      echo "$er: that is the result of this run; run start again for a new run"
+      need_add "no-earlier-result(${er%% *}-has-the-result-of-this-run:-run-start-again)"
+    fi
+  fi
+  if [ -n "$er" ]; then ht_needs     # the run is over: the normal switch-back line
+  else HT_NO_BACK=1 ht_needs; fi    # a needs-FAIL here: check has not run yet, do not switch
   # this attempt's own new subfolder check-<n> (the first free n; mkdir fails on an existing name)
   C=; k=1
   while [ "$k" -le 99 ]; do
@@ -68,12 +108,19 @@ check)
   if [ -n "$p" ]; then echo "$p"; fail setup-still-running-after-300s; else echo "no claude-box-setup process left (waited $((i * 2)) s)"; fi
 
   echo "=== the run log of THIS run (the one new name since 'start')"
-  now=$(sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD") || { now=; fail list-logs; }
-  new=$(printf '%s\n' "$now" | grep -vxF -f "${O:?}/logs-before.txt" | grep -E '^setup-[0-9]{8}-[0-9]{6}\.log$')
-  nn=$(printf '%s' "$new" | grep -c .)
-  echo "new run logs: $nn ${new//$'\n'/ }"
-  if [ "$nn" = 1 ]; then
-    lg=$(sudo cat -- "$LOGD/$new") || { lg=; fail read-log; }
+  # a harness failure (list-logs, read-log) skips the log checks, so it is not followed by a result FAIL
+  if ! now=$(sudo sh -c 'cd "$1" && for f in setup-*.log; do [ ! -f "$f" ] || echo "$f"; done' sh "$LOGD"); then
+    now=; nn=x; fail list-logs; echo "run logs: could not be listed (log checks skipped)"
+  else
+    new=$(printf '%s\n' "$now" | grep -vxF -f "${O:?}/logs-before.txt" | grep -E '^setup-[0-9]{8}-[0-9]{6}\.log$')
+    nn=$(printf '%s' "$new" | grep -c .)
+    echo "new run logs: $nn ${new//$'\n'/ }"
+  fi
+  if [ "$nn" = x ]; then
+    :
+  elif [ "$nn" = 1 ] && ! lg=$(sudo cat -- "$LOGD/$new"); then
+    lg=; fail read-log; echo "log: $LOGD/$new could not be read (log checks skipped)"
+  elif [ "$nn" = 1 ]; then
     first=$(printf '%s\n' "$lg" | head -1); last=$(printf '%s\n' "$lg" | tail -1)
     echo "log: $LOGD/$new"
     echo "first line: $first"

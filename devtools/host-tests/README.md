@@ -30,8 +30,8 @@ them only from your REVIEWED copy, after `claude-box-review log`, like any other
 5. Back: `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main`
    (`claude-box-review merge` refuses on a detached copy, claude-box-review:317-318). Every script reminds you
    in its last line (`when your tests are done: first Send (bash …/Send.sh), then switch back: …`; Send itself:
-   `when every folder is sent: switch back: …`); only T11c start (when it passed) and a refused T11c check say
-   instead `do NOT switch the reviewed copy until 'check' has run`.
+   `when every folder is sent: switch back: …`); only T11c start (when it passed) and a T11c check refused before it
+   ran (needs; not after an earlier result) say instead `do NOT switch the reviewed copy until 'check' has run`.
 
 **Short form (recommended):** put these two functions into your OWN `~/.bashrc` (never shipped or sourced from
 the box). The caveats of step 1 apply unchanged:
