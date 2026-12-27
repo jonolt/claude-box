@@ -2,7 +2,7 @@
 # lib.sh – the shared frame of the host tests in this folder (HOST-TESTS.md, "Rules").
 # Sourced by every test script from the script's OWN folder, never from the current directory:
 #   . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
-# Sourcing it creates nothing and runs no sudo; every sudo call stays visible in the test script.
+# Sourcing it creates nothing and runs no sudo; every sudo call stays visible in the test script (as ht_sudo or sudo).
 #
 #   needs    need_cmd / need_add collect what is missing; ht_tree checks the context: not root,
 #            the tree is the reviewed copy /srv/claude-reviewed/claude-box (real path), its HEAD is
@@ -127,14 +127,40 @@ ht_procs() {
   return 0
 }
 
+# ht_sudo [-n] [-u USER] TOOL [ARG…] – sudo with setup's own fixed PATH (HT-F6 item 1). Every command a test runs
+# through sudo goes through here: sudo runs the absolute /bin/sh, which sets PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# (claude-box-setup fb36913 line 114) and only then looks TOOL up and execs it (`exec` skips builtins and functions, so
+# TOOL is always the program). So TOOL, and every name a root `bash -s` / `sh -c` script or a `-u claude` command
+# runs, is found in root-owned folders only – never through your PATH, which sudo keeps where it has no secure_path
+# (setup lines 110-113: Arch/CachyOS). sudo's own options (-n, -u USER) come first; stdin, stdout and stderr pass through.
+# ASSUMPTION: /bin/sh exists and is a POSIX sh (Ubuntu: dash, Arch/CachyOS: bash; both merged-/usr) – as T11a/T11b
+# already rely on for HT_SETUP_WALK. Exceptions, each named where it is: the walk itself (it must look claude-box-setup
+# up with sudo's PATH, then sets the fixed PATH before its first tool), `sudo -- <absolute setup path>` (setup sets
+# the same PATH itself), and sudo -v/-k/-l (they run no command).
+ht_sudo() {
+  local so=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -n) so+=(-n); shift ;;
+      -u) so+=(-u "${2:?}"); shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || { echo "ht_sudo: no command" >&2; return 2; }
+  # shellcheck disable=SC2016  # "$@" is expanded by root's sh
+  sudo "${so[@]}" -- /bin/sh -c 'PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; exec "$@"' sh "$@"
+}
+
 # HT_SETUP_WALK – the sh script T11a and T11b run AS ROOT (`sudo /bin/sh -c "$HT_SETUP_WALK" sh`; HT-F5 B2) to find
 # the claude-box-setup that root runs: resolved with root's PATH under sudo (`command -v`; sudo's secure_path where
 # it is set), never yours; then realpath, and setup's own step-0 rule (claude-box-setup fb36913 lines 1479-1496):
 # the file and every folder above it up to / owned by uid 0 and not writable for group or others
 # (find -perm /022); hashed as root. The walk's own tools run with setup's fixed PATH (line 114). Prints one line
 # "ok <command -v path> <real path> <sha256>", or "refused <reason>" and exits 1. Lib.sh itself runs no sudo.
+# With an argument (`sh -c "$HT_SETUP_WALK" sh <command -v path>`: T11b's root parts re-check, they run under ht_sudo's
+# fixed PATH, HT-F6) that path is checked instead of a new lookup, so the same setup gives the same line.
 # ASSUMPTION: the path holds no blank (as ht_base_is); a blank is refused.
-HT_SETUP_WALK='c=$(command -v claude-box-setup) || { echo "refused not-in-roots-PATH"; exit 1; }
+HT_SETUP_WALK='if [ -n "${1:-}" ]; then c=$1; else c=$(command -v claude-box-setup) || { echo "refused not-in-roots-PATH"; exit 1; }; fi
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 case $c in /*) ;; *) echo "refused not-a-full-path($c)"; exit 1 ;; esac
 case $c in *[[:space:]]*) echo "refused blank-in-path"; exit 1 ;; esac
