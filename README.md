@@ -717,6 +717,31 @@ they test the committed code; what each does NOT cover is in its header. Run all
 
 Host-only behaviour (podman, real ACLs, sudo, udev, `/dev` nodes) is not covered by any of them.
 
+## Going back to main
+
+This branch (base-only) adds state that main's scripts (main 76dbdac, read in the box; not
+host-tested) handle as follows:
+
+- **Labels:** main's start checks only the `claude-box.pins` label. The `claude-box.base-inputs`
+  label is ignored, so a plugin image built here on other base files (Containerfile, managed
+  settings, `box-entry`) runs under main without a word while its pins equal the base image's.
+- **Missing `project-plugins`:** main's step 6 writes the empty template whenever the file is
+  missing (no check for `project-images` / `project-manifests/`). Its first run took the mapping
+  snapshot before that, so it only prints a notice and unmaps nothing; the **run after it** sees
+  the empty template and unmaps every project (and removes their plugin images). Main has no
+  `# unmap-all` guard: an empty mapping always unmaps everything there.
+- **Device options:** main has no device-only or revoke-only run – `--usb-dfu …`/`--usb-serial …`
+  run all of main's steps and builds. `/etc/claude-box/usb-*` and the udev rules are the same files.
+- **Run logs:** main writes none; `/var/log/claude-box/` stays (remove it with
+  `sudo rm -r /var/log/claude-box` if you like). `build-manifest`, `project-images` and
+  `project-manifests/` keep their format.
+
+What to do: first make sure `/etc/claude-box/project-plugins` exists and holds your mapping (put
+it back from your reviewed copy if needed – before main's first run). Then install main's scripts
+from the reviewed copy (FIRST INSTALL in setup's header) and run plain `sudo claude-box-setup`:
+it rebuilds the proxy and base image and, in step 7, every mapped project's plugin image on main's
+base. Start a session only after that run ended; check its step-7 lines for every project.
+
 ## Known gaps
 
 - CPU and persistent-disk quotas are not yet enforced.
