@@ -9,7 +9,7 @@ set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 in=/srv/claude-work-inbox
 
-need_cmd setfacl find stat sort mv cp
+need_cmd setfacl find stat sort mv cp tail grep date
 { [ -d "$in" ] && [ ! -L "$in" ] && [ -w "$in" ]; } || need_add "writable-$in"
 ht_tree
 ht_begin Send
@@ -20,39 +20,65 @@ listing() {
     sed 's/^directory|[0-9]*|/directory||/' | LC_ALL=C sort
 }
 
+# remedies ITEM – for an inbox folder this run did NOT create: both choices, numbered; Send runs neither
+remedies() {
+  local a
+  a="$1.aside-$(date +%Y%m%d-%H%M%S)"
+  echo "  choose one yourself (Send runs neither), then run Send again:"
+  if [ -e "$a" ] || [ -L "$a" ]; then
+    echo "  (1) recommended, keeps it: move it aside – NOT possible under '$a' (that name exists); pick another new name:"
+    echo "      mv -n -T -- '$1' '$1.aside-<new name>'"
+  else
+    echo "  (1) recommended, keeps it: move it aside: mv -n -T -- '$1' '$a'"
+  fi
+  echo "  (2) removes it: rm -rf -- '$1'"
+}
+
 for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.??????; do
   { [ -d "$src" ] && [ ! -L "$src" ]; } || continue
   n=${src##*/}
   [ "${src:?}" = "${o:?}" ] && continue            # this run's own folder is still being written
+  # only finished runs: result.txt whose last line is the RESULT line (T11c between start and check,
+  # a test still running, … are skipped)
+  if ! { [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: '; }; then
+    echo "not finished, skipped: $n (no result.txt whose last line is the RESULT line)"; continue
+  fi
+  fs=$(ht_folder_sha "$src")
   dst="$in/$n"; part="$in/.partial-$n"
   if [ -e "$part" ] || [ -L "$part" ]; then
     echo "FAIL partial copy in the inbox: $part"
-    echo "  an earlier send of $n was cut off. Check it, remove it yourself (rm -rf -- '$part'), then run Send again"
+    echo "  an earlier send of $n was cut off (not this run); its copy there may be incomplete."
+    remedies "$part"
     fail "partial-$n"; continue
   fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then
     if [ -d "$dst" ] && [ ! -L "$dst" ] && [ "$(listing "$src")" = "$(listing "$dst")" ]; then
-      echo "already in the inbox: $n"
+      echo "already in the inbox: $n (folder sha256: $fs)"
     else
       echo "FAIL in the inbox but different from $src: $dst (file list or sizes differ)"
-      echo "  compare: diff -r -- '$src' '$dst'; if the inbox copy is incomplete, remove it yourself (rm -rf -- '$dst') and run Send again"
+      echo "  an earlier send (not this run) left a different copy there: incomplete, or the folder changed"
+      echo "  after it was sent (e.g. notes added later). Compare first: diff -r -- '$src' '$dst'"
+      remedies "$dst"
       fail "differs-$n"
     fi
     continue
   fi
-  if mkdir -- "$part" && cp -R -- "$src/." "$part/" && setfacl -R -m u:claude:rX -- "$part" &&
+  if ! mkdir -- "$part"; then
+    echo "FAIL mkdir $part (not created by this run; nothing changed)"; fail "mkdir-$n"; continue
+  fi
+  if cp -R -- "$src/." "$part/" && setfacl -R -m u:claude:rX -- "$part" &&
      [ "$(listing "$src")" = "$(listing "$part")" ]; then
     if [ -e "$dst" ] || [ -L "$dst" ]; then
       echo "FAIL $dst appeared during the copy; the copy stays as $part"; fail "race-$n"
     # ASSUMPTION: the host's mv (GNU 9.7 on the Ubuntu host) honours -n with -T; checked after the rename anyway
     elif mv -n -T -- "$part" "$dst" && [ ! -e "$part" ] && [ -d "$dst" ]; then
-      echo "sent: $dst"
+      echo "sent: $dst (folder sha256: $fs)"
     else
       echo "FAIL rename $part -> $dst (left as it is)"; fail "rename-$n"
     fi
   else
-    echo "FAIL send $n: copy, setfacl or comparison failed – left as it is: '$part'"
-    echo "  remove it yourself (rm -rf -- '$part') after checking, then run Send again"
+    echo "FAIL send $n: copy, setfacl or comparison failed – left as it is: '$part' (this run created it)"
+    echo "  remove it after checking (rm -rf -- '$part'), then run Send again"
     fail "copy-$n"
   fi
 done
