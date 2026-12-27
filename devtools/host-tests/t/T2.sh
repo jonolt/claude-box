@@ -109,12 +109,14 @@ need_cmd sudo script findmnt
 script --version 2>&1 | grep -q util-linux || need_add 'script(util-linux)'
 bash_path=$(command -v bash) || need_add bash
 ht_tree
+exec 7>&1                  # your terminal, for script below (before ht_begin sends output into result.txt)
 ht_begin T2
 echo "script: $(script --version 2>&1 | head -1)"
 echo "=== the test runs under script now; its output follows (full log: $o/t2-run.txt)"
-# script's own output goes straight to your terminal (fd 3), not into result.txt: the log has it
-T2_OUT=$o T2_SELF=$HT_SELF SHELL=$bash_path script -q -e -c 'bash "$T2_SELF" --inner' "${o:?}/t2-run.txt" >&3 2>&4
+# script's own output goes straight to your terminal (fd 7), not into result.txt: t2-run.txt has it
+T2_OUT=$o T2_SELF=$HT_SELF SHELL=$bash_path script -q -e -c 'bash "$T2_SELF" --inner' "${o:?}/t2-run.txt" >&7 2>&7 7>&-
 rc=$?
+exec 7>&-
 echo "script rc=$rc"
 st=$(cat -- "${o:?}/inner-status.txt" 2>/dev/null) || st=
 echo "test part: ${st:-no status (interrupted, or script failed)}"

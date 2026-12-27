@@ -62,8 +62,7 @@ ht_begin() {
   fi
   local rf="${o:?}/${HT_RESULT_FILE:-result.txt}"
   if [ -e "$rf" ] || [ -L "$rf" ]; then echo "RESULT: FAIL (results-file-exists: $rf)"; exit 1; fi
-  exec 3>&1 4>&2
-  exec > >(exec 3>&- 4>&-; exec tee -a -- "$rf") 2>&1
+  exec > >(exec tee -a -- "$rf") 2>&1
   HT_TEE=$!
   echo "results: $o"
   echo "test: $HT_NAME  script: $HT_SELF  sha256: $(sha256sum < "$HT_SELF" | cut -c1-64)"
@@ -103,7 +102,7 @@ ht_end() {
     fi
   fi
   if [ "$bad" = 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL (${failed# })"; fi
-  exec 1>&3 2>&4 3>&- 4>&-
+  exec >&- 2>&-              # tee then ends; wait until it has written everything
   wait "$HT_TEE" 2>/dev/null
   [ "$bad" = 0 ] && exit 0
   exit 1
