@@ -97,7 +97,8 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
 - **Needs:** git, tar, tee with `-p`, find with `-printf`, sort, head, tr, wc; claude-box-review: first
   `claude-box-review fetch claude-box box/base-only` (it must be at fb36913e80b89dc3e283d760459f11b7541b7e34).
 - **Re-run when:** before every merge of setup/start changes (update the expected values first)
-- **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes). Each suite runs in an extracted copy in
+- **Run:** `bash $R/devtools/host-tests/t/T7.sh` (several minutes). Close other terminals and programs while T7
+  runs; run no other test at the same time. Each suite runs in an extracted copy in
   `/tmp/ht-T7.XXXXXX` with its own HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and
   TMPDIR inside that folder, so its writes land there by design (no `.gitconfig` is needed there: the suites
   passed that way in the sandbox).
@@ -112,13 +113,18 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   `FAIL find-<place>-<before|after>`: find failed (its errors: `find-errors.txt`; e.g. a folder in ~ you
   cannot read, or a find without `-printf`). `FAIL listing-empty-…`: the ~ listing has no line.
 - **What the writes-outside check covers, and what not:** a before/after listing (files: type, size, mtime,
-  name; folders: type, mtime, name; `before-*.txt`, `after-*.txt` in the results folder) of ~ (depth 2,
-  without this results folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1, without the
-  scratch). Not seen: a change deeper than that depth that adds, removes or renames nothing at the listed
-  depth – e.g. a file at ~/a/b/c edited in place. Desktop noise is noted, not failed: changes under ~/.cache,
-  ~/.config, ~/.local, ~/.mozilla, ~/.var or in $XDG_RUNTIME_DIR (/run/user/<uid>), and a folder whose only
-  change is its mtime, give `note: changed outside (likely desktop): …` lines in `outside-notes.txt`. So a
-  suite writing there is not caught either. Anything else new, removed or changed = FAIL writes-outside.
+  owner uid, name; folders: type, mtime, owner uid, name; `before-*.txt`, `after-*.txt` in the results folder)
+  of ~ (depth 2, without this results folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1,
+  without the scratch). Not seen: a change deeper than that depth that adds, removes or renames nothing at the
+  listed depth – e.g. a file at ~/a/b/c edited in place. Desktop noise is noted, not failed (`note: changed
+  outside …` lines in `outside-notes.txt`): changes under ~/.cache, ~/.config, ~/.local, ~/.mozilla, ~/.var,
+  ~/snap or in $XDG_RUNTIME_DIR (/run/user/<uid>); changes of the ~ depth-1 names ~/.*_history (e.g.
+  ~/.bash_history when another terminal closes), ~/.lesshst, ~/.viminfo, ~/.xsession-errors*, ~/.Xauthority,
+  ~/.ICEauthority; a folder whose only change is its mtime; and in /tmp, /var/tmp, /dev/shm a new, removed or
+  changed entry owned by another uid than yours (`note: changed outside (owner uid <n>, not yours <uid>)`:
+  the suites run as you, so they cannot make it). So a suite writing to any of these is not caught either.
+  Anything else new, removed or changed – in /tmp, /var/tmp, /dev/shm anything owned by you – = FAIL
+  writes-outside (e.g. a browser of yours that adds files in /tmp or /dev/shm during the run: close it).
 - **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite, the listings,
   `find-errors.txt`, `outside-notes.txt` / `outside-changes.txt` if any); on FAIL also `/tmp/ht-T7.XXXXXX`
   (an extracted copy of fb36913 and one HOME and TMPDIR per suite).

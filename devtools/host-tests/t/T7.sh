@@ -9,6 +9,8 @@ want=fb36913e80b89dc3e283d760459f11b7541b7e34
 need_cmd tar tee find sort head tr wc
 tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 || need_add 'tee-p(tee -p as in claude-box-setup)'
 ht_tree
+me=$(id -u 2>/dev/null) || me=      # your uid: the suites run as you (owner check in /tmp /var/tmp /dev/shm)
+[[ $me =~ ^[0-9]+$ ]] || need_add 'id-u(your-uid)'
 if [ -n "$HT_TREE" ]; then
   rev=$(ht_git rev-parse --verify -q 'box/box/base-only^{commit}') || rev=
   [ "$rev" = "$want" ] || need_add "box/base-only-at-$want(found:${rev:-none};first:claude-box-review-fetch-claude-box-box/base-only)"
@@ -20,15 +22,17 @@ echo "rev: $rev"
 # XDG_CACHE_HOME, XDG_DATA_HOME, XDG_STATE_HOME and TMPDIR there: their writes land in the scratch by design.
 # Writes outside: a before/after listing of the real places – $HOME (depth 2, without this run's results
 # folder), /tmp, /var/tmp, /dev/shm and $XDG_RUNTIME_DIR (depth 1, without this run's scratch); a file
-# line has type, size, mtime, name, a folder line type, mtime, name. A change under ~/.cache ~/.config
-# ~/.local ~/.mozilla ~/.var or in $XDG_RUNTIME_DIR, or only a changed mtime of a folder, is a
-# "note: changed outside (likely desktop)" line (outside-notes.txt); any other new, removed or changed
-# entry = FAIL writes-outside. Not seen: changes deeper than the listed depth that add, remove or rename
-# nothing at the listed depth (e.g. a file edited in place at ~/a/b/c).
+# line has type, size, mtime, owner uid, name, a folder line type, -, mtime, owner uid, name. A
+# "note: changed outside (likely desktop)" line (outside-notes.txt) is: a change under ~/.cache ~/.config
+# ~/.local ~/.mozilla ~/.var ~/snap or in $XDG_RUNTIME_DIR; a change of the ~ depth-1 names ~/.*_history
+# ~/.lesshst ~/.viminfo ~/.xsession-errors* ~/.Xauthority ~/.ICEauthority; only a changed mtime of a
+# folder; in /tmp /var/tmp /dev/shm an entry owned by another uid than yours (the suites run as you).
+# Any other new, removed or changed entry = FAIL writes-outside. Not seen: changes deeper than the listed
+# depth that add, remove or rename nothing at the listed depth (e.g. a file edited in place at ~/a/b/c).
 HT_TMPS="/tmp /var/tmp /dev/shm"
-# place list: "<label> <depth> <path>"; a missing place is reported and not listed
-places=("home 2 ${HOME:?}")
-for p in $HT_TMPS; do places+=("$(printf '%s' "${p#/}" | tr / -) 1 $p"); done
+# place list: "<label> <depth> <path>"; a missing place is reported and not listed; tmpl = the labels of HT_TMPS
+places=("home 2 ${HOME:?}") tmpl=' '
+for p in $HT_TMPS; do l=$(printf '%s' "${p#/}" | tr / -); places+=("$l 1 $p"); tmpl="$tmpl$l "; done
 [ -n "${XDG_RUNTIME_DIR:-}" ] && places+=("runtime 1 $XDG_RUNTIME_DIR")
 # snap PHASE – for each place: <results>/PHASE-<label>.txt; find's stderr appended to <results>/find-errors.txt;
 # a non-zero find status = FAIL find-<label>-PHASE
@@ -38,7 +42,7 @@ snap() {
     lab=${pl%% *}; dep=${pl#* }; pth=${dep#* }; dep=${dep%% *}
     if [ ! -d "$pth" ] || [ -L "$pth" ]; then echo "not listed ($1): $pth (not a folder)"; continue; fi
     find "$pth" -mindepth 1 -maxdepth "$dep" \( -path "${o:?}" -o -path "${s:?}" \) -prune -o \
-      \( -type d -printf 'd - %T@ %p\n' \) -o -printf '%y %s %T@ %p\n' 2>> "${o:?}/find-errors.txt" |
+      \( -type d -printf 'd - %T@ %U %p\n' \) -o -printf '%y %s %T@ %U %p\n' 2>> "${o:?}/find-errors.txt" |
       LC_ALL=C sort > "${o:?}/$1-$lab.txt"
     st=${PIPESTATUS[0]}
     if [ "$st" != 0 ]; then
@@ -49,30 +53,50 @@ snap() {
 }
 # desk LABEL PATH – 0 if PATH is a likely desktop place
 desk() {
+  local r
   [ "$1" = runtime ] && return 0
   case $2 in
     "$HOME"/.cache|"$HOME"/.cache/*|"$HOME"/.config|"$HOME"/.config/*|"$HOME"/.local|"$HOME"/.local/*) return 0 ;;
-    "$HOME"/.mozilla|"$HOME"/.mozilla/*|"$HOME"/.var|"$HOME"/.var/*) return 0 ;;
+    "$HOME"/.mozilla|"$HOME"/.mozilla/*|"$HOME"/.var|"$HOME"/.var/*|"$HOME"/snap|"$HOME"/snap/*) return 0 ;;
   esac
+  # ~ depth 1 only (shell histories, less, vim, the X session)
+  r=${2#"$HOME"/}
+  if [ "$r" != "$2" ] && [[ $r != */* ]]; then
+    case $r in .*_history|.lesshst|.viminfo|.xsession-errors*|.Xauthority|.ICEauthority) return 0 ;; esac
+  fi
   return 1
+}
+# other LABEL BEFORE AFTER – 0 if LABEL is one of HT_TMPS and every owner uid in BEFORE/AFTER ("<ty> <sz> <mt> <uid>")
+# is not yours: another user's program made it (the suites run as you)
+other() {
+  local v u n=0
+  case $tmpl in *" $1 "*) ;; *) return 1 ;; esac
+  for v in "$2" "$3"; do
+    [ -n "$v" ] || continue
+    u=${v##* }; n=$((n + 1))
+    [ "$u" != "$me" ] || return 1
+  done
+  [ "$n" -gt 0 ]
 }
 # one LABEL PATH KIND BEFORE AFTER – classify one difference (note or change); sets nb=1 on a change
 one() {
-  if [ "$3" = changed ] && [ "${4%% *}" = d ] && [ "${5%% *}" = d ]; then
+  if [ "$3" = changed ] && [ "${4%% *}" = d ] && [ "${5%% *}" = d ] && [ "${4##* }" = "${5##* }" ]; then
     echo "note: changed outside (likely desktop): folder mtime only: $2" >> "${o:?}/outside-notes.txt"
   elif desk "$1" "$2"; then
     echo "note: changed outside (likely desktop): $3: $2" >> "${o:?}/outside-notes.txt"
+  elif other "$1" "$4" "$5"; then
+    ou=${5:-$4}; echo "note: changed outside (owner uid ${ou##* }, not yours $me): $3: $2" >> "${o:?}/outside-notes.txt"
   else
     echo "changed outside: $3: $2 (before: ${4:-none}; after: ${5:-none})" >> "${o:?}/outside-changes.txt"; nb=1
   fi
 }
 # compare LABEL – before vs after of one place; returns 1 if a line went into outside-changes.txt
 compare() {
-  local lab=$1 ty sz mt p k nb=0
+  local lab=$1 ty sz mt u p k nb=0
   local -A B=() A=()
   [ -f "${o:?}/before-$lab.txt" ] && [ -f "${o:?}/after-$lab.txt" ] || return 0
-  while read -r ty sz mt p; do B[$p]="$ty $sz $mt"; done < "${o:?}/before-$lab.txt"
-  while read -r ty sz mt p; do A[$p]="$ty $sz $mt"; done < "${o:?}/after-$lab.txt"
+  while read -r ty sz mt u p; do B[$p]="$ty $sz $mt $u"; done < "${o:?}/before-$lab.txt"
+  while read -r ty sz mt u p; do A[$p]="$ty $sz $mt $u"; done < "${o:?}/after-$lab.txt"
   for k in "${!B[@]}"; do
     if [ -z "${A[$k]+x}" ]; then one "$lab" "$k" removed "${B[$k]}" ''
     elif [ "${A[$k]}" != "${B[$k]}" ]; then one "$lab" "$k" changed "${B[$k]}" "${A[$k]}"; fi
