@@ -763,8 +763,8 @@ Host-only behaviour (podman, real ACLs, sudo, udev, `/dev` nodes) is not covered
 ## Going back to main
 
 This branch (base-only) adds state that main's scripts handle as follows – read in the box against
-main 8345406 (`git diff 76dbdac 8345406` changes only start's exit-code and terminal handling,
-none of the points below); not host-tested. If main's `claude-box-setup` or `claude-box-start`
+main 8345406 (`git diff 76dbdac 8345406` changes only `claude-box-start`: exit-code hints, its
+EXIT trap, the terminal reset and `--init` – none of the points below); not host-tested. If main's `claude-box-setup` or `claude-box-start`
 change after 8345406, re-check each point against them before going back:
 
 - **Labels:** main's start checks only the `claude-box.pins` label. The `claude-box.base-inputs`
