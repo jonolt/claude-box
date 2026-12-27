@@ -516,7 +516,13 @@ Base builds (full and `--base-only` runs): before the proxy build, setup needs a
 claude's podman storage (the floor of step 7's per-project check) and aborts with a hint otherwise;
 a failing `podman info` in step 6 aborts with its own hint. If a proxy or base build aborts, the
 `:new` names are untagged and leftover build containers on the pinned Debian base are removed (as
-after a plugin build); `--base-only`'s step 7 removes such leftovers too (no image is removed). An
+after a plugin build); `--base-only`'s step 7 removes such leftovers too (no image is removed).
+The proxy or base image that was already built in that run is **not** removed: once `:new` is
+untagged it stays as an untagged (`<none>`) image and holds disk space until you remove it (G6
+S-sonnet.7, not automated – a cached rebuild can give `:new` the ID of the image in use, which must
+not be removed by ID): list with `sudo -u claude podman images --filter dangling=true` (filter from
+memory, NOT host-measured) and remove
+one with `sudo -u claude podman rmi <ID>` (without `--force`; podman refuses an image in use). An
 existing but empty, truncated or unreadable `/etc/claude-box/build-manifest` aborts as "cannot
 read" (restore it, or move it aside on purpose to start a new trust-on-first-use record).
 The sys/bodies images are removed only when the record names them: a record written by an older

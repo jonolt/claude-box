@@ -2870,7 +2870,9 @@ else   # (not indented: the base build below is unchanged)
 # reader (store_avail); a full disk would otherwise fail inside 'podman build' with its own message.
 space_check "the proxy and base image builds" "$SPACE_MIN"
 # From here until the go-live, an abort untags the :new names and removes leftover build
-# containers (on_exit, as for a plugin build in step 7; G6 S-sonnet.3): no stale :new stays behind
+# containers (on_exit, as for a plugin build in step 7; G6 S-sonnet.3): no stale :new stays behind.
+# The images already built are NOT removed (G6 S-sonnet.7, documented in the README): a cached
+# rebuild can give :new the ID of the live proxy/base image, and removing that by ID would take it.
 building_tags=("$PROXY_IMAGE:new" "$IMAGE:new")
 # Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
 # Bump the Alpine pin regularly (PINS at the top) – tinyproxy is the only part processing foreign
