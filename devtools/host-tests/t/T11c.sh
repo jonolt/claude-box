@@ -3,9 +3,9 @@
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh start           makes the results folder, records the existing run logs
 #   (in a SECOND terminal: sudo claude-box-setup --base-only, close that window while it builds)
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh check <folder>  checks the log of THAT run and the images
-# check may run again on the same folder only after an attempt that gave no result (interrupted: no RESULT line and
-# no result FAIL line; INVALID; a harness FAIL, see check_harness): each attempt writes into its own NEW subfolder <folder>/check-<n>
-# (mkdir, never overwritten); start's files are only read. After a PASS or a result FAIL check refuses.
+# check may run again on the same folder only after an attempt that gave no result (no complete result FAIL line,
+# whatever follows it, and no RESULT line that is a result: interrupted, INVALID, a harness FAIL, see check_harness):
+# each attempt writes into its own NEW subfolder <folder>/check-<n> (mkdir, never overwritten); start's files are only read. After a PASS or a result FAIL check refuses.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
@@ -29,27 +29,37 @@ procs_seen() {
 #   abort-<rc>-hangup-not-seen run-not-cut-off-ended-done last-line-not-an-end-line new-images-left,
 #   and ANY other reason not in the harness list (unknown = result).
 check_harness=' list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end '
-# earlier_result FOLDER – prints "check-<n> FAILed (<reasons>)" / "check-<n> PASSed" for the first earlier attempt
-# with a result: its result.txt ends with a full RESULT line that is a result (PASS, or FAIL with a result reason);
-# or it has no RESULT line at all (cut off) but a complete line "FAIL <reason>" with a result reason (the result
-# was found before the cut; HT-F3 D, S-opus.18). Else nothing: no RESULT line and no result FAIL line, INVALID,
-# a malformed last line, or a FAIL with only harness/needs reasons.
+# earlier_result FOLDER – prints "check-<n> FAILed (<reasons>…)" / "check-<n> PASSed" for the first earlier attempt
+# with a result. First, for every check-<k> and whatever follows (INVALID, a torn or no RESULT line; D-234): a
+# complete line "FAIL <reason>" with a result reason is the result of that attempt (read skips an unfinished last
+# line; fail() is the only writer of such lines, lib.sh). Only then the RESULT line: result.txt ends with a full
+# RESULT line that is a result (PASS, or FAIL with a result reason). Else nothing: no result FAIL line and no such
+# RESULT line (cut off, INVALID, a malformed last line, or a FAIL with only harness/needs reasons).
 earlier_result() {
   local k=1 rf last r x res rs l
   while [ "$k" -le 99 ]; do
     rf=${1:?}/check-$k/result.txt
-    if [ -f "$rf" ] && [ ! -L "$rf" ] && ! grep -q '^RESULT:' -- "$rf" 2>/dev/null; then
-      # no RESULT line: the "FAIL <reason>" lines of fail() (read skips an unfinished last line)
+    if [ -f "$rf" ] && [ ! -L "$rf" ]; then
+      # the "FAIL <reason>" lines of fail(), unconditionally first (HT-F4 A, Franks NEW-F3.1, D-F1.new4)
       res=
-      while IFS= read -r l; do
-        [[ $l =~ ^FAIL\ ([^[:space:]]+)$ ]] || continue
-        x=${BASH_REMATCH[1]}
-        case $check_harness in *" $x "*) ;; *) res="$res $x" ;; esac
-      done < "$rf"
-      [ -z "$res" ] || { echo "check-$k FAILed (${res# }; no RESULT line: cut off after it)"; return 0; }
-    # ends with a newline (no wc: $(…) strips one newline, so an empty last byte = a newline; HT-F3 A)
-    elif [ -f "$rf" ] && [ ! -L "$rf" ] && [ -s "$rf" ] && [ -z "$(tail -c 1 -- "$rf")" ]; then
-      last=$(tail -n 1 -- "$rf")
+      { while IFS= read -r l; do
+          [[ $l =~ ^FAIL\ ([^[:space:]]+)$ ]] || continue
+          x=${BASH_REMATCH[1]}
+          case $check_harness in *" $x "*) ;; *) res="$res $x" ;; esac
+        done; } < "$rf" 2>/dev/null
+      # ends with a newline (no wc: $(…) strips one newline, so an empty last byte = a newline; HT-F3 A)
+      last=
+      if [ -s "$rf" ] && [ -z "$(tail -c 1 -- "$rf")" ]; then last=$(tail -n 1 -- "$rf"); fi
+      if [ -n "$res" ]; then
+        if [[ $last =~ ^RESULT:\ FAIL\ \((.*)\)$ ]] && [[ ${BASH_REMATCH[1]} != needs:* ]]; then
+          echo "check-$k FAILed (${BASH_REMATCH[1]})"
+        elif ! grep -q '^RESULT:' -- "$rf" 2>/dev/null; then
+          echo "check-$k FAILed (${res# }; no RESULT line: cut off after it)"
+        else
+          echo "check-$k FAILed (${res# }; no complete RESULT line at the end: INVALID or cut off after it)"
+        fi
+        return 0
+      fi
       if [ "$last" = "RESULT: PASS" ]; then echo "check-$k PASSed"; return 0; fi
       if [[ $last =~ ^RESULT:\ FAIL\ \((.*)\)$ ]]; then
         r=${BASH_REMATCH[1]}; res=

@@ -257,18 +257,20 @@ their sha256), user claude, sudo.
   (a passed start's last line says so: `do NOT switch the reviewed copy until 'check' has run`; a failed start
   says `start FAILed: no check can follow it; … run start again` and the normal switch-back line): check refuses (`needs:
   same-HEAD-as-start`, `same-T11c.sh-as-start`) when HEAD or T11c.sh differ from start.txt. Running check again
-  on the same folder is fine only after an attempt that gave no result: Ctrl-C or a closed terminal (no RESULT
-  line, and no `FAIL <reason>` line with a result reason before the cut), `INVALID: …`, or a FAIL whose reasons are all harness reasons (`list-logs`, `read-log`, `podman-query`,
-  `podman-no-images`, `tree-changed`, `tree-switched`, `git-status-end`; needs). Each attempt writes into its own
+  on the same folder is fine only after an attempt that gave no result: Ctrl-C or a closed terminal, or
+  `INVALID: …`, each only if the attempt holds no complete `FAIL <reason>` line with a result reason; or a FAIL
+  whose reasons are all harness reasons (`list-logs`, `read-log`, `podman-query`, `podman-no-images`,
+  `tree-changed`, `tree-switched`, `git-status-end`; needs). Each attempt writes into its own
   new subfolder `<folder>/check-1`, `check-2`, …; start's files are only read. After a `RESULT: PASS` or a FAIL
   with any other reason (a result of the cut-off run: `setup-still-running-after-300s`, `no-new-run-log`,
   `more-than-one-new-run-log`, `first-line-not-this-run`, `abort-<rc>-hangup-not-seen`,
   `run-not-cut-off-ended-done`, `last-line-not-an-end-line`, `new-images-left`, or a reason not listed here)
   check refuses: `check-<n> FAILed (<reason>): that is the result of this run; run start again for a new run`
-  (`needs: no-earlier-result(…)`), so a re-check cannot turn a real FAIL into a PASS. The same holds for an
-  attempt cut off before its RESULT line (no RESULT line at all) that had already printed a `FAIL <reason>` line
-  with a result reason (e.g. `FAIL setup-still-running-after-300s`, then Ctrl-C): `check-<n> FAILed (<reason>;
-  no RESULT line: cut off after it)`.
+  (`needs: no-earlier-result(…)`), so a re-check cannot turn a real FAIL into a PASS. The same holds for any
+  attempt that had printed a complete `FAIL <reason>` line with a result reason, whatever follows it (D-234):
+  cut off before its RESULT line (e.g. `FAIL setup-still-running-after-300s`, then Ctrl-C): `check-<n> FAILed
+  (<reason>; no RESULT line: cut off after it)`; a RESULT line cut off or followed by `INVALID: …`:
+  `check-<n> FAILed (<reason>; no complete RESULT line at the end: INVALID or cut off after it)`.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
