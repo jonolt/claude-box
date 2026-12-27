@@ -20,7 +20,18 @@ echo "claude uid: $cu"
 
 echo "=== tools (yours, then root's: sudo asks for your password here if it has no cached timestamp)"
 echo "user PATH: mv=$(command -v mv) install=$(command -v install) sha256sum=$(command -v sha256sum)"
-sudo sh -c 'for c in sha256sum mv install mktemp stat chown chmod head timeout tee; do echo "root $c: $(command -v $c) $($c --version 2>&1 | head -1)"; done' || fail root-tools
+# As root (HT-F6): sudo runs the absolute /bin/sh; the names are only LOOKED UP with sudo's own PATH (`command -v`, a
+# builtin: nothing is run from it), then the fixed PATH of ht_sudo/setup is set before the first tool runs. A name that
+# sudo's PATH finds elsewhere gets a NOTE: a bare-name `sudo <tool>` (as in start's printed lines) would run that file.
+# shellcheck disable=SC2016  # expanded by root's sh
+sudo -- /bin/sh -c 'sp=$PATH; PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+echo "root PATH under sudo: $sp"
+echo "root runs the tools below with PATH=$PATH (ht_sudo)"
+for c in sha256sum mv install mktemp stat chown chmod head timeout tee cat; do
+  a=$(PATH=$sp; command -v "$c"); b=$(command -v "$c")
+  echo "root $c: ${b:-not found} $("$c" --version 2>&1 | head -1)"
+  [ "$a" = "$b" ] || echo "NOTE root $c: sudo'"'"'s own PATH finds ${a:-nothing} (a bare-name sudo $c would run that)"
+done' sh || fail root-tools
 sudo -l 2>&1 | grep -i -e nopasswd -e timestamp || echo "sudo -l: no NOPASSWD/timestamp lines"
 
 echo "=== filesystems"
