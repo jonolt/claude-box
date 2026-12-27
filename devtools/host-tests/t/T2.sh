@@ -124,6 +124,6 @@ if [ -f "${o:?}/t2-run.txt" ]; then
   echo "--- FAIL/WARN/left-for-you lines of t2-run.txt:"
   grep -a -e '^FAIL ' -e '^WARN' -e '^left for you' -e '^NOT REMOVED' -e '^LEFT' -- "${o:?}/t2-run.txt" | tr -d '\r'
 fi
-[ "$st" = PASS ] || fail "test-part(${st:-no-status})"
+[ "$st" = PASS ] || fail test-part
 [ "$rc" = 0 ] || fail "script-rc-$rc"
 ht_end
