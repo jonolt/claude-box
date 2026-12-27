@@ -54,10 +54,10 @@ if [ "${1:-}" = --inner ]; then
     echo "=== mv -T onto a directory and onto a symlink"
     sudo mkdir -m 755 -- "${R:?}/d" && sudo ln -s d "${R:?}/lnk" || fail make-d-lnk
     t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-dir-case
-    sudo mv -f -T -- "$t" "${R:?}/d"
+    [ -n "$t" ] && sudo mv -f -T -- "$t" "${R:?}/d"
     r=$?; echo "mvT-onto-dir rc=$r (want non-zero)"; [ "$r" != 0 ] || fail mvT-onto-dir
     t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-lnk-case
-    sudo mv -f -T -- "$t" "${R:?}/lnk"
+    [ -n "$t" ] && sudo mv -f -T -- "$t" "${R:?}/lnk"
     r=$?; echo "mvT-onto-symlink rc=$r"
     sudo ls -ld -- "${R:?}/lnk"
     if [ "$r" = 0 ]; then
@@ -68,7 +68,7 @@ if [ "${1:-}" = --inner ]; then
 
     echo "=== mv -T across filesystems (/root -> /dev/shm, tmpfs)"
     t=; t=$(sudo mktemp "${R:?}/t.XXXXXX") || fail mktemp-cross-fs
-    sudo mv -f -T -- "$t" "${S:?}/x"
+    [ -n "$t" ] && sudo mv -f -T -- "$t" "${S:?}/x"
     r=$?; echo "mvT-cross-fs rc=$r (want 0)"; [ "$r" = 0 ] || fail mvT-cross-fs
     sudo ls -l -- "${S:?}/x"
 

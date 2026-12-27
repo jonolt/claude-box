@@ -1,8 +1,8 @@
 # Parse fixtures – never run these
 
 The three `*.parse-only` files are start's printed recovery lines (claude-box-start on box/base-only 0797b11;
-unchanged at fb36913, which changed only tests/) with one host's paths filled in. They exist only for T8 of
-../HOST-TESTS.md, which PARSES them (`bash -n`, `zsh -n`, `fish -n`). Running one would act on /etc/claude-box
+unchanged at fb36913, which changed only tests/) with one host's paths filled in. They exist only for T8
+(../t/T8.sh, described in ../HOST-TESTS.md), which PARSES them (`bash -n`, `zsh -n`, `fish -n`). Running one would act on /etc/claude-box
 or delete files in /root as root. The `.parse-only` name (not `.sh`) is the in-file-name marker; the content is
 kept byte-identical to start's text, so no marker line is added inside.
 

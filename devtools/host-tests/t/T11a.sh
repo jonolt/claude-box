@@ -10,8 +10,10 @@ u=$(id -u claude 2>/dev/null) || { u=; need_add user-claude; }
 ht_tree
 ht_begin T11a
 
-sha256sum -- "$(command -v claude-box-setup)" "$(command -v claude-box-start)"
-sudo claude-box-setup
+# the setup that is hashed is the one sudo runs (its full path, not sudo's own PATH lookup)
+sp=$(command -v claude-box-setup); stp=$(command -v claude-box-start)
+sha256sum -- "${sp:?}" "${stp:?}"
+sudo -- "${sp:?}"
 r=$?; echo "setup rc=$r"; [ "$r" = 0 ] || fail setup
 # as claude: every claude-box image carries the same 64-hex base-inputs label
 ( cd / && sudo -u claude env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" bash -s <<'CLAUDE'
