@@ -255,15 +255,16 @@ their sha256), user claude, sudo.
   usb-serial and the serial rule into a new `/root/ht-T11.XXXXXX` and checks the hashes, writes root's own
   RESTORE.txt there (the restore commands) and `sync`s, then runs the re-enable command once as a dry check:
   it must end with rc 0 and leave all three files equal to their backups (else `FAIL re-enable-dry-check` or
-  `FAIL dry-check-<file>-differs`, nothing broken, backup kept). Then T11b – as you – copies root's RESTORE.txt
-  into `<folder>/RESTORE.txt` (root never writes into a folder you own). Root part 2: breaks usb-dfu, runs
+  `FAIL dry-check-<file>-differs`, nothing broken, backup kept). Root prints each RESTORE.txt line as `RESTORE.txt+
+  …`; T11b – as you – writes them into `<folder>/RESTORE.txt` (a new file, opened once) and syncs it before part 2
+  (root never writes into a folder you own). Root part 2: breaks usb-dfu, runs
   `--usb-serial off`, restores usb-dfu and compares the hash, re-enables the serial port(s) (`<that path>
   --usb-serial <each entry>`) and compares usb-serial, the rule and usb-dfu with the backups. A hangup (closed
   terminal), Ctrl-C or TERM restores usb-dfu at once and notes it in root's RESTORE.txt (and in yours while T11b
   still runs).
 - **Expect:** `setup: /…/claude-box-setup sha256 …`, the serial entries, `backup sha256: …`, `serial backup sha256:
   …`, `serial rule backup sha256: …`, `synced: …`, `RESTORE COMMAND …`, `RESTORE SERIAL FILE: …`, `RESTORE SERIAL
-  RULE: …`, `dry check rc=0`, `dry check: rc 0, … equal to their backups`, `INNER-END`, `RESTORE.txt: …`, setup's 6b
+  RULE: …`, `dry check rc=0`, `dry check: rc 0, … equal to their backups`, `INNER-END`, `RESTORE.txt: … synced …`, setup's 6b
   and 6c lines, `setup rc=0`, `restored sha256:` = backup, `re-enable rc=0`, `serial file equal to the backup`,
   `serial rule equal to the backup`, `usb-dfu equal to the backup`, `RESTORE.txt+ restored at the end …`,
   `removed (root): /root/ht-T11.…`, `INNER-END`, `RESULT: PASS`.

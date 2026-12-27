@@ -5,8 +5,8 @@
 # usb-dfu compared again after the re-enable).
 # Run: bash <reviewed copy>/devtools/host-tests/t/T11b.sh
 # Two root parts (HT-F5 B3): (1) checks, backups and root's own RESTORE.txt in a new /root/ht-T11.XXXXXX, and a dry
-# check of the re-enable – nothing broken; then THIS script (as you) copies root's RESTORE.txt into the results
-# folder; (2) break, revoke, restore, re-enable, compare. Root never opens a path in a folder you own.
+# check of the re-enable – nothing broken; (2) break, revoke, restore, re-enable, compare. Root never opens a path in a
+# folder you own: THIS script (as you) writes <results>/RESTORE.txt from root's "RESTORE.txt+ …" output lines.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
@@ -46,8 +46,12 @@ ht_begin T11b
 echo "setup (resolved as root, step-0 rule checked, hashed as root): ${sw#ok }"
 echo "setup: $sp sha256 $ssh   (both root runs use this real path; RESULTS.md: T11b's tested subject)"
 
-echo "=== root part 1: checks, backups, root's RESTORE.txt, dry check of the re-enable (nothing is broken yet; its output follows when it ends)"
-p1=$(sudo /bin/bash -s -- "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT1' 2>&1
+# RESTORE.txt in the results folder: created by you (this script), new (noclobber), opened ONCE on fd 7; ht_inner
+# appends root's "RESTORE.txt+ …" lines through that fd (HT-F5 B3). Root keeps its own copy in its backup folder.
+if { set -C; exec 7>"${o:?}/RESTORE.txt"; } 2>/dev/null; then set +C; else set +C; fail restore-note-create; fi
+if [ "$bad" = 0 ]; then
+echo "=== root part 1: checks, backups, root's RESTORE.txt, dry check of the re-enable (nothing is broken yet)"
+sudo /bin/bash -s -- "$sp" "$ssh" "$HT_SETUP_WALK" "$sw" <<'ROOT1' 2>&1 | ht_inner 7; ht_inner_end "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" "root-part-1(see FAIL lines)"
 {                                           # one group, stdin /dev/null: no child can read this script (ht_inner, lib.sh)
 # NOTE: this here-doc is root's script; every line below runs as root. It writes only in its own new /root folder.
 ie() { echo INNER-END; exit "$1"; }
@@ -94,14 +98,16 @@ printf '%s\n' "${ents[@]}" > "${B:?}/entries" || { echo "FAIL backup-entries (no
 restore_cmd="sudo cp -p -- '$B/usb-dfu' '$f' && sudo sha256sum -- '$f'   # want $hb"
 restore_s_cmd="sudo cp -p -- '$B/usb-serial' '$sf' && sudo sha256sum -- '$sf'   # want $hs (the udev rule: run the re-enable command)"
 restore_r_cmd="sudo cp -p -- '$B/serial.rules' '$rf' && sudo sha256sum -- '$rf'   # want $hrb (then the re-enable command reloads udev)"
-# root's own RESTORE.txt, in its own folder (new file): the caller copies it into the results folder
-if ! ( set -C; printf '%s\n' "backup of $f: $B/usb-dfu (sha256 $hb)" "restore: $restore_cmd" \
-         "backup of $sf: $B/usb-serial (sha256 $hs)" "restore serial file: $restore_s_cmd" \
-         "backup of $rf: $B/serial.rules (sha256 $hrb)" "restore serial rule: $restore_r_cmd" \
-         "re-enable serial (T11b runs it at the end): $re" \
-         "root's own copy of this file (with any signal line): sudo cat -- '$B/RESTORE.txt'" > "${B:?}/RESTORE.txt" ); then
+# root's own RESTORE.txt, in its own folder (new file); the same lines go to the caller as "RESTORE.txt+ …"
+rl=("backup of $f: $B/usb-dfu (sha256 $hb)" "restore: $restore_cmd" \
+    "backup of $sf: $B/usb-serial (sha256 $hs)" "restore serial file: $restore_s_cmd" \
+    "backup of $rf: $B/serial.rules (sha256 $hrb)" "restore serial rule: $restore_r_cmd" \
+    "re-enable serial (T11b runs it at the end): $re" \
+    "root's own copy of this file (with any signal line): sudo cat -- '$B/RESTORE.txt'")
+if ! ( set -C; printf '%s\n' "${rl[@]}" > "${B:?}/RESTORE.txt" ); then
   echo "FAIL restore-note (nothing changed; left for you: $B)"; ie 1
 fi
+printf 'RESTORE.txt+ %s\n' "${rl[@]}"
 # ASSUMPTION: sync FILE… (GNU coreutils 8.24+; uutils not checked) – else a plain sync
 { sync -- "${B:?}/usb-dfu" "${B:?}/usb-serial" "${B:?}/serial.rules" "${B:?}/RESTORE.txt" 2>/dev/null || sync; } ||
   { echo "FAIL sync (nothing changed; left for you: $B)"; ie 1; }
@@ -134,30 +140,28 @@ if [ "$db" != 0 ]; then
   echo "  restore usb-serial:  $restore_s_cmd"
   echo "  restore serial rule: $restore_r_cmd"
   printf '%s\n' "dry check: bad result, nothing broken by T11b, backup kept: $B" >> "${B:?}/RESTORE.txt"
+  echo "RESTORE.txt+ dry check: bad result, nothing broken by T11b, backup kept: $B"
   ie 1
 fi
 echo "dry check: rc 0, usb-dfu, usb-serial and the serial rule equal to their backups"
-echo "BACKUP: $B"
 ie 0
 } </dev/null
 ROOT1
-); r1=$?
-printf '%s\n' "$p1" | ht_inner; ht_inner_end "$r1" "${PIPESTATUS[1]}" "root-part-1(see FAIL lines)"
-B=$(printf '%s\n' "$p1" | sed -n 's#^BACKUP: \(/root/ht-T11\.[A-Za-z0-9]\{6\}\)$#\1#p' | tail -n 1)
-
-# RESTORE.txt in the results folder: written by you, from root's copy, BEFORE the break (a new file; HT-F5 B3).
-# Root's later lines ("RESTORE.txt+ …" in its output) are appended by ht_inner through fd 7, opened once.
-if [ "$bad" = 0 ] && [ -n "$B" ]; then
-  if ( set -C; sudo /bin/cat -- "$B/RESTORE.txt" </dev/null > "${o:?}/RESTORE.txt" ) && [ -s "${o:?}/RESTORE.txt" ] &&
-     { exec 7>>"${o:?}/RESTORE.txt"; } 2>/dev/null && { sync -- "${o:?}/RESTORE.txt" 2>/dev/null || sync; }; then
-    echo "RESTORE.txt: $o/RESTORE.txt (copied from root's $B/RESTORE.txt, synced)"
+fi
+# the backup folder, from RESTORE.txt line 1 as root wrote it ("backup of …usb-dfu: /root/ht-T11.XXXXXX/usb-dfu (sha256 …)",
+# the form Send --interrupted reads); RESTORE.txt is synced BEFORE part 2 breaks anything
+B=
+if [ "$bad" = 0 ]; then
+  l1=$(head -n 1 -- "${o:?}/RESTORE.txt" 2>/dev/null)
+  case $l1 in "backup of "*": /root/ht-T11."??????"/usb-dfu (sha256 "*) B=${l1#*: }; B=${B%%/usb-dfu (sha256 *} ;; esac
+  case $B in /root/ht-T11.??????) ;; *) B= ;; esac
+  if [ -n "$B" ] && { sync -- "${o:?}/RESTORE.txt" 2>/dev/null || sync; }; then
+    echo "RESTORE.txt: $o/RESTORE.txt (root's lines, synced; root's own copy: $B/RESTORE.txt)"
   else
     fail restore-note
-    echo "nothing broken; left for you: $B (backups; remove when done: sudo rm -rf -- '$B')"
+    echo "nothing broken; RESTORE.txt has no backup line or could not be synced${B:+; left for you: $B (sudo rm -rf -- '$B')}"
     B=
   fi
-elif [ "$bad" = 0 ]; then
-  fail "root-part-1(no-BACKUP-line)"
 fi
 
 if [ "$bad" = 0 ] && [ -n "$B" ]; then
