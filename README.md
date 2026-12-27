@@ -555,7 +555,7 @@ again (this applies to hello v2 and v3 too; v3's smoke works in its own `mktemp 
 - a project **mapped** in `project-plugins` but without a verified entry in `project-images` (not
   built yet, or no build of it has passed yet – a failed **re**build keeps the entry of the last
   verified image, which start then uses only under the conditions below: the same mapping line,
-  the same plugin files (sha256) and the base image's pins) does **not** start – no silent fallback to the base image. Build it
+  the same plugin files (sha256) and the base image's `pins` and `base-inputs` labels) does **not** start – no silent fallback to the base image. Build it
   (`sudo claude-box-setup --plugins-only`) or remove its line to use the base image;
 - a project with an entry in `project-images` but no line in `project-plugins` (unmapped by hand,
   setup not re-run) does not start either – run `sudo claude-box-setup --plugins-only`, which drops

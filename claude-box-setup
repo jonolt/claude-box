@@ -2860,8 +2860,38 @@ tmp=$(mktemp "$CONF/.build-manifest.XXXXXX")   # the EXIT trap removes it on an 
 } > "$tmp"
 chmod 644 "$tmp"
 # --base-only (step 7): the base image's ID before the go-live – a different ID after it means the
-# pins-equal plugin images keep the previous base's files (empty: no base image yet, or unreadable)
+# plugin images with equal labels (pins and base-inputs: this base's input files) keep the previous
+# base's other layers (packages) (empty: no base image yet, or unreadable)
 base_prev_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_prev_id=""
+# golive_label_warning – before the base go-live (G6 D-opus.2, D-sonnet.1): start (T7b) refuses a
+# project's plugin image whose pins or base-inputs label differs from the LIVE base image's, so from
+# the go-live below until those images are rebuilt, these projects do not start (fail closed, B1).
+# Compared with this run's labels (pins_str, base_inputs: the new base carries them). Read-only and
+# never aborts: a missing or bad $PROJECT_IMAGES says nothing here (step 7 / base_only_step7 report
+# it); the entry regex is read_project_images'.
+golive_label_warning() {
+  local line p ppins pbi
+  local -a stale=()
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]] || continue
+    p=${BASH_REMATCH[1]}
+    ppins=$(image_pins "${BASH_REMATCH[2]}") || ppins=""
+    pbi=$(image_base_inputs "${BASH_REMATCH[2]}") || pbi=""
+    [[ $ppins == "$pins_str" && $pbi == "$base_inputs" ]] || stale+=("$p")
+  done < "$PROJECT_IMAGES"
+  (( ${#stale[@]} )) || return 0
+  echo "7 ! upgrade window: the new base image's labels (pins, base-inputs) differ from the plugin images of ${#stale[@]} project(s):"
+  echo "    ${stale[*]}"
+  if (( base_only )); then
+    echo "    from the go-live now on they are refused by start until sudo claude-box-setup --plugins-only"
+  else
+    echo "    from the go-live now on they are refused by start until step 7 rebuilds them (a failed rebuild keeps one refused)"
+  fi
+  return 0
+}
+golive_label_warning
 # Go live: the checked images get the names 'start' uses; :new is removed.
 as_claude podman tag "$PROXY_IMAGE:new" "$PROXY_IMAGE"
 as_claude podman tag "$IMAGE:new" "$IMAGE"
@@ -2878,7 +2908,7 @@ fi   # plugins_only
 # verified under the conditions of a session BEFORE 'start' may use it: only then is it written
 # into $PROJECT_IMAGES. A failure aborts setup (and removes that project's build tags); projects
 # not built yet keep their entry (their last verified image) – 'start' runs it only while the
-# image's pins label equals the base image's, its build record matches the mapping line and each
+# image's pins and base-inputs labels equal the base image's, its build record matches the mapping line and each
 # of its plugin files still passes root_policy with the sha256 recorded at that build
 # (claude-box-start: project_image_entry, plugin_image_use) – else start refuses the project.
 read_project_images() {
@@ -3375,7 +3405,7 @@ for proj in "${PROJECTS[@]}"; do
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
                                        "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})} only while its" \
-                                       "pins equal the base image's, its mapping line is unchanged and each of its plugin files is still" \
+                                       "pins and base-inputs labels equal the base image's, its mapping line is unchanged and each of its plugin files is still" \
                                        "the one it was built from (same sha256, root's, readable) – else start refuses it (a new plugin" \
                                        "version you installed for this rebuild stops the old image too)" \
                                        "setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped" \

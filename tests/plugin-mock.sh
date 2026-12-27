@@ -1850,6 +1850,17 @@ check "T7b (BO-7 item 2): pins and base inputs both differ -> the pins abort (ch
 piu "${P4[@]}" "INS_BBI=" "INS_PBI="
 check "T7b (BO-7 item 2): base image without the label -> the fix is a full setup run" "$PIE/out" eval \
   "aborted 'has no claude-box.base-inputs label' && has '$PIE/out' 'rebuild it: sudo claude-box-setup' && ! has '$PIE/out' 'plugins-only'"
+# BO-12 item 2 (G6 D-opus.2, D-sonnet.1, D-sonnet.5): every label refusal says "if setup is running,
+# wait" and names the version skew (install this version's setup first)
+for lc in "base pins|INS_BPINS=|INS_ID=$ID1|INS_PPINS=" "plugin pins|INS_BPINS=$PINS|INS_ID=$ID1|INS_PPINS=$PINS-old" \
+          "base base-inputs|INS_BPINS=$PINS|INS_ID=$ID1|INS_PPINS=$PINS|INS_BBI=" \
+          "plugin base-inputs|INS_BPINS=$PINS|INS_ID=$ID1|INS_PPINS=$PINS|INS_BBI=$BI|INS_PBI="; do
+  IFS='|' read -r -a la <<<"$lc"
+  piu "${la[@]:1}"
+  check "T7b (BO-12 item 2): label refusal (${la[0]}) -> 'if setup is running, wait' and the version-skew hint" "$PIE/out" eval \
+    "(( rc == 1 )) && grep -qxF '    If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry.' '$PIE/out' \
+     && grep -qxF \"    claude-box-start and claude-box-setup from different versions? install this version's claude-box-setup first, then run it\" '$PIE/out'"
+done
 piu "INS_BPINS=$PINS" "INS_ID=$ID2" "INS_PPINS=$PINS"
 check "T7b: another ID: the text does not claim a podman message" "$PIE/out" eval "aborted 'with another ID' && ! grep -qF 'message above' '$PIE/out'"
 piu "INS_BPINS=$PINS" "INS_ID=$ID1" "INS_PPINS=$PINS-old"

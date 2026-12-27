@@ -382,6 +382,38 @@ HELD=0 s6b "$TMP/b5" 2886:0046 2886:0045
 check "6b: no --usb session -> no warning" "$TMP/b5" eval "[[ \$rc == 0 ]] && hasnt '$TMP/b5' 'session is running' && grep -q '^probe ' '$TMP/udev.log'"
 check "6b: the mock's temp files stay below \$TMP (none left in the 6b conf folder)" - eval "[[ -z \$(find '$TMP/c6b' -name 'tmp.*') ]]"
 
+# ---- 4c. BO-12 item 2 (G6 D-opus.2, D-sonnet.1): before the base go-live, the plugin projects whose
+# image labels differ from the new base's are named (golive_label_warning, stubs for the label readers)
+extract "$SETUP" golive_label_warning >"$TMP/glw.sh"
+glw() {  # glw OUT BASE_ONLY – project-images: same (both labels equal), oldpins, nobi (no base-inputs label)
+  local out=$1
+  mkdir -p "$TMP/glw"
+  { printf 'same: %s\n' "$(printf 'a%.0s' {1..64})"; printf 'oldpins: %s\n' "$(printf 'b%.0s' {1..64})"
+    printf '# x\nnobi: %s\n' "$(printf 'c%.0s' {1..64})"; } >"$TMP/glw/pi"
+  [[ ${GLW_ALLSAME:-0} == 0 ]] || printf 'same: %s\n' "$(printf 'a%.0s' {1..64})" >"$TMP/glw/pi"
+  ( set -euo pipefail; source "$TMP/glw.sh"
+    PROJECT_IMAGES=$TMP/glw/pi pins_str=P base_inputs=B base_only=$2
+    root_policy() { return 0; }
+    image_pins() { case $1 in b*) echo OLD ;; *) echo P ;; esac; }
+    image_base_inputs() { case $1 in c*) echo "" ;; *) echo B ;; esac; }
+    golive_label_warning; echo "rc=$?" ) >"$out" 2>&1
+}
+glw "$TMP/g1" 0
+check "upgrade window (BO-12 item 2): full run -> '7 !' warning names the projects with other labels, 'until step 7 rebuilds them'" "$TMP/g1" eval \
+  "has '$TMP/g1' '7 ! upgrade window: the new base image' && grep -qxF '    oldpins nobi' '$TMP/g1' && has '$TMP/g1' 'refused by start until step 7 rebuilds them' && has '$TMP/g1' rc=0 && hasnt '$TMP/g1' 'same'"
+glw "$TMP/g2" 1
+check "upgrade window (BO-12 item 2): --base-only -> 'until sudo claude-box-setup --plugins-only'" "$TMP/g2" eval \
+  "grep -qxF '    oldpins nobi' '$TMP/g2' && has '$TMP/g2' 'refused by start until sudo claude-box-setup --plugins-only' && hasnt '$TMP/g2' 'step 7 rebuilds'"
+GLW_ALLSAME=1 glw "$TMP/g3" 0
+check "upgrade window (BO-12 item 2): all labels equal -> no warning" "$TMP/g3" eval "[[ \$(cat '$TMP/g3') == rc=0 ]]"
+l_glw=$(line "$SETUP" 'golive_label_warning'); l_tag=$(line "$SETUP" 'as_claude podman tag "$IMAGE:new" "$IMAGE"')
+l_bi=$(grep -n '^base_inputs=' "$SETUP" | head -1 | cut -d: -f1)
+check "upgrade window wiring (BO-12 item 2): the warning runs after base_inputs is set and before the base go-live" - eval \
+  "[[ -n \$l_glw && -n \$l_tag && -n \$l_bi ]] && (( l_bi < l_glw && l_glw < l_tag ))"
+check "texts (BO-12 item 2): no setup/README text promises a kept plugin image on its pins alone" - eval \
+  "! grep -qE \"only while the image's pins label equals|pins equal the base image's, its mapping|pins-equal plugin images\" '$SETUP' \
+   && ! grep -qF \"and the base image's pins) does\" '$HERE/../README.md'"
+
 # ---- 5. the run log (item 17): log_start/log_end/on_exit_all/log_prune with setup's own root_policy
 # Test-only: a PATH stub for stat maps the test user's uid to 0 ('%u'), a no-op chown; LOG_DIR is
 # set per case (the line 'LOG_DIR=…' of setup is not used).

@@ -445,10 +445,15 @@ project_image_entry() {
 # name, base image; README "T7b label rendering"): a missing label renders as "", not '<no value>'.
 plugin_image_use() {
   local proj=$1 base_pins piid ppins base_bi pbi
+  # added to every label refusal below (G6 D-opus.2, D-sonnet.1, D-sonnet.5): a running setup has the
+  # new base live before its step 7 rebuilt the plugin images; a start newer than the installed setup
+  # expects labels that setup does not write yet
+  local -a lwait=("If claude-box-setup is running right now (e.g. after you installed a new version): wait for it to end, then retry."
+                  "claude-box-start and claude-box-setup from different versions? install this version's claude-box-setup first, then run it")
   base_pins=$(as_claude podman image inspect -f '{{index .Labels "claude-box.pins"}}' "$image_id") \
     && [[ -n $base_pins && $base_pins != '<no value>' ]] \
     || abort "✗ ABORT: the base image $IMAGE has no claude-box.pins label, or podman cannot read it (message above, if any)" \
-             "nothing started – rebuild it: sudo claude-box-setup"
+             "nothing started – rebuild it: sudo claude-box-setup" "${lwait[@]}"
   piid=$(as_claude podman image inspect -f '{{.Id}}' "$proj_iid") \
     || abort "✗ ABORT: project '$proj': its plugin image ${proj_iid:0:12} (from $PROJECT_IMAGES) is missing or unreadable" \
              "(podman's message above) – nothing started (no fallback to the base image)" \
@@ -466,11 +471,11 @@ plugin_image_use() {
              "image: ${ppins@Q}" "base:  ${base_pins@Q}" \
              "nothing started – rebuild it: sudo claude-box-setup --plugins-only" \
              "if a setup run stopped at another mapped project, this one was not rebuilt – fix that project or" \
-             "remove its line in $PROJECT_PLUGINS first, then run setup again"
+             "remove its line in $PROJECT_PLUGINS first, then run setup again" "${lwait[@]}"
   base_bi=$(as_claude podman image inspect -f '{{index .Labels "claude-box.base-inputs"}}' "$image_id") \
     && [[ -n $base_bi && $base_bi != '<no value>' ]] \
     || abort "✗ ABORT: the base image $IMAGE has no claude-box.base-inputs label, or podman cannot read it (message above, if any)" \
-             "(built by a setup older than that label?) – nothing started – rebuild it: sudo claude-box-setup"
+             "(built by a setup older than that label?) – nothing started – rebuild it: sudo claude-box-setup" "${lwait[@]}"
   pbi=$(as_claude podman image inspect -f '{{index .Labels "claude-box.base-inputs"}}' "$proj_iid") \
     || abort "✗ ABORT: project '$proj': cannot read the labels of its plugin image ${proj_iid:0:12} (podman's message above)" \
              "nothing started (no fallback to the base image)"
@@ -481,7 +486,7 @@ plugin_image_use() {
              "image: ${pbi@Q}" "base:  ${base_bi@Q}" \
              "nothing started – rebuild it: sudo claude-box-setup --plugins-only" \
              "if a setup run stopped at another mapped project, this one was not rebuilt – fix that project or" \
-             "remove its line in $PROJECT_PLUGINS first, then run setup again"
+             "remove its line in $PROJECT_PLUGINS first, then run setup again" "${lwait[@]}"
   image_id=$proj_iid image_name="plugin image of project $proj"
 }
 
