@@ -33,7 +33,7 @@ case $# in
      fi ;;
   *) need_add "usage(Send.sh-or-Send.sh---interrupted-<folder>)" ;;
 esac
-HT_ANY_HEAD=1      # Send runs no test code from the tree: it also runs after the switch back (on main)
+HT_ANY_HEAD=1      # Send runs no test code from the tree; run it BEFORE the switch back (main has no Send.sh until the merge)
 ht_tree
 ht_begin Send
 

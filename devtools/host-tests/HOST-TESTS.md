@@ -3,8 +3,8 @@ One section per test. **How to run, the rules and the overview table: README.md 
 `Run:` line below is run from your reviewed copy after the switch in README step 2; `$R` stands for
 `/srv/claude-reviewed/claude-box`. Each run prints `results: <folder>` (a new `~/host-results/<Tn>-<date>.XXXXXX`)
 and `HEAD: <hash>` (compare it with the hash from `claude-box-review log`); `result.txt` in it ends with one
-RESULT line; the terminal then shows `folder sha256: …` and `when your tests are done (Send works before or after
-this): switch back: …` (order: run the tests, Send any time, switch back). Recorded results: RESULTS.md.
+RESULT line; the terminal then shows `folder sha256: …` and `when your tests are done: first Send (bash …/Send.sh),
+then switch back: …` (order: run the tests, then Send, then switch back). Recorded results: RESULTS.md.
 
 ## T1 Setup record
 - **Checks:** which host, kernel, shell, terminal and desktop the other results come from; claude's uid; the
@@ -255,8 +255,10 @@ their sha256), user claude, sudo.
 ## Send results
 - **Checks:** nothing; copies each folder under ~/host-results into /srv/claude-work-inbox under its own name,
   readable for claude. Never overwrites or removes anything in the inbox.
-- **Needs:** /srv/claude-work-inbox writable by you; setfacl. No detached HEAD: Send runs no test code from the
-  tree, so it works before or after the switch back (`cbr-main`).
+- **Needs:** /srv/claude-work-inbox writable by you; setfacl. Run it BEFORE the switch back (`cbr-main`): until
+  box/host-tests is merged, main has no `devtools/host-tests`, so Send.sh is not there after the switch. Send
+  needs no detached HEAD: after the merge it also runs on main, but then it is main's Send (its result.txt
+  records main's HEAD) – that is fine.
 - **Re-run when:** after tests, to send their folders
 - **Run:** `bash $R/devtools/host-tests/t/Send.sh` – after the tests are finished. T9/T10 folders (`RESULT:
   MANUAL (result in <notes file>)`) are sent only once their notes file exists and is not empty, else `manual

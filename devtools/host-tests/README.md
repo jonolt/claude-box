@@ -23,12 +23,15 @@ them only from your REVIEWED copy, after `claude-box-review log`, like any other
    as yourself (not with sudo). Compare the `HEAD:` line it prints first with the hash you noted in step 1.
    Do not switch the copy while a test runs (a switch is detected: `FAIL tree-switched`). Run all the tests
    you want this way (T11c: start AND check before any switch).
-4. Send the results (`bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/Send.sh`) – any time: Send needs
-   no detached HEAD, so it also runs after step 5.
+4. Send the results (`bash /srv/claude-reviewed/claude-box/devtools/host-tests/t/Send.sh`) – BEFORE step 5: until
+   box/host-tests is merged, main has no `devtools/host-tests`, so after the switch back Send.sh is not there.
+   After the merge Send also exists on main, but then it is main's Send (its result.txt records main's HEAD) –
+   that is fine.
 5. Back: `git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main`
    (`claude-box-review merge` refuses on a detached copy, claude-box-review:317-318). Every script reminds you
-   in its last line (`when your tests are done (Send works before or after this): switch back: …`); only
-   T11c start says instead `do NOT switch the reviewed copy until 'check' has run`.
+   in its last line (`when your tests are done: first Send (bash …/Send.sh), then switch back: …`; Send itself:
+   `when every folder is sent: switch back: …`); only T11c start (when it passed) and a refused T11c check say
+   instead `do NOT switch the reviewed copy until 'check' has run`.
 
 **Short form (recommended):** put these two functions into your OWN `~/.bashrc` (never shipped or sourced from
 the box). The caveats of step 1 apply unchanged:
@@ -36,7 +39,7 @@ the box). The caveats of step 1 apply unchanged:
 cbr-test() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch --detach "$1"; }
 cbr-main() { git -C /srv/claude-reviewed/claude-box -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main; }
 ```
-Then: `cbr-test <full hash from claude-box-review log>`, run the tests, (Send any time), `cbr-main`. A planned
+Then: `cbr-test <full hash from claude-box-review log>`, run the tests, then Send, then `cbr-main`. A planned
 `claude-box-review switch` subcommand (HANDOFF open point 26) will replace them.
 
 **Rules (all scripts, `t/lib.sh`):** needs are checked first; a missing one prints `RESULT: FAIL (needs: …)`

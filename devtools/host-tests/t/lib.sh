@@ -32,12 +32,14 @@
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 
 HT_WANT_TREE=/srv/claude-reviewed/claude-box
-# the last line of a run: the order is run the tests, (Send any time: it needs no detached HEAD), switch back.
-# HT_NO_BACK=1 (T11c start, a needs-FAIL of T11c check) prints HT_NOBACK instead.
-HT_BACK="when your tests are done (Send works before or after this): switch back: cbr-main (or: git -C $HT_WANT_TREE -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main)"
-HT_NOBACK="do NOT switch the reviewed copy until 'check' has run"
 HT_SELF=$(readlink -f -- "$0")
 HT_DIR=$(dirname -- "$HT_SELF")
+# the last line of a run: the order is run the tests, then Send, then switch back. Send BEFORE the switch back:
+# until box/host-tests is merged, main has no devtools/host-tests, so Send.sh is not there after the switch.
+# HT_NO_BACK=1 (T11c start, a needs-FAIL of T11c check) prints HT_NOBACK instead.
+HT_SWITCH="switch back: cbr-main (or: git -C $HT_WANT_TREE -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null switch main)"
+HT_BACK="when your tests are done: first Send (bash $HT_DIR/Send.sh), then $HT_SWITCH"
+HT_NOBACK="do NOT switch the reviewed copy until 'check' has run"
 HT_LIB=$(readlink -f -- "${BASH_SOURCE[0]}")
 ht_sha() { sha256sum < "${1:?}" 2>/dev/null | cut -c1-64; }
 HT_SHA=$(ht_sha "$HT_SELF") HT_LIBSHA=$(ht_sha "$HT_LIB")
@@ -45,10 +47,12 @@ need='' bad=0 failed='' o='' HT_NAME='' HT_TREE='' HT_REAL='' HT_OVERRIDE='' HT_
 HT_ST0='' HT_SCRATCH='' HT_TEE='' HT_RF=''
 
 fail() { bad=1; failed="$failed $1"; echo "FAIL $1"; }
-# ht_back – the last line: HT_NOBACK with HT_NO_BACK=1; nothing to switch back on a branch (only Send runs there)
+# ht_back – the last line: HT_NOBACK with HT_NO_BACK=1;
+# Send (HT_ANY_HEAD=1): "when every folder is sent: switch back"; nothing to switch back on a branch (only Send runs there)
 ht_back() {
   if [ -n "${HT_NO_BACK:-}" ]; then echo "$HT_NOBACK"
   elif [ "$HT_DETACHED" = no ]; then echo "the reviewed copy is on a branch (not detached): nothing to switch back"
+  elif [ -n "${HT_ANY_HEAD:-}" ]; then echo "when every folder is sent: $HT_SWITCH"
   else echo "$HT_BACK"; fi
 }
 need_add() { need="$need $1"; }
@@ -84,7 +88,7 @@ ht_tree() {
   HT_HEAD=$(ht_git rev-parse --verify -q 'HEAD^{commit}') || { HT_HEAD=''; need_add git-HEAD; return 0; }
   if b=$(ht_git symbolic-ref -q --short HEAD); then
     HT_DETACHED=no
-    # HT_ANY_HEAD=1: Send runs no test code from the tree, so it also runs after the switch back
+    # HT_ANY_HEAD=1: Send runs no test code from the tree (it also runs on main after the merge)
     [ -n "${HT_ANY_HEAD:-}" ] || need_add "detached-HEAD(on-branch-$b,first:cbr-test-<hash-from-claude-box-review-log>)"
   else
     HT_DETACHED=yes
