@@ -2022,7 +2022,7 @@ check "BO-7 item 1: the preflight check is in the snapshot block, after plugins_
 
 # BO-3 F.3: step 6's project-plugins template – under --base-only not created when plugin images
 # exist (project-images or project-manifests/); otherwise as before (cut out of setup as committed)
-awk '/^# Image plugins \(step 7\): the folder for the plugin files/ { on = 1 } /^# STEP 6b/ { exit } on { print }' \
+awk '/^# Image plugins \(step 7\): the folder for the plugin files/ { on = 1 } /^# STEP 6b/ || /^fi   # revoke_only/ { exit } on { print }' \
   "$SETUP" >"$BO/tpl.sh"
 check "base-only: setup block 'tpl' (project-plugins template) cut out" - eval "test -s '$BO/tpl.sh' && grep -qF 'cat > \"\$PROJECT_PLUGINS\"' '$BO/tpl.sh'"
 tpl() {  # tpl BASE_ONLY images|manifests|none|mapping – prints 'created' / 'absent' / 'kept'
