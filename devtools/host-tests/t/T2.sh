@@ -124,6 +124,12 @@ echo "test part: ${st:-no status (interrupted, or script failed)}"
 if [ -f "${o:?}/t2-run.txt" ]; then
   echo "--- FAIL/WARN/left-for-you lines of t2-run.txt:"
   grep -a -e '^FAIL ' -e '^WARN' -e '^left for you' -e '^NOT REMOVED' -e '^LEFT' -- "${o:?}/t2-run.txt" | tr -d '\r'
+  # no inner status (interrupted, e.g. Ctrl-C at a prompt): the test part's cleanup did not run, so the root-owned
+  # folders it made may still be there – name them (HT-F5 B10)
+  if [ -z "$st" ]; then
+    echo "--- created: line(s) of t2-run.txt (no inner status: these folders may be left; check, then sudo rm -rf -- each):"
+    grep -a -e '^created: ' -- "${o:?}/t2-run.txt" | tr -d '\r' || echo "(none: the test part ended before it made any)"
+  fi
 fi
 [ "$st" = PASS ] || fail test-part
 [ "$rc" = 0 ] || fail "script-rc-$rc"

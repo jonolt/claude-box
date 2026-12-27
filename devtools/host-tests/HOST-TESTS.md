@@ -36,7 +36,8 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   `cleanup ok`; `T2-INNER: PASS`; `RESULT: PASS`.
 - **If not:** `WARN: sudo needs no password` = a NOPASSWD rule or a timestamp `sudo -k` does not clear; run 2
   then tests no prompt (`FAIL run2-no-prompt`). Any FAIL: the three folders stay, `left for you:` lines give
-  the remove commands. Send.
+  the remove commands. Interrupted (e.g. Ctrl-C at a prompt; `test part: no status`): the summary also prints the
+  `created:` line of t2-run.txt with the folders that may be left (`sudo rm -rf -- <each>` after a look). Send.
 - **Leaves behind:** the results folder (`result.txt` = summary, `t2-run.txt` = full output of the test part,
   `inner-status.txt`); on FAIL or interrupt also the three test folders.
 
