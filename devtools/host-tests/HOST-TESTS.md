@@ -295,7 +295,7 @@ their sha256), user claude, sudo.
 - **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …, the same
   for the inbox copy)` for folders sent before (same files, sizes and content), `RESULT: PASS`.
   `Send.sh --interrupted <folder>` sends exactly one folder: a T11b folder with RESTORE.txt and no RESULT line
-  (a run cut off by a signal), as `<name>.interrupted`, with the same .partial / compare / refuse rules; any
+  (a run cut off by a signal; a trailing `/` on `<folder>` is fine), as `<name>.interrupted`, with the same .partial / compare / refuse rules; any
   other folder is refused (`needs: interrupted-…`), and so is any folder while a T11b run may still be going
   (a process with `t/T11b.sh` in its command line: `needs: no-T11b-run-going(…)`). It prints RESTORE.txt's
   `signal …` line, or `no signal recorded – make sure the T11b run has ended`.

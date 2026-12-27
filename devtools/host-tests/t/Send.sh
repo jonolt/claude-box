@@ -29,7 +29,7 @@ case $# in
   0) ;;
   2) if [ "$1" != --interrupted ]; then need_add "usage(Send.sh-or-Send.sh---interrupted-<folder>)"
      else
-       isrc=$2
+       isrc=${2%"${2##*[!/]}"}      # without trailing slashes (Tab completion adds one; HT-F3 C)
        case $isrc in
          "${HOME:?}"/host-results/T11b-*.??????)
            { [ -d "$isrc" ] && [ ! -L "$isrc" ]; } || need_add "interrupted-folder-is-a-folder($isrc)"
