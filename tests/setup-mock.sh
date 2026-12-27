@@ -755,6 +755,7 @@ self_path='$TMP/logh.sh'
 exit_hooks=(test_hook)
 test_hook() { echo "hook ran" >&2; }
 log_start "\$@"
+[[ -z \${LOGH_DIAG:-} ]] || echo "stand-in: log_tee=\$log_tee" >>"\$LOGH_DIAG"
 echo "out line"; echo "err line" >&2
 case \$mode in
   ok)    exit 0 ;;
@@ -860,6 +861,55 @@ check "17 log: Ctrl-C -> rc 130, '✗ interrupted' and the cleanup hook logged, 
    && tail -1 '$F4' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130\$'"
 check "17 log: Ctrl-C -> the terminal still got the messages after the signal" "$TMP/l4.diag" eval \
   "has '$TMP/l4.term' '✗ interrupted' && has '$TMP/l4.term' 'hook ran'"
+# BO-15 item 3a (H4, D-250): the started log tee itself ignores SIGINT, TERM and HUP (SigIgn bits 0x2,
+# 0x4000, 0x1) – read from /proc before the INT ('before INT' lines above, pid = the stand-in's
+# $log_tee); and the stand-in's foreground child (sleep) does NOT ignore SIGPIPE (0x1000): PIPE is
+# ignored only from on_signal on. Box bash 5.2.37 passes this on fb36913 too (the bash 5.3.9 effect
+# cannot be made here); the negative control is case 5d below and a mutation (no trap in the fresh bash).
+sigmask() { sed -nE "s/^before INT: pid $1 .*SigIgn: *([0-9a-f]+) .*/\1/p" "$TMP/l4.diag" | head -1; }
+tee4=$(sed -n 's/^stand-in: log_tee=//p' "$TMP/l4.diag" | head -1)
+m4=$(sigmask "$tee4"); sl4=$(grep -E '^before INT: pid [0-9]+ .*exe=[^ ]*/sleep ' "$TMP/l4.diag" | head -1 | sed -nE 's/.*SigIgn: *([0-9a-f]+) .*/\1/p')
+echo "check 3a: log_tee=${tee4:-none} SigIgn=${m4:-none}; sleep SigIgn=${sl4:-none}" >>"$TMP/l4.diag"
+check "17 log (BO-15 item 3a, H4): the started log tee ignores SIGINT, TERM and HUP (its /proc status SigIgn, read before the INT)" "$TMP/l4.diag" eval \
+  "[[ \$tee4 =~ ^[0-9]+\$ && \$m4 =~ ^[0-9a-f]+\$ ]] && (( (0x\$m4 & 0x4003) == 0x4003 )) && grep -qE '^before INT: pid '\$tee4' .*exe=[^ ]*tee ' '$TMP/l4.diag'"
+check "17 log (BO-15 item 3a): SIGPIPE is not ignored for the run – the stand-in's child (sleep) has SigIgn bit 0x1000 clear" "$TMP/l4.diag" eval \
+  "[[ \$sl4 =~ ^[0-9a-f]+\$ ]] && (( (0x\$sl4 & 0x1000) == 0 ))"
+
+# 5d. BO-15 item 3b (H4, D-250): the log tee is DEAD when the Ctrl-C comes (stands in for bash 5.3.9,
+# where the Ctrl-C itself killed it): the stand-in as in 5c, its tee ($log_tee) killed with KILL and
+# gone, then INT to the stand-in's group. Expect: rc 130 (never 141 = SIGPIPE in on_signal),
+# on_signal ran, '✗ interrupted' and the hook on the terminal side and in the log, last line
+# 'ABORT 130 – INCOMPLETE: the log tee ended before setup (status 137) …'.
+mkparent "$TMP/l4k"; D4K=$TMP/l4k/var/log/claude-box; : >"$TMP/l4k.diag"
+set -m
+LOGH_DIAG=$TMP/l4k.diag bash "$TMP/logh.sh" "$D4K" sleep </dev/null >"$TMP/l4k.term" 2>&1 &
+cpk=$!
+set +m
+for _ in $(seq 50); do [[ -n $(logs "$D4K") ]] && grep -q 'err line' "$(newlog "$D4K")" 2>/dev/null && break; sleep 0.1; done
+sleep 0.2
+pgk=$(awk '{ sub(/^.*\) /, ""); print $3 }' "/proc/$cpk/stat" 2>/dev/null)
+teek=$(sed -n 's/^stand-in: log_tee=//p' "$TMP/l4k.diag" | head -1)
+{ echo "launch: set -m job, \$!=$cpk, pgid ${pgk:-none}, log_tee ${teek:-none}"
+  for p in $cpk $(kids "$cpk"); do echo "before KILL: $(procfacts "$p")"; done; } >>"$TMP/l4k.diag"
+hk=()
+[[ $pgk == "$cpk" ]] || hk+=("the stand-in is not the leader of its own process group (pgid ${pgk:-none}, pid $cpk)")
+[[ $teek =~ ^[0-9]+$ ]] && grep -qE "^before KILL: pid $teek .*exe=[^ ]*tee " "$TMP/l4k.diag" || hk+=("log_tee ${teek:-none} is not a running tee")
+if (( ${#hk[@]} == 0 )); then
+  kill -KILL "$teek"; for _ in $(seq 50); do [[ -e /proc/$teek ]] || break; sleep 0.1; done
+  [[ ! -e /proc/$teek ]] || hk+=("tee $teek still there after KILL")
+  for p in $cpk $(kids "$cpk"); do echo "after KILL: $(procfacts "$p")"; done >>"$TMP/l4k.diag"
+  kill -INT -- "-$pgk"; krck=$?
+else kill -INT "$cpk"; krck=$?; fi
+echo "INT sent: rc=$krck" >>"$TMP/l4k.diag"
+wait "$cpk"; rck=$?; F4K=$(newlog "$D4K")
+{ echo "wait $cpk: rc=$rck"; echo "--- terminal ($TMP/l4k.term):"; cat "$TMP/l4k.term"; echo "--- log ($F4K):"; cat "$F4K" 2>/dev/null
+  printf 'harness: %s\n' "${hk[@]}"; } >>"$TMP/l4k.diag"
+check "17 log (BO-15 item 3b, H4): tee dead before the Ctrl-C -> rc 130 (not 141), on_signal ran, '✗ interrupted' and the hook on the terminal side" "$TMP/l4k.diag" eval \
+  "(( \${#hk[@]} == 0 )) && [[ \$krck == 0 && \$rck == 130 ]] && grep -qx 'stand-in: on_signal ran' '$TMP/l4k.diag' && has '$TMP/l4k.term' '✗ interrupted' && has '$TMP/l4k.term' 'hook ran'"
+check "17 log (BO-15 item 3b, H4): tee dead before the Ctrl-C -> the log has '✗ interrupted' and the hook, last line 'ABORT 130 – INCOMPLETE: the log tee ended before setup (status 137) …', the terminal's 'log:' line says INCOMPLETE" "$TMP/l4k.diag" eval \
+  "has '$F4K' '✗ interrupted' && has '$F4K' 'hook ran' && hasnt '$F4K' 'not reached' \
+   && tail -1 '$F4K' | grep -qE '^$ISO claude-box-setup end, [0-9]+ s, ABORT 130 – INCOMPLETE: the log tee ended before setup \\(status 137\\) and was restarted – output written in between is missing\$' \
+   && grep -qxF 'log: $F4K – INCOMPLETE: the log tee ended before setup (status 137) and was restarted – output written in between is missing' '$TMP/l4k.term'"
 
 # 5c-pty (BO-14 item 2): the same, with a real pty – script(1) (util-linux) runs the stand-in on a pty
 # and a ^C byte is typed into it, so the pty's line discipline sends SIGINT to its foreground process
