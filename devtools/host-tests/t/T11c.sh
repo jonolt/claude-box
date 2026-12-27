@@ -30,9 +30,10 @@ procs_seen() {
 #   and ANY other reason not in the harness list (unknown = result).
 check_harness=' list-logs read-log podman-query podman-no-images tree-changed tree-switched git-status-end '
 # earlier_result FOLDER – prints "check-<n> FAILed (<reasons>…)" / "check-<n> PASSed" for the first earlier attempt
-# with a result. First, for every check-<k> and whatever follows (INVALID, a torn or no RESULT line; D-234): a
-# complete line "FAIL <reason>" with a result reason is the result of that attempt (read skips an unfinished last
-# line; fail() is the only writer of such lines, lib.sh). Only then the RESULT line: result.txt ends with a full
+# with a result, or "check-<n> unreadable" for the first result.txt that cannot be read (check refuses). First,
+# for every check-<k> and whatever follows (INVALID, a torn or no RESULT line; D-234): a complete line
+# "FAIL <reason>" with a result reason is the result of that attempt (read skips an unfinished last line; fail()
+# is the only writer of such lines, lib.sh). Only then the RESULT line: result.txt ends with a full
 # RESULT line that is a result (PASS, or FAIL with a result reason). Else nothing: no result FAIL line and no such
 # RESULT line (cut off, INVALID, a malformed last line, or a FAIL with only harness/needs reasons).
 earlier_result() {
@@ -40,6 +41,8 @@ earlier_result() {
   while [ "$k" -le 99 ]; do
     rf=${1:?}/check-$k/result.txt
     if [ -f "$rf" ] && [ ! -L "$rf" ]; then
+      # an attempt that cannot be read may hold a result: refuse (HT-F4 B, Franks NEW-F3.3)
+      [ -r "$rf" ] && true 2>/dev/null < "$rf" || { echo "check-$k unreadable"; return 0; }
       # the "FAIL <reason>" lines of fail(), unconditionally first (HT-F4 A, Franks NEW-F3.1, D-F1.new4)
       res=
       { while IFS= read -r l; do
@@ -115,12 +118,17 @@ check)
   er=
   if [ -z "$need" ]; then
     er=$(earlier_result "$O")
-    if [ -n "$er" ]; then
-      echo "$er: that is the result of this run; run start again for a new run"
-      need_add "no-earlier-result(${er%% *}-has-the-result-of-this-run:-run-start-again)"
-    fi
+    case $er in
+      '') ;;
+      *' unreadable')
+        echo "$er: $O/${er%% *}/result.txt cannot be read – it may hold the result of this run; make it readable, then check again"
+        need_add "readable-earlier-attempt(${er%% *}/result.txt)" ;;
+      *)
+        echo "$er: that is the result of this run; run start again for a new run"
+        need_add "no-earlier-result(${er%% *}-has-the-result-of-this-run:-run-start-again)" ;;
+    esac
   fi
-  if [ -n "$er" ]; then ht_needs     # the run is over: the normal switch-back line
+  if [ -n "$er" ] && [[ $er != *' unreadable' ]]; then ht_needs     # the run is over: the normal switch-back line
   else HT_NO_BACK=1 ht_needs; fi    # a needs-FAIL here: check has not run yet, do not switch
   # this attempt's own new subfolder check-<n> (the first free n; mkdir fails on an existing name)
   C=; k=1

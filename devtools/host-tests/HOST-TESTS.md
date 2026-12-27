@@ -270,7 +270,9 @@ their sha256), user claude, sudo.
   attempt that had printed a complete `FAIL <reason>` line with a result reason, whatever follows it (D-234):
   cut off before its RESULT line (e.g. `FAIL setup-still-running-after-300s`, then Ctrl-C): `check-<n> FAILed
   (<reason>; no RESULT line: cut off after it)`; a RESULT line cut off or followed by `INVALID: …`:
-  `check-<n> FAILed (<reason>; no complete RESULT line at the end: INVALID or cut off after it)`.
+  `check-<n> FAILed (<reason>; no complete RESULT line at the end: INVALID or cut off after it)`. A
+  `check-<n>/result.txt` that cannot be read refuses too (`check-<n> unreadable: … cannot be read`, `needs:
+  readable-earlier-attempt(…)`): make it readable, then check again.
 - **Expect:** `new run logs: 1 setup-….log`, its first line with `options: --base-only`, `end line: ABORT 130`
   – most likely `(with INCOMPLETE …)`: after a hangup tee's copy to the closed terminal fails, so setup adds
   `– INCOMPLETE: tee exited with status …` (setup lines 1431-1434, 1454) –, `ended by a signal: yes`,
