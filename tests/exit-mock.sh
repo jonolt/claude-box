@@ -151,7 +151,7 @@ check "abort before the session: exit 1, no 'Session ended' line, cleanup ran" "
 # ---- on a terminal (script(1) gives the harness a pty): the reset sequence is sent
 if command -v script >/dev/null; then
   : >"$TMP/as.t"
-  ASLOG=$TMP/as.t LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh'" /dev/null >"$TMP/out.t" 2>&1 </dev/null
+  SHELL=$(type -P bash) ASLOG=$TMP/as.t LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh'" /dev/null >"$TMP/out.t" 2>&1 </dev/null
   check "tty: mode-reset sequence emitted (?1000l ?1002l ?1003l ?1006l ?1015l ?2004l ?1047l ?25h)" "$TMP/out.t" \
     grep -qF -- "$RESET" "$TMP/out.t"
   # order by byte offset (Franks W8-2 finding 7): the 139 line starts after the end of the sequence
@@ -163,7 +163,7 @@ if command -v script >/dev/null; then
   # stdin and stderr a terminal, stdout a file (Franks W8-2 finding 6): the guard is on stdout
   # (-t 1), so no sequence goes into the file; a guard on -t 0 or -t 2 would send it
   : >"$TMP/as.ft"
-  ASLOG=$TMP/as.ft LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh' >'$TMP/out.ft'" /dev/null >"$TMP/pty.ft" 2>&1 </dev/null
+  SHELL=$(type -P bash) ASLOG=$TMP/as.ft LK=$TMP/lk RC=139 ABORT=0 script -qec "bash '$TMP/h.sh' >'$TMP/out.ft'" /dev/null >"$TMP/pty.ft" 2>&1 </dev/null
   check "tty on stdin+stderr, stdout a file: no mode-reset sequence in the file" "$TMP/out.ft" eval \
     "[[ -s '$TMP/out.ft' ]] && ! grep -qF -- \"\$RESET\" '$TMP/out.ft'"
   check "tty on stdin+stderr, stdout a file: no mode-reset sequence on the terminal either" "$TMP/pty.ft" eval \
