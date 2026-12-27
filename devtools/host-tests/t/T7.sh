@@ -26,10 +26,12 @@ echo "rev: $rev"
 # "note: changed outside (likely desktop)" line (outside-notes.txt) is: a change under ~/.cache ~/.config
 # ~/.local ~/.mozilla ~/.var ~/snap or in $XDG_RUNTIME_DIR; a change of the ~ depth-1 names ~/.*_history
 # ~/.lesshst ~/.viminfo ~/.xsession-errors* ~/.Xauthority ~/.ICEauthority; only a changed mtime of a
-# folder; in /tmp /var/tmp /dev/shm an entry owned by another uid than yours (the suites run as you).
+# folder; in /tmp /var/tmp /dev/shm an entry owned by another uid than yours (the suites run as you); in /tmp
+# and /dev/shm an entry of yours with a browser runtime name (browser(), below).
 # Any other new, removed or changed entry = FAIL writes-outside. Not seen: changes deeper than the listed
 # depth that add, remove or rename nothing at the listed depth (e.g. a file edited in place at ~/a/b/c).
-HT_TMPS="/tmp /var/tmp /dev/shm"
+HT_TMP=/tmp HT_SHM=/dev/shm
+HT_TMPS="$HT_TMP /var/tmp $HT_SHM"
 # place list: "<label> <depth> <path>"; a missing place is reported and not listed; tmpl = the labels of HT_TMPS
 places=("home 2 ${HOME:?}") tmpl=' '
 for p in $HT_TMPS; do l=$(printf '%s' "${p#/}" | tr / -); places+=("$l 1 $p"); tmpl="$tmpl$l "; done
@@ -78,6 +80,25 @@ other() {
   done
   [ "$n" -gt 0 ]
 }
+# browser PATH – 0 if PATH (a depth-1 entry of /tmp or /dev/shm) has one of these browser runtime names
+# (HOST-TESTS.md T7; HT-F3 E, Gibbs D-222: desktop paths are notes). [MEMORY], not checked on the hosts:
+#   /dev/shm/org.mozilla.ipc.*          Firefox IPC shared memory
+#   /dev/shm/.org.chromium.*            Chromium shared memory (.org.chromium.Chromium.XXXXXX)
+#   /dev/shm/.com.google.Chrome.*       Google Chrome shared memory
+#   /tmp/.org.chromium.*                Chromium singleton/socket folder
+#   /tmp/.com.google.Chrome.*           Google Chrome singleton/socket folder
+#   /tmp/mozilla_*                      Firefox temp folder (mozilla_<user>0)
+#   /tmp/Temp-<uuid>                    Firefox content-sandbox temp folder (8-4-4-4-12 characters)
+# No suite of fb36913 has such a name (git grep -i -E 'Temp-|mozilla|chromium|chrome' fb36913 -- tests: no match).
+browser() {
+  case $1 in
+    "$HT_SHM"/org.mozilla.ipc.*|"$HT_SHM"/.org.chromium.*|"$HT_SHM"/.com.google.Chrome.*) ;;
+    "$HT_TMP"/.org.chromium.*|"$HT_TMP"/.com.google.Chrome.*|"$HT_TMP"/mozilla_*) ;;
+    "$HT_TMP"/Temp-????????-????-????-????-????????????) ;;
+    *) return 1 ;;
+  esac
+  { [ "${1%/*}" = "$HT_TMP" ] || [ "${1%/*}" = "$HT_SHM" ]; }     # depth 1 only
+}
 # one LABEL PATH KIND BEFORE AFTER – classify one difference (note or change); sets nb=1 on a change
 one() {
   if [ "$3" = changed ] && [ "${4%% *}" = d ] && [ "${5%% *}" = d ] && [ "${4##* }" = "${5##* }" ]; then
@@ -86,6 +107,8 @@ one() {
     echo "note: changed outside (likely desktop): $3: $2" >> "${o:?}/outside-notes.txt"
   elif other "$1" "$4" "$5"; then
     ou=${5:-$4}; echo "note: changed outside (owner uid ${ou##* }, not yours $me): $3: $2" >> "${o:?}/outside-notes.txt"
+  elif browser "$2"; then
+    echo "note: changed outside (browser runtime name): $3: $2" >> "${o:?}/outside-notes.txt"
   else
     echo "changed outside: $3: $2 (before: ${4:-none}; after: ${5:-none})" >> "${o:?}/outside-changes.txt"; nb=1
   fi

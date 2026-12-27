@@ -122,9 +122,14 @@ then switch back: …` (order: run the tests, then Send, then switch back). Reco
   ~/.bash_history when another terminal closes), ~/.lesshst, ~/.viminfo, ~/.xsession-errors*, ~/.Xauthority,
   ~/.ICEauthority; a folder whose only change is its mtime; and in /tmp, /var/tmp, /dev/shm a new, removed or
   changed entry owned by another uid than yours (`note: changed outside (owner uid <n>, not yours <uid>)`:
-  the suites run as you, so they cannot make it). So a suite writing to any of these is not caught either.
-  Anything else new, removed or changed – in /tmp, /var/tmp, /dev/shm anything owned by you – = FAIL
-  writes-outside (e.g. a browser of yours that adds files in /tmp or /dev/shm during the run: close it).
+  the suites run as you, so they cannot make it); and in /tmp and /dev/shm an entry of yours with one of these
+  browser runtime names (`note: changed outside (browser runtime name)`; names from memory, not checked on the
+  hosts): /dev/shm/org.mozilla.ipc.* (Firefox), /dev/shm/.org.chromium.* (Chromium), /dev/shm/.com.google.Chrome.*
+  (Chrome), /tmp/.org.chromium.*, /tmp/.com.google.Chrome.*, /tmp/mozilla_* (Firefox), /tmp/Temp-<uuid> (Firefox
+  sandbox, `Temp-` + 8-4-4-4-12 characters). So a suite writing to any of these is not caught either (no suite of
+  fb36913 uses such a name). Anything else new, removed or changed – in /tmp, /var/tmp, /dev/shm anything else
+  owned by you – = FAIL writes-outside (e.g. another program of yours that adds files in /tmp or /dev/shm during
+  the run: close it).
 - **Leaves behind:** the results folder (`result.txt`, one `<suite>.out` per suite, the listings,
   `find-errors.txt`, `outside-notes.txt` / `outside-changes.txt` if any); on FAIL also `/tmp/ht-T7.XXXXXX`
   (an extracted copy of fb36913 and one HOME and TMPDIR per suite).
