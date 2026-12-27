@@ -197,6 +197,7 @@ ht_end() {
       if [ -n "$rm_s" ]; then
         if rm -rf -- "${rm_s:?}"; then echo "removed: $rm_s"
         else echo "FAIL cleanup of $rm_s after the RESULT line – the '$line' in result.txt is not valid"; bad=1
+             echo "left for you: what is left of $rm_s (remove: rm -rf -- '$rm_s')"
              inv="cleanup of $rm_s failed after the RESULT line"; fi
       fi
     else
