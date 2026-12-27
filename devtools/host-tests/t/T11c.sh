@@ -3,6 +3,7 @@
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh start           makes the results folder, records the existing run logs
 #   (in a SECOND terminal: sudo claude-box-setup --base-only, close that window while it builds)
 #   bash <reviewed copy>/devtools/host-tests/t/T11c.sh check <folder>  checks the log of THAT run and the images
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 LOGD=/var/log/claude-box

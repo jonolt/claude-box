@@ -19,6 +19,7 @@
 #            0 or 1.
 #   paths    every path built from a variable is written "${VAR:?}/…", so an empty variable stops
 #            the command instead of acting on "/…".
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 
 HT_SELF=$(readlink -f -- "$0")
 HT_DIR=$(dirname -- "$HT_SELF")

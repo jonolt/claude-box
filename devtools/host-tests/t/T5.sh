@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # T5 Does sudo pass an open fd 9 to a child? Run: bash <reviewed copy>/devtools/host-tests/t/T5.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

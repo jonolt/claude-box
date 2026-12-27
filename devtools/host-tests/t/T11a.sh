@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T11a Full setup run after an install, and the base-inputs labels of all images.
 # Run: bash <reviewed copy>/devtools/host-tests/t/T11a.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # T6 Base-inputs hash pipeline and podman label. Run: bash <reviewed copy>/devtools/host-tests/t/T6.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

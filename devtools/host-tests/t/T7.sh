@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T7 All test suites of box/base-only on the host's bash. First: claude-box-review fetch claude-box box/base-only
 # Run: bash <reviewed copy>/devtools/host-tests/t/T7.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

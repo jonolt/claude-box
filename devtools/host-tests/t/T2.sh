@@ -3,6 +3,7 @@
 # Run: bash <reviewed copy>/devtools/host-tests/t/T2.sh   (HOST-TESTS.md, T2)
 # The test part runs under `script` (a new terminal, as for start's pasted line): this file calls
 # itself with --inner there. Its full output is <results>/t2-run.txt; result.txt gets the summary.
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 
 if [ "${1:-}" = --inner ]; then

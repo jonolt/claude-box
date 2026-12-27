@@ -2,6 +2,7 @@
 # T11b Revoking the serial port does not read the USB (DFU) file – it breaks /etc/claude-box/usb-dfu
 # on purpose (backup first, restore at the end or on hangup/Ctrl-C/TERM).
 # Run: bash <reviewed copy>/devtools/host-tests/t/T11b.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

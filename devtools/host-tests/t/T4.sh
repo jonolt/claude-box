@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # T4 `stat -L` on a /proc fd, as root. Run: bash <reviewed copy>/devtools/host-tests/t/T4.sh
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

@@ -2,6 +2,7 @@
 # T8 Printed recovery lines: parse only – never run – and the copy pipe on test files.
 # Run: bash <reviewed copy>/devtools/host-tests/t/T8.sh
 # The fixtures are read from THIS tree (devtools/host-tests/lines/*.parse-only) and only parsed (-n).
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 

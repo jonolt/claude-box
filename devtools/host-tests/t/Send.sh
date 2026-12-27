@@ -4,6 +4,7 @@
 # Run: bash <reviewed copy>/devtools/host-tests/t/Send.sh
 # Each folder is copied into <inbox>/.partial-<name> (a new folder) and renamed to <name> only when
 # the copy, setfacl and a file-list/size comparison succeeded.
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 in=/srv/claude-work-inbox

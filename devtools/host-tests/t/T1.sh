@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # T1 Setup record – host, kernel, shell, terminal, desktop, claude's uid, and the tools root runs
 # (moved here from T2). Run: bash <reviewed copy>/devtools/host-tests/t/T1.sh   (HOST-TESTS.md, T1)
+[ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
 
