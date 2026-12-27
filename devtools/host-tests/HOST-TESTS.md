@@ -9,7 +9,7 @@ The sandbox can write this repository; run these only from your REVIEWED copy (/
 - Nothing here installs anything unless the test says so (T11). Test items live in new `mktemp` folders, printed as
   `created: …`. A block removes its own items ONLY when every step gave the expected result; otherwise it removes
   nothing and prints `left for you: …` with the command (D-199). Interrupting a block removes nothing.
-- Files in `lines/` are start's printed recovery lines with the host paths filled in: only ever PARSE them (`-n`); never run them.
+- Files in `lines/` (`*.parse-only`) are start's printed recovery lines with the host paths filled in: only ever PARSE them (`-n`); never run them.
 - Results: copy the `~/<name>.txt` files to /srv/claude-work-inbox with `cp` + `setfacl -m u:claude:r` (open point 25).
 - Commands run as user claude start with `cd /` (D-165).
 
@@ -144,7 +144,7 @@ setup 216, warn 61); `tee wait rc=0` (127 would mean bash cannot tell – setup 
 When: after a change to start's printed lines.
 
 ```bash
-{ cd /srv/claude-reviewed/claude-box/devtools/host-tests/lines || exit 1; p=$(mktemp); for f in reinstall.sh move-aside.sh cleanup.sh; do for sh in bash zsh fish; do env -i PATH="$PATH" HOME=/nonexistent $sh -n "$f" >"$p" 2>&1; echo "$f $sh parse rc=$? $(head -c 300 "$p" | tr '\n' ' ')"; done; done; rm -f -- "$p"; cd ~
+{ cd /srv/claude-reviewed/claude-box/devtools/host-tests/lines || exit 1; p=$(mktemp); for f in reinstall.parse-only move-aside.parse-only cleanup.parse-only; do for sh in bash zsh fish; do env -i PATH="$PATH" HOME=/nonexistent $sh -n "$f" >"$p" 2>&1; echo "$f $sh parse rc=$? $(head -c 300 "$p" | tr '\n' ' ')"; done; done; rm -f -- "$p"; cd ~
   sudo sh -c 'echo "root head: $(command -v head) $(head --version | head -1)"; echo "root timeout: $(command -v timeout) $(timeout --version | head -1)"; echo "root sh: $(readlink -f /bin/sh)"'; stat -c 'root dir: %a %U' /root 2>&1
   D=$(mktemp -d) || exit 1; echo "created: $D"; bad=0; left=; mkdir "$D/plugins"; head -c 70000 /dev/urandom > "$D/plugins/good.plugin"; head -c 2200000 /dev/urandom > "$D/plugins/big.plugin"; ln -s /dev/zero "$D/plugins/zero.plugin"; mkfifo "$D/plugins/fifo.plugin"; cd "$D"
   for n in good big zero fifo; do if [ -f "plugins/$n.plugin" ] && [ ! -L "plugins/$n.plugin" ]; then s=$(sha256sum < "plugins/$n.plugin" | cut -d' ' -f1); else s=$(printf x | sha256sum | cut -d' ' -f1); fi; t=$(sudo mktemp /root/rt13.XXXXXX) || break; echo "created: $t"; SECONDS=0; if { [ -f "plugins/$n.plugin" ] && [ ! -L "plugins/$n.plugin" ] && timeout 10 head -c 1048576 -- "plugins/$n.plugin" | sudo sh -c 'cat >"$1" && chmod 644 "$1"' sh "$t" && echo "$s  $t" | sudo sha256sum -c - >/dev/null 2>&1; }; then res="COPY OK"; else res="not installed"; fi; echo "$n: $res (${SECONDS}s)"; case $n:$res in "good:COPY OK"|"big:not installed"|"zero:not installed"|"fifo:not installed") case $t in /root/rt13.??????) sudo rm -f -- "$t";; esac;; *) bad=1; left="$left $t";; esac; done
