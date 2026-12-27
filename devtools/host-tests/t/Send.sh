@@ -3,7 +3,7 @@
 # name, readable for claude. Never overwrites or removes anything in the inbox.
 # Run: bash <reviewed copy>/devtools/host-tests/t/Send.sh
 # Each folder is copied into <inbox>/.partial-<name> (a new folder) and renamed to <name> only when
-# the copy, setfacl and a file-list/size comparison succeeded.
+# the copy, setfacl, a file-list/size comparison and the folder sha256 comparison (content) succeeded.
 [ -n "${BASH_VERSION:-}" ] || { echo "run with bash: bash $0"; exit 2; }
 set -u
 . "$(dirname -- "$(readlink -f -- "$0")")/lib.sh"
@@ -41,10 +41,15 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
   [ "${src:?}" = "${o:?}" ] && continue            # this run's own folder is still being written
   # only finished runs: result.txt whose last line is the RESULT line (T11c between start and check,
   # a test still running, … are skipped)
+  if [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^INVALID: '; then
+    echo "not valid, skipped: $n ($(tail -n 1 -- "$src/result.txt"))"; continue
+  fi
   if ! { [ -f "$src/result.txt" ] && tail -n 1 -- "$src/result.txt" | grep -q '^RESULT: '; }; then
     echo "not finished, skipped: $n (no result.txt whose last line is the RESULT line)"; continue
   fi
-  fs=$(ht_folder_sha "$src")
+  if ! fs=$(ht_folder_sha "$src"); then
+    echo "FAIL read $n: a file in $src could not be read (nothing sent)"; fail "read-$n"; continue
+  fi
   dst="$in/$n"; part="$in/.partial-$n"
   if [ -e "$part" ] || [ -L "$part" ]; then
     echo "FAIL partial copy in the inbox: $part"
@@ -53,10 +58,11 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
     fail "partial-$n"; continue
   fi
   if [ -e "$dst" ] || [ -L "$dst" ]; then
-    if [ -d "$dst" ] && [ ! -L "$dst" ] && [ "$(listing "$src")" = "$(listing "$dst")" ]; then
-      echo "already in the inbox: $n (folder sha256: $fs)"
+    if [ -d "$dst" ] && [ ! -L "$dst" ] && [ "$(listing "$src")" = "$(listing "$dst")" ] &&
+       [ "$(ht_folder_sha "$dst")" = "$fs" ]; then
+      echo "already in the inbox: $n (folder sha256: $fs, the same for the inbox copy)"
     else
-      echo "FAIL in the inbox but different from $src: $dst (file list or sizes differ)"
+      echo "FAIL in the inbox but different from $src: $dst (file list, sizes or content (folder sha256) differ)"
       echo "  an earlier send (not this run) left a different copy there: incomplete, or the folder changed"
       echo "  after it was sent (e.g. notes added later). Compare first: diff -r -- '$src' '$dst'"
       remedies "$dst"
@@ -68,7 +74,7 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
     echo "FAIL mkdir $part (not created by this run; nothing changed)"; fail "mkdir-$n"; continue
   fi
   if cp -R -- "$src/." "$part/" && setfacl -R -m u:claude:rX -- "$part" &&
-     [ "$(listing "$src")" = "$(listing "$part")" ]; then
+     [ "$(listing "$src")" = "$(listing "$part")" ] && [ "$(ht_folder_sha "$part")" = "$fs" ]; then
     if [ -e "$dst" ] || [ -L "$dst" ]; then
       echo "FAIL $dst appeared during the copy; the copy stays as $part"; fail "race-$n"
     # ASSUMPTION: the host's mv (GNU 9.7 on the Ubuntu host) honours -n with -T; checked after the rename anyway
@@ -78,7 +84,7 @@ for src in "${HOME:?}"/host-results/T*-*.?????? "${HOME:?}"/host-results/Send-*.
       echo "FAIL rename $part -> $dst (left as it is)"; fail "rename-$n"
     fi
   else
-    echo "FAIL send $n: copy, setfacl or comparison failed – left as it is: '$part' (this run created it)"
+    echo "FAIL send $n: copy, setfacl or comparison (file list, sizes, folder sha256) failed – left as it is: '$part' (this run created it)"
     echo "  remove it after checking (rm -rf -- '$part'), then run Send again"
     fail "copy-$n"
   fi

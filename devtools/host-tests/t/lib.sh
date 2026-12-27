@@ -20,7 +20,8 @@
 #   tree     ht_end checks the tree's git status again (ignored files included), its HEAD and the
 #            sha256 of the script and lib.sh: any change = FAIL tree-changed / tree-switched.
 #   result   ht_end prints exactly one line "RESULT: PASS" or "RESULT: FAIL (<steps>)" (the last line
-#            of result.txt), then checks tee's status and reads result.txt back; on the terminal
+#            of result.txt), then checks tee's status and reads result.txt back (incomplete, or the
+#            scratch cleanup fails: a last line "INVALID: <reason>" is appended); on the terminal
 #            only, after it: "removed: <scratch>", "folder sha256: …" and the switch-back line (ht_back).
 #            Exit 0 or 1.
 #   paths    every path built from a variable is written "${VAR:?}/…", so an empty variable stops
@@ -142,7 +143,7 @@ ht_scratch() {
 # terminal only: tee's status and the read-back of result.txt, the guarded scratch cleanup (only when
 # bad=0 and the read-back is complete), the folder sha256 and the switch-back line; exit 0 or 1
 ht_end() {
-  local st1 h1 s1 l1 line rm_s='' t='' ts last tnote=''
+  local st1 h1 s1 l1 line rm_s='' t='' ts last tnote='' inv=''
   if st1=$(ht_status_all); then
     if [ "$st1" != "$HT_ST0" ]; then
       echo "git status of $HT_TREE changed during the run:"; printf '%s\n' "$st1" | head -20
@@ -171,8 +172,12 @@ ht_end() {
   ht_back
   if [ "$bad" = 0 ]; then line="RESULT: PASS"; else line="RESULT: FAIL (${failed# })"; fi
   echo "$line"
-  # the terminal (tee's own stdout), opened only now so that no test child inherits it
-  { exec {t}>>"/proc/$HT_TEE/fd/1"; } 2>/dev/null || { exec {t}>/dev/null; } 2>/dev/null
+  # the terminal (tee's own stdout), opened only now so that no test child inherits it; if that cannot be
+  # opened: tee's stderr, which is this script's original stderr (the script's own stderr is the pipe into
+  # tee and must be closed below, or tee never ends); only if both fail: /dev/null (result.txt still gets
+  # the INVALID line below)
+  { exec {t}>>"/proc/$HT_TEE/fd/1"; } 2>/dev/null || { exec {t}>>"/proc/$HT_TEE/fd/2"; } 2>/dev/null ||
+    { exec {t}>/dev/null; } 2>/dev/null
   exec >&- 2>&-              # tee then ends; wait until it has written everything
   wait "$HT_TEE" 2>/dev/null; ts=$?
   last=$(tail -n 1 -- "$HT_RF" 2>/dev/null) || last=''
@@ -182,13 +187,19 @@ ht_end() {
       [ -z "$tnote" ] || echo "note: $tnote; result.txt read back: its last line is the RESULT line"
       if [ -n "$rm_s" ]; then
         if rm -rf -- "${rm_s:?}"; then echo "removed: $rm_s"
-        else echo "FAIL cleanup of $rm_s after the RESULT line – the '$line' in result.txt is not valid"; bad=1; fi
+        else echo "FAIL cleanup of $rm_s after the RESULT line – the '$line' in result.txt is not valid"; bad=1
+             inv="cleanup of $rm_s failed after the RESULT line"; fi
       fi
     else
       echo "RESULT FILE INCOMPLETE – result.txt is not valid evidence (${tnote:-tee status 0}; its last line: '$last')"
       echo "  (a full disk or quota, or a write error; free space, then run the test again)"
       [ -z "$rm_s" ] || echo "left for you: $rm_s (remove: rm -rf -- '$rm_s')"
-      bad=1
+      bad=1; inv="result file incomplete (${tnote:-tee status 0}; last line was: $last)"
+    fi
+    # an invalid run must not end with a RESULT line: Send then skips it ("not valid, skipped")
+    if [ -n "$inv" ]; then
+      if printf 'INVALID: %s\n' "$inv" >> "$HT_RF"; then echo "result.txt now ends with: INVALID: $inv"
+      else echo "could not append the INVALID line to $HT_RF either: do not send this folder"; fi
     fi
     echo "folder sha256: $(ht_folder_sha "$o") ($o)"
     ht_back

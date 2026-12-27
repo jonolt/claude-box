@@ -240,12 +240,14 @@ their sha256), user claude, sudo.
 - **Re-run when:** after tests, to send their folders
 - **Run:** `bash $R/devtools/host-tests/t/Send.sh` – only after the tests are finished (T9/T10: after their
   notes files are written). Folders without a `result.txt` ending in a RESULT line are skipped (`not finished,
-  skipped: <name>`; e.g. T11c between start and check). Each new folder is copied into `.partial-<name>`, given
-  `setfacl -R -m u:claude:rX`, compared (file list and sizes) and only then renamed to `<name>`.
-- **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …)` for
-  folders sent before (same files and sizes), `RESULT: PASS`.
+  skipped: <name>`; e.g. T11c between start and check); a `result.txt` ending in `INVALID: …` (the run itself
+  found its record incomplete) gives `not valid, skipped: <name>`. Each new folder is copied into
+  `.partial-<name>`, given `setfacl -R -m u:claude:rX`, compared (file list, sizes, and the folder sha256 of the
+  copy against the source's) and only then renamed to `<name>`.
+- **Expect:** `sent: … (folder sha256: …)` per new folder, `already in the inbox: … (folder sha256: …, the same
+  for the inbox copy)` for folders sent before (same files, sizes and content), `RESULT: PASS`.
 - **If not:** `FAIL partial copy in the inbox` (an earlier send was cut off) or `FAIL in the inbox but different`
-  (an earlier send, not this run, left a different copy): the lines say what is wrong, then give two numbered
+  (an earlier send, not this run, left a different copy – file list, sizes or content): the lines say what is wrong, then give two numbered
   choices – (1) recommended, keeps it: `mv -n -T -- '<folder>' '<folder>.aside-<date>'`; (2) removes it: `rm -rf
   -- '<folder>'`. Send runs neither; do one, then run Send again. `FAIL mkdir`: the `.partial-<name>` appeared
   meanwhile (nothing changed).

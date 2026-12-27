@@ -50,7 +50,8 @@ lib.sh sha256, date, tree, detached, git status, bash version, and ends with exa
 is removed with one guarded `rm -rf` (T6 also removes its one per-run image tag), only when every step passed
 and result.txt was read back complete; otherwise a `left for you: <folder> (remove: <command>)` line names it.
 If tee failed or result.txt does not end with the printed RESULT line (full disk), the terminal shows
-`RESULT FILE INCOMPLETE – result.txt is not valid evidence` and the exit status is 1. After the RESULT line the
+`RESULT FILE INCOMPLETE – result.txt is not valid evidence` and the exit status is 1; result.txt then gets a
+last line `INVALID: <reason>` (also when the scratch cleanup fails after the RESULT line), so Send skips it. After the RESULT line the
 terminal (only) shows `removed: …`, `folder sha256: …` and the switch-back line. An interrupt
 removes nothing. Send results with `t/Send.sh`. For a dry run outside the host only: `HT_TREE_OK=<path>`
 accepts that one tree; result.txt then says `tree override` and the result does not count.
