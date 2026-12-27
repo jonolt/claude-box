@@ -455,6 +455,25 @@ slice "$SETUP" 'build_flags=()' '# Build images (part of setup, but already runs
 for f in entries root_policy pins_ok check_4c check_4d check_4e; do
   grep -qF "$f() {" "$TMP/e2efn.sh" || { echo "FAIL extract: setup:$f"; exit 1; }
 done
+# BO-14 item 1: the slice runs with a PATH of its own, so "missing" means missing in THAT PATH on any
+# host (the user's Ubuntu host has podman, newuidmap, visudo, loginctl and udevadm installed). The PATH
+# is $E2E/bin (the control's stubs, PODSTUB=1) then $E2E_TOOLS: symlinks to the real tools the slice
+# runs, each resolved to an absolute path here once. Nothing else of the host's PATH is reachable.
+# ASSUMPTION: this list is every external command the slice and its functions run for these cases;
+# a tool not in it shows up as 'command not found' in the case's output and fails its check (the
+# "no 'command not found'" check below names it).
+E2E_TOOLS=$TMP/e2e-tools; mkdir -p "$E2E_TOOLS"
+# (measured BO-14: logging wrappers for every /usr/bin, /usr/sbin tool, the 11 cases below, in the box:
+# awk … tr ran; getent find sha256sum df are only looked up, by setup's dependency list (PODSTUB=1 case))
+E2E_NEEDS=(awk cat flock grep head id mktemp rm sort stat tr getent find sha256sum df)
+E2E_ABSENT=(podman newuidmap newgidmap visudo loginctl udevadm sudo ip)   # must NOT be in that PATH
+for c in "${E2E_NEEDS[@]}"; do
+  p=$(type -P "$c") && [[ $p == /* ]] || { echo "FAIL extract: tool '$c' for the revoke end-to-end PATH not found"; exit 1; }
+  ln -s "$p" "$E2E_TOOLS/$c"
+done
+for c in "${E2E_ABSENT[@]}"; do
+  [[ ! -e $E2E_TOOLS/$c ]] || { echo "FAIL extract: '$c' must not be in the revoke end-to-end PATH"; exit 1; }
+done
 VALID_PIN=2886:0045 VALID_SER=10c4:ea60:ABC
 # e2e OUT [ARG…] – env: DFU=valid|broken|none SER=valid|broken|none UDEV=1|0 CONFOK=1|0 (0: the real
 # root_policy on $CONF, a folder of the test user -> not root-owned) NOCONF=1 ($CONF absent)
@@ -483,13 +502,17 @@ e2e() {
     if [[ ${UDEV:-1} == 1 ]]; then udevadm() { echo "udevadm $*" >>"$E2E.log"; }; fi
     if [[ ${CONFOK:-1} == 1 ]]; then root_policy() { echo "root_policy $*" >>"$E2E.log"; return 0; }; fi
     id() { if [[ $* == "$U" ]]; then return 0; fi; command id "$@"; }   # user claude exists (check_4d's probe is reached)
+    mkdir -p "$E2E/bin"
     if [[ ${PODSTUB:-0} == 1 ]]; then   # control only: the dependencies present as stubs
-      mkdir -p "$E2E/bin"
       for c in podman newuidmap newgidmap visudo loginctl ip sudo; do printf '#!/bin/sh\necho "%s version 9.9.9"\n' "$c" >"$E2E/bin/$c"; chmod 755 "$E2E/bin/$c"; done
-      PATH=$E2E/bin:$PATH
     fi
-    command -v podman >/dev/null || echo "podman missing" >>"$E2E.log"
-    for c in newuidmap visudo loginctl; do command -v "$c" >/dev/null || echo "$c missing" >>"$E2E.log"; done
+    PATH=$E2E/bin:$E2E_TOOLS   # BO-14 item 1: the slice's own PATH (see E2E_TOOLS above)
+    hash -r
+    echo "PATH=$PATH" >>"$E2E.log"
+    # harness facts (PATH lookups only, type -P: a shell function does not count): what is missing in
+    # THIS PATH, and whether udevadm is reachable at all (function or PATH: command -v)
+    for c in podman newuidmap visudo loginctl udevadm; do type -P "$c" >/dev/null || echo "$c missing" >>"$E2E.log"; done
+    command -v udevadm >/dev/null || echo "udevadm unreachable (no function, not in PATH)" >>"$E2E.log"
     exit_hooks=() U=claude SUDO_USER=$(id -un) self_path=$SETUP RULES=$E2E/rules
     # the PINS empty (pins_ok rejects them: a box whose reviewed setup has no PINS set)
     ALPINE_TAG= DEBIAN_TAG= ALPINE_DIGEST= DEBIAN_DIGEST= CLAUDE_VERSION= INSTALL_SH_URL= INSTALL_SH_SHA256=
@@ -507,14 +530,16 @@ e2e() {
     set -- "$@"; source "$TMP/e2e.sh"; echo "fell through the stop" ) >"$out" 2>&1
   rc=$?
   ( find "$E2E/conf" "$E2E/rules" -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort ) >"$E2E.after"
+  { cat "$out"; echo "--- rc=$rc; harness log $E2E.log:"; cat "$E2E.log"; } >"$out.diag"   # BO-14: printed on a failure
 }
 # gone FILE… / kept FILE… – relative to $E2E; kept = present with the same sha256 as before
 gone() { local f; for f; do [[ ! -e $E2E/$f ]] || return 1; done; }
 kept() { local f; for f; do grep -qF " $E2E/$f" "$E2E.before" && grep -qxF "$(grep -F " $E2E/$f" "$E2E.before")" "$E2E.after" || return 1; done; }
 STOP="  devices only, all 'off' – steps 1–6 skipped, images not checked or changed (rebuild: sudo claude-box-setup)"
 DFU=broken SER=valid e2e "$TMP/rv1" --usb-serial off
-check "16 revoke end to end (BO-13): harness preconditions – podman, newuidmap, visudo, loginctl missing" "$E2E.log" eval \
-  "grep -qx 'podman missing' '$E2E.log' && grep -qx 'newuidmap missing' '$E2E.log' && grep -qx 'visudo missing' '$E2E.log' && grep -qx 'loginctl missing' '$E2E.log'"
+check "16 revoke end to end (BO-13, BO-14 item 1): harness preconditions – podman, newuidmap, visudo, loginctl, udevadm missing in the slice's own PATH (udevadm a stub function)" "$E2E.log" eval \
+  "grep -qx 'podman missing' '$E2E.log' && grep -qx 'newuidmap missing' '$E2E.log' && grep -qx 'visudo missing' '$E2E.log' && grep -qx 'loginctl missing' '$E2E.log' \
+   && grep -qx 'udevadm missing' '$E2E.log' && ! grep -qx 'udevadm unreachable (no function, not in PATH)' '$E2E.log' && grep -qx 'PATH=$E2E/bin:$E2E_TOOLS' '$E2E.log'"
 check "16 revoke end to end (BO-13): '--usb-serial off' with a broken usb-dfu, podman missing, PINS unset, can_access_as 0 -> rc 0, the stop line, serial rule and file removed" "$TMP/rv1" eval \
   "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv1' && gone conf/usb-serial rules/72-claude-box-serial.rules && hasnt '$TMP/rv1' 'fell through'"
 check "16 revoke end to end (BO-13): '--usb-serial off' leaves the broken usb-dfu and its rule untouched, 6b says 'not changed', no USB trigger" "$TMP/rv1" eval \
@@ -535,8 +560,8 @@ NOCONF=1 RULE71=1 DFU=none SER=none e2e "$TMP/rv4" --usb-dfu off
 check "16 revoke end to end (BO-13): \$CONF absent -> rc 0, the stop line, a left-over DFU rule file still removed" "$TMP/rv4" eval \
   "[[ \$rc == 0 && ! -e '$E2E/conf' ]] && grep -qxF \"\$STOP\" '$TMP/rv4' && ! grep -q '^root_policy' '$E2E.log' && gone rules/71-claude-box-dfu.rules"
 UDEV=0 e2e "$TMP/rv5" --usb-dfu off
-check "16 revoke end to end (BO-13): udevadm missing -> abort before anything is removed, names the manual route" "$TMP/rv5" eval \
-  "[[ \$rc == 1 ]] && has '$TMP/rv5' \"'udevadm' is missing\" && has '$TMP/rv5' 'manual route' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
+check "16 revoke end to end (BO-13, BO-14 item 1): udevadm missing (no stub, not in the slice's PATH) -> abort before anything is removed, names the manual route" "$TMP/rv5.diag" eval \
+  "grep -qx 'udevadm unreachable (no function, not in PATH)' '$E2E.log' && [[ \$rc == 1 ]] && has '$TMP/rv5' \"'udevadm' is missing\" && has '$TMP/rv5' 'manual route' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
 CONFOK=0 e2e "$TMP/rv6" --usb-serial off
 check "16 revoke end to end (BO-13): \$CONF not a root-owned folder (the real root_policy) -> abort, nothing removed" "$TMP/rv6" eval \
   "[[ \$rc == 1 ]] && has '$TMP/rv6' 'is not a root-owned folder nobody else can write' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
@@ -544,7 +569,7 @@ DFU=valid SER=valid e2e "$TMP/rv7" --usb-dfu 2886:0046
 check "16 revoke end to end control (BO-13): an add (VID:PID) in the same harness still runs the up-front checks and aborts, nothing changed (harness self-check)" "$TMP/rv7" eval \
   "[[ \$rc == 1 ]] && grep -q '^abort' '$E2E.log' && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
 PINSOK=1 DFU=valid SER=valid e2e "$TMP/rv8" --usb-dfu 2886:0046
-check "16 revoke end to end control (BO-13): an add with well-formed PINS reaches the dependency list and aborts on the missing podman, nothing changed (harness self-check)" "$TMP/rv8" eval \
+check "16 revoke end to end control (BO-13): an add with well-formed PINS reaches the dependency list and aborts on the missing podman, nothing changed (harness self-check)" "$TMP/rv8.diag" eval \
   "[[ \$rc == 1 ]] && has '$TMP/rv8' \"✗ ABORT: 'podman' is missing\" && kept conf/usb-dfu conf/usb-serial rules/71-claude-box-dfu.rules rules/72-claude-box-serial.rules"
 PINSOK=1 DFU=broken SER=valid e2e "$TMP/rv9" --usb-serial off
 check "16 revoke end to end (BO-13): '--usb-serial off' with well-formed PINS: the same rc 0 and stop line (the dependency list is skipped, not only the PINS)" "$TMP/rv9" eval \
@@ -556,6 +581,9 @@ PODSTUB=1 PINSOK=1 DFU=broken SER=valid e2e "$TMP/rv11" --usb-serial off
 check "16 revoke end to end (BO-13): the same revoke with the dependencies present -> rc 0, can_access_as never asked" "$TMP/rv11" eval \
   "[[ \$rc == 0 ]] && grep -qxF \"\$STOP\" '$TMP/rv11' && ! grep -q '^can_access_as' '$E2E.log' && gone conf/usb-serial && kept conf/usb-dfu"
 check "16 revoke end to end (BO-13): the mock's temp files stay below \$TMP (none left in its TMPDIR)" - eval "[[ -z \$(ls -A '$E2E/tmp') ]]"
+# BO-14 item 1: every tool the 11 cases ran was in the slice's PATH (E2E_NEEDS); on a failure the lines are printed
+grep -H 'command not found' "$TMP"/rv[0-9]* >"$TMP/rvcnf" 2>/dev/null
+check "16 revoke end to end (BO-14 item 1): no 'command not found' in any case (E2E_NEEDS covers the slice)" "$TMP/rvcnf" eval "[[ ! -s '$TMP/rvcnf' ]]"
 
 # ---- 4c. BO-12 item 2 (G6 D-opus.2, D-sonnet.1): before the base go-live, the plugin projects whose
 # image labels differ from the new base's are named (golive_label_warning, stubs for the label readers)
