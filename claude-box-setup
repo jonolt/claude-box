@@ -72,6 +72,9 @@
 #    sudo claude-box-setup --update    # the same, but build images without cache (current packages)
 #    sudo claude-box-setup --show-updates   # read-only: upstream values for the pins (see PINS below)
 #    sudo claude-box-setup --plugins-only   # only the plugin images (step 7, IMAGE PLUGINS below)
+#    sudo claude-box-setup --base-only      # steps 1–6 + proxy and base image, WITHOUT step 7 (plugin
+#                                     images stay as they are; after a pin bump start refuses them
+#                                     until: sudo claude-box-setup --plugins-only)
 #    sudo claude-box-setup --usb-dfu VID:PID   # additionally enable ONE USB device (step 6b)
 #    sudo claude-box-setup --usb-dfu off       # remove the USB enablement again
 #    sudo claude-box-setup --usb-serial VID:PID[:SERIAL]  # enable USB serial port(s) (step 6c);
@@ -85,16 +88,25 @@
 #  A re-run WITHOUT --usb-dfu keeps the existing USB enablement (from /etc/claude-box/usb-dfu).
 #  Likewise for --usb-serial (/etc/claude-box/usb-serial).
 #  Options can be combined, e.g.: sudo claude-box-setup --update --usb-dfu 2886:0045
+#  Every run is logged: /var/log/claude-box/setup-YYYYMMDD-HHMMSS.log (UTC; root, 0600; the last 20 kept;
+#  a full or read-only /var/log: a warning, the run goes on unlogged).
+#  --usb-dfu/--usb-serial ALONE is a device-only run: steps 1–6c, no image is built or changed
+#  (needs an installed box). With --update, --plugins-only or --base-only the images are built as
+#  that option says, and the device options are applied as well.
 #
 #  Afterwards you can extend step by step (project folder, device, measuring instrument in the LAN).
 # =============================================================================
 set -euo pipefail   # abort immediately on any error instead of carrying on
-# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit, set further down) then cleans up.
+# Ctrl-C, kill, hangup: abort with 130 – the EXIT trap (on_exit_all, set by log_start further down) then cleans up (on_exit) and logs.
 # Without this, bash's cooperative exit lets setup CONTINUE after a Ctrl-C whenever the child it
 # waits for was not killed by the signal itself (e.g. 'timeout' without --foreground, which keeps
 # its own process group, or a command that catches SIGINT and exits 0). With the trap, bash runs
 # on_signal as soon as that child has ended.
-on_signal() { trap '' INT; echo "✗ interrupted" >&2 || true; exit 130; }
+# SIGPIPE is ignored from on_signal on (the run ends here; on_exit_all ignores it too), never for the
+# whole run: if the run log's tee has died (H4, D-250: a Ctrl-C killed it under bash 5.3.9), the echo
+# into its pipe then fails instead of killing setup with SIGPIPE (rc 141, cleanup skipped);
+# log_tee_revive (SETUP RUN LOG) starts a new tee and the message is written again.
+on_signal() { trap '' INT PIPE; if ! echo "✗ interrupted" >&2 2>/dev/null; then [[ -z ${log_file:-} ]] || log_tee_revive || true; echo "✗ interrupted" >&2 2>/dev/null || true; fi; exit 130; }
 trap on_signal INT TERM HUP
 
 # Setup runs as root. Enforce a fixed, root-only-writable search path
@@ -104,6 +116,9 @@ trap on_signal INT TERM HUP
 # as root. (On some distros, incl. Arch/CachyOS, sudo keeps the caller's PATH;
 # #!/usr/bin/env bash would even resolve 'bash' itself through it.)
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# TMPDIR too (G6 F-sonnet F.3, S-sonnet.5): sudo may keep the caller's TMPDIR, and mktemp (the
+# build contexts, temp files of steps 5–7) would then create root's files in a folder you control
+export TMPDIR=/tmp
 unset BASH_ENV ENV CDPATH
 
 U=claude                              # the sandbox user
@@ -125,6 +140,7 @@ PROJECT_MANIFESTS=$CONF/project-manifests  # build record per plugin image
 PLUGIN_IMAGE_PREFIX=localhost/claude-box-p # plugin images: <prefix>-<hash>:<project> (plugin_image_ref)
 VERIFY_TIMEOUT=1800                   # seconds one plugin's verify run may take
 BUILD_TIMEOUT=7200                    # seconds one 'podman build' may take (each of them)
+SPACE_MIN=2000000000                  # bytes free in claude's podman storage at least, before the base builds and each plugin build
 CHECK_TIMEOUT=900                     # seconds 'podman diff' of the bodies may take
 FACTS_TIMEOUT=3600                    # seconds the checks on the mounted final image may take (they read every file below /opt)
 CLEANUP_TIMEOUT=120                   # seconds one podman call of the cleanup (untag, inspect, rmi, unmount) may take
@@ -169,10 +185,23 @@ CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
 #               XDG_RUNTIME_DIR – runtime directory /run/user/<uid>, needed by rootless Podman
 #               DBUS_SESSION_BUS_ADDRESS – session bus of "claude"; without it Podman cannot
 #               use systemd cgroups and prints warnings
+#   log_fds_close – the run log's saved terminal fds and its file fd are not handed to podman (SETUP RUN LOG)
+#   9>&-      – nor setup's lock fd 9 (/run/claude-box-setup.lock, opened before step 1): a podman
+#               process that outlives setup (conmon, a build container) would hold the lock and block
+#               the next setup run (G6 Bishop B.3, H2); start's as_claude closes 5–9 the same way
 as_claude() {
   local uid; uid=$(id -u "$U")
-  ( cd /tmp && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
-      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" )
+  ( cd /tmp && log_fds_close && sudo -u "$U" -H -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@" ) 9>&-
+}
+# log_fds_close – in a subshell before running a program: close the run log's copies of the
+# terminal ({log_out}, {log_err}) and its file fd ({log_fd}, writable – a program running as
+# another user must not get it); nothing before log_start. Only those – stdout/stderr (tee's pipe)
+# stay, the program writes its output there.
+log_fds_close() {
+  if [[ -n ${log_out:-} ]]; then exec {log_out}>&- {log_err}>&-; fi
+  if [[ -n ${log_fd:-} ]]; then exec {log_fd}>&-; fi
+  return 0
 }
 
 # Abort with message
@@ -193,6 +222,77 @@ check_4c() {
   fi
   [[ ! -L $INBOX_ROOT ]] || abort "4c ✗ ABORT: $INBOX_ROOT is a symlink – please check and remove it"
 }
+# can_access_as USER DIR – 0 if USER can read (list) OR enter DIR, found out by DOING it, so the
+# kernel decides and ACLs count: coreutils' test (/usr/bin/test – sudo runs a program, not bash's
+# builtin) answered "no" for -r AND -x on an ACL-only folder (user:claude:r-x) that claude could
+# list (host, 2026-12-22, D-20) – as a "must NOT access" check that fails open (G2 R-sonnet.4, A6).
+#   read:  'ls -A DIR'   – opendir/readdir of DIR itself, needs only r on DIR
+#   enter: 'ls -d DIR/.' – the lookup of DIR/. needs only x on DIR
+# (ls -A DIR/. would need both, so it would miss r-only and x-only folders.) GNU ls exit status: 0 ok,
+# 1 minor problem (e.g. an entry it could not stat), 2 serious (e.g. cannot open) – anything but 2
+# counts as access (fail closed). The old test probes stay as an extra OR: never weaker than before.
+# The caller checks 'sudo -u USER true' first, so a broken sudo is not read as "no access", and
+# runs access_probe_check (below) before the first use. $caa_why: which probe answered "access"
+# and its exit status (for the abort text: rc 1 is also what a failing sudo or env gives).
+# Measured on Ubuntu 26.04.1 (uutils coreutils 0.10.0, sudo-rs 0.2.13; team/host probe, D-83):
+# ls gives rc 2 on a denied open, as GNU ls; uutils 'test' ignores ACLs (the D-20 false negative).
+# Each probe runs in a subshell that first closes the run log's fds (log_fds_close, as as_claude):
+# they run after log_start, and bash's {var} fds are not close-on-exec – without this, the
+# programs run as USER would get the log's writable fd unless sudo closes it (G5 Franks@sonnet.3;
+# ASSUMPTION: sudo and sudo-rs close fds >= 3 by default – from memory, not measured; this does
+# not rely on it).
+can_access_as() {
+  local u=$1 d=$2 rc
+  ( log_fds_close; sudo -u "$u" env LC_ALL=C ls -A -- "$d" ) >/dev/null 2>&1; rc=$?
+  caa_why="'ls -A' exit status $rc"
+  (( rc != 2 )) && return 0
+  ( log_fds_close; sudo -u "$u" env LC_ALL=C ls -d -- "$d/." ) >/dev/null 2>&1; rc=$?
+  caa_why="'ls -d DIR/.' exit status $rc"
+  (( rc != 2 )) && return 0
+  caa_why="'test -r' or 'test -x' true"
+  ( log_fds_close; sudo -u "$u" test -r "$d" || sudo -u "$u" test -x "$d" ) \
+    || { caa_why="'ls -A' and 'ls -d DIR/.' exit status 2, 'test -r'/'-x' false"; return 1; }
+}
+caa_why=""
+# access_probe_check – runtime control of can_access_as on THIS host, once per run, before its first
+# answer counts (D-81 (4), G5 Franks@sonnet.1): in a fresh root folder (0711, so "$U" can pass
+# through), a folder owned by "$U" with mode 700 MUST give access, a root-only folder with mode 700
+# must give NONE – else the probes do not mean what the checks of step 4/4d assume, and setup aborts
+# ("probe unreliable on this host") with the versions of ls, test and sudo. Removed again at once
+# (and by the EXIT hook after an abort or Ctrl-C).
+access_probe_ok=0 access_probe_dir=""
+access_probe_cleanup() { if [[ -n $access_probe_dir ]]; then rm -rf -- "$access_probe_dir"; access_probe_dir=""; fi; }
+access_probe_check() {
+  local pos=0 neg=0 pw nw
+  (( access_probe_ok )) && return 0
+  exit_hooks+=(access_probe_cleanup)
+  access_probe_dir=$(mktemp -d /tmp/claude-box-probe.XXXXXX) \
+    || abort "✗ ABORT: cannot create a temp folder in /tmp for the access probe (step 4/4d)"
+  chmod 711 -- "$access_probe_dir"
+  mkdir -m 700 -- "$access_probe_dir/own" "$access_probe_dir/root"
+  chown -h -- "$U" "$access_probe_dir/own"
+  if can_access_as "$U" "$access_probe_dir/own"; then pos=1; fi; pw=$caa_why
+  if can_access_as "$U" "$access_probe_dir/root"; then neg=1; fi; nw=$caa_why
+  access_probe_cleanup
+  if (( pos && ! neg )); then access_probe_ok=1; return 0; fi
+  abort "✗ ABORT: the access probe is unreliable on this host – steps 4/4d could not tell whether '$U' can read your folders" \
+        "control: a folder of '$U' (mode 700) gave $( ((pos)) && echo "access" || echo "NO access") ($pw) – expected access" \
+        "control: a root-only folder (mode 700) gave $( ((neg)) && echo "ACCESS" || echo "no access") ($nw) – expected none" \
+        "ls:   $(ls --version 2>&1 | head -1 || true)" \
+        "test: $(test_version)" \
+        "sudo: $(sudo --version 2>&1 | head -1 || true)" \
+        "setup needs: ls exit status 2 when it cannot open a folder, and 'sudo -u $U' working – please report these lines"
+}
+# test_version – for the abort above: the 'test' program sudo runs, and its coreutils version. 'test'
+# itself has no --version (POSIX: one argument is just a non-empty string – GNU test 9.7 prints
+# nothing, measured in the box); GNU's '[' has one. Anything without "coreutils" in it (an
+# error text, nothing) reads '(no version)'.
+test_version() {
+  local v
+  v=$(env '[' --version 2>&1 | head -1) || true
+  [[ $v == *coreutils* ]] || v="(no version)"
+  echo "$(type -P test || echo "'test' not found"), $v"
+}
 # If the folder is missing, everything is fine (step 4d creates it). If "$U" does not exist yet
 # (first install), only the access probe is skipped – step 4d catches up on it.
 check_4d() {
@@ -202,9 +302,10 @@ check_4d() {
                "check: ls -ld $REVIEWED_ROOT"
   id "$U" &>/dev/null || return 0
   # First make sure "sudo -u" works at all – otherwise an error would read as "no access"
-  sudo -u "$U" true || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
-  if sudo -u "$U" test -r "$REVIEWED_ROOT" || sudo -u "$U" test -x "$REVIEWED_ROOT"; then
-    abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"))" \
+  ( log_fds_close; sudo -u "$U" true ) || abort "4d ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  access_probe_check
+  if can_access_as "$U" "$REVIEWED_ROOT"; then
+    abort "4d ✗ ABORT: '$U' can read or enter $REVIEWED_ROOT ($(stat -c %A "$REVIEWED_ROOT"); found by: $caa_why)" \
             "fix: chmod 700 '$REVIEWED_ROOT' (and remove any ACL for $U: setfacl -x u:$U '$REVIEWED_ROOT')"
   fi
 }
@@ -250,9 +351,11 @@ registry_digest() {
 }
 
 # --show-updates: read-only. Upstream values for the PINS, printed ready to paste. Runs as root
-# (step 0 demands sudo) but only reads from the network. The downloaded installer is kept (a new
-# file in /var/tmp, its path printed): read THAT file, not a second download – a server could
+# (step 0 demands sudo) but only reads from the network. The installer is downloaded to a temp
+# file in /tmp (removed by the EXIT hook); only if its sha256 DIFFERS from the pin is it kept – a
+# new file in /var/tmp, its path printed: read THAT file, not a second download – a server could
 # send another one the second time. curl -q: no ~/.curlrc (sudo may keep the caller's HOME).
+show_updates_cleanup() { if [[ -n ${su:-} ]]; then rm -f -- "$su"; fi; }
 show_updates() {
   local c n cur new f v stable="" latest="" failed=0 keep=""
   for c in curl sha256sum; do
@@ -267,7 +370,7 @@ show_updates() {
     echo "    upstream: $new$([[ $new == "${!cur}" ]] && echo "   (same)")"
     printf -v "$cur" '%s' "$new"
   done
-  su=$(mktemp); trap 'rm -f "$su"' EXIT   # global: the trap runs after the function returned
+  su=$(mktemp); exit_hooks+=(show_updates_cleanup)   # global: the hook runs after the function returned
   if curl -q --proto =https --proto-redir =https -fsSL --max-time 60 "$INSTALL_SH_URL" -o "$su"; then
     new=$(sha256sum < "$su" | cut -d' ' -f1)
     if [[ $new != "$INSTALL_SH_SHA256" ]]; then
@@ -311,6 +414,9 @@ base_ok() {  # base_ok IMAGE REF
 # Read from a built image: its ID; a command run in it without network
 # (in_image [--timeout SECONDS] IMAGE ENTRYPOINT ARG…: podman run's own time limit)
 inspect_id() { as_claude podman image inspect --format '{{.Id}}' "$1"; }
+# image_base_inputs IMAGE – its claude-box.base-inputs label (base_inputs_hash; fails if podman cannot
+# read it; a missing label is "" or '<no value>' – callers treat both as missing)
+image_base_inputs() { as_claude podman image inspect --format '{{index .Labels "claude-box.base-inputs"}}' "$1" 2>/dev/null; }
 in_image() {
   local -a to=()
   if [[ $1 == --timeout ]]; then to=(--timeout "$2"); shift 2; fi
@@ -321,20 +427,26 @@ in_image() {
 # --foreground: Ctrl-C still reaches the build as before (timeout stays in the terminal's group).
 # Under sudo (use_pty) a Ctrl-C reaches the running podman command at once; it fails and setup
 # aborts with cleanup (measured 2026-12-20). The INT/TERM/HUP trap covers runs without sudo's pty.
+# build_stop_note: step 7 sets it per project (cleared after the loop) – the "setup stopped here"
+# line of its verify abort, added to every build abort here, so a failed plugin build says too that
+# the mapped projects after it are not rebuilt (G6 D-opus.2; BO-13 item 2). Empty for the base builds.
+build_stop_note=""
 podman_build() {  # podman_build WHAT BUILD-ARG…
   local what=$1 rc=0
+  local -a note=()
   shift
+  [[ -z ${build_stop_note:-} ]] || note=("$build_stop_note")
   as_claude timeout --foreground --kill-after="$BUILD_KILL_AFTER" "$BUILD_TIMEOUT" podman build "$@" || rc=$?
   if (( rc == 124 )); then
     abort "✗ ABORT: the build of $what did not finish within $BUILD_TIMEOUT s (BUILD_TIMEOUT) – stopped, not used" \
           "a build container may be left over: sudo -u $U podman ps --external" \
-          "remove it with: sudo -u $U podman rm -f <id>"
+          "remove it with: sudo -u $U podman rm -f <id>" "${note[@]}"
   elif (( rc == 137 )); then
     abort "✗ ABORT: the build of $what was killed (SIGKILL: the time limit's kill, or out of memory) – not used" \
           "a build container may be left over: sudo -u $U podman ps --external" \
-          "remove it with: sudo -u $U podman rm -f <id>"
+          "remove it with: sudo -u $U podman rm -f <id>" "${note[@]}"
   elif (( rc != 0 )); then
-    abort "✗ ABORT: the build of $what failed (podman build exit code $rc) – not used"
+    abort "✗ ABORT: the build of $what failed (podman build exit code $rc) – not used" "${note[@]}"
   fi
   return 0
 }
@@ -580,7 +692,12 @@ plugins_snapshot() {
       [[ -z ${on_line[$n]-} ]] || abort "✗ ABORT: $PROJECT_PLUGINS: '$n' twice on the line of '$proj'"
       if [[ -z ${PL_VERSION[$n]-} ]]; then
         root_policy d "$PLUGIN_DIR" \
-          || abort "✗ ABORT: $PLUGIN_DIR is missing or not a root-owned folder nobody else can write"
+          || abort "✗ ABORT: $PLUGIN_DIR is missing or not a root-owned folder nobody else can write" \
+                   "(setup creates it only in step 6, after this check) – inspect: ls -ld -- $PLUGIN_DIR" \
+                   "missing: sudo mkdir -m 755 -- $PLUGIN_DIR   then install the plugin files from your reviewed copy" \
+                   "(sudo install -m 644 $REVIEWED_ROOT/<repo>/plugins/<name>.plugin $PLUGIN_DIR/) and run setup again;" \
+                   "a symlink or not root's: remove it (sudo rm -r -- $PLUGIN_DIR) and do the same; root's but group/other-writable:" \
+                   "sudo chmod 755 -- $PLUGIN_DIR – then check each file in it: ls -la -- $PLUGIN_DIR/"
         root_policy f "$PLUGIN_DIR/$n.plugin" \
           || abort "✗ ABORT: plugin '$n' (project '$proj'): $PLUGIN_DIR/$n.plugin is missing, a symlink," \
                    "or not a root-owned file nobody else can write"
@@ -610,6 +727,32 @@ plugins_snapshot() {
     PROJECTS+=("$proj"); PROJ_PLUGINS[$proj]=$list
   done < "$snap/project-plugins"
   chmod -R a+rX "$snap"
+}
+
+# empty_mapping_check SNAPFILE – an EXISTING $PROJECT_PLUGINS that maps no project while
+# $PROJECT_IMAGES still has entries would unmap every project in step 7 and remove their plugin
+# images – and an emptied or truncated file (a failed edit, a full disk) looks just like that
+# (G6 S-sonnet.4). Abort before step 1, unless the file asks for it with the line '# unmap-all'
+# (exactly that, on a line of its own). Why a line in the file and not an option: the intent then
+# sits in the root-owned file itself, which a truncated or emptied file cannot carry by accident,
+# and the option allowlist (device-only detection) stays as it is; it is a comment, so start's
+# grammar check and plugins_snapshot skip it, and it may stay (it only allows an empty mapping).
+# SNAPFILE: the snapshot copy plugins_snapshot read (the same bytes as PROJECTS).
+empty_mapping_check() {
+  local f=$1 line n=0
+  (( MAPPING_PRESENT && ${#PROJECTS[@]} == 0 )) || return 0
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || return 0   # (the caller's own check aborts on it first)
+  while IFS= read -r line || [[ -n $line ]]; do   # the entry regex of read_project_images
+    if [[ $line =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*:\ [0-9a-f]{64}$ ]]; then n=$((n + 1)); fi
+  done < "$PROJECT_IMAGES"
+  (( n )) || return 0
+  if grep -qx '# unmap-all' -- "$f"; then return 0; fi
+  abort "✗ ABORT: $PROJECT_PLUGINS maps no project, but $PROJECT_IMAGES has $n entry/entries – this run would unmap" \
+        "every project and remove its plugin image; nothing changed. Emptied or truncated by mistake? restore it from your" \
+        "reviewed copy (or a backup), then run setup again. To unmap every project on purpose, add the line" \
+        "  # unmap-all" \
+        "to it (sudoedit $PROJECT_PLUGINS), then run setup again (the line may stay: it only allows an empty mapping)"
 }
 
 # The plugin images' three Containerfiles, written into OUTDIR (from the base Containerfile BASE):
@@ -677,6 +820,24 @@ plugin_input_hash() {  # plugin_input_hash DIR PINS
   h=$(printf '%s\n%s\n' "$sums" "$pins" | sha256sum) || return 1
   h=${h:0:16}
   [[ $h =~ ^[0-9a-f]{16}$ ]] || return 1
+  echo "$h"
+}
+
+# base_inputs_hash DIR – the base image's build inputs that every plugin image takes too: every file
+# of the base build context DIR (path + sha256: the Containerfile – the plugin images' sys and final
+# Containerfiles are cut from it –, managed-settings.json and box-entry, which the final image
+# COPYs). NOT in it: the pins (build args – the claude-box.pins label holds them), file modes (set by
+# setup's chmod lines), and what the builds download (apt packages, the Claude installer's payload).
+# The value of the claude-box.base-inputs label (base image and every plugin final image). Fails –
+# instead of hashing a partial input – if any part fails. Prints 64 hex characters.
+base_inputs_hash() {  # base_inputs_hash DIR
+  local d=$1 sums h
+  local -; set -o pipefail
+  sums=$(cd -- "$d" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum --) || return 1
+  [[ -n $sums ]] || return 1
+  h=$(printf 'claude-box base inputs v1\n%s\n' "$sums" | sha256sum) || return 1
+  h=${h%% *}
+  [[ $h =~ ^[0-9a-f]{64}$ ]] || return 1
   echo "$h"
 }
 
@@ -1096,6 +1257,259 @@ image_facts_args() {  # image_facts_args IMAGE_ID PLUGIN...
   done
 }
 
+# SETUP RUN LOG (item 17): every run (from here on: after the step-0 placement and root checks,
+# which need no log) writes a copy of its terminal output to $LOG_DIR/setup-YYYYMMDD-HHMMSS.log (UTC).
+#   folder  root:root 0750, created if missing; it must be a real folder (no symlink) owned by root
+#           that nobody else can write (root_policy), in a root-owned parent that is not
+#           world-writable – else setup aborts before anything is changed. A group-writable parent
+#           (e.g. Ubuntu's /var/log root:syslog 0775, measured 2026-12-24) is accepted: that group
+#           can rename the folder, so setup never trusts the path after the check – it opens the
+#           folder ONCE as an fd ($log_dfd), checks THAT folder (owner root, nobody else can write,
+#           still the one at $LOG_DIR), and prunes and creates only through it
+#           (/proc/self/fd/<fd>/<name>, resolved on the held folder, not by path).
+#   file    0600 (umask 077), created ONCE with noclobber through the folder fd, then written only
+#           through its own fd ($log_fd: line 1, tee via /dev/fd/<fd>, the last line) – never
+#           reopened by path. noclobber refuses an existing regular file and any symlink, but would
+#           open an existing FIFO or device (measured, box bash 5.2.37): the name is checked free
+#           just before, only root can create in the checked folder, and the opened fd must be a
+#           regular file owned by root, mode 600, the same file as the name in the held folder.
+#           A file that fails that check after creation is removed again (no stub is left).
+#   no log  if the folder is missing and cannot be created, or the file cannot be created or its
+#           line 1 not written (full disk, no inodes left, read-only /var/log), setup WARNS and runs
+#           on without a log (D-85 Q2: a device-revoking run like --usb-dfu off must not be blocked);
+#           a file whose line 1 failed is removed again; the terminal's last line is then
+#           'run not logged: <reason>'. If the disk runs full later, tee reports it and the last
+#           line says 'log: <path> – INCOMPLETE …' (also when space came back: tee's exit status
+#           counts, log_end). An UNSAFE folder state (above) still aborts, as
+#           do a missing 'tee -p' and an unreadable setup (hash) – those runs leave no log.
+#   line 1  start time (ISO 8601 with zone), setup's sha256 and path (the installed script has no
+#           VERSION file), the options; then the terminal output; last line (EXIT trap): end time,
+#           duration in seconds, result 'done' or 'ABORT <rc>' (abort, error, Ctrl-C = 130);
+#           the terminal's last line is 'log: <path>' (not in the file)
+#   keep    the newest $LOG_KEEP files named exactly setup-<8 digits>-<6 digits>.log, the new one
+#           included: the folder is pruned to $LOG_KEEP - 1 BEFORE the new file is created, so the
+#           current run's file is never pruned (also not when older names sort after it, e.g. after
+#           a clock step back); nothing else in the folder is touched, symlinks are never followed
+#           or removed
+# How: stdout and stderr of setup go into ONE pipe to 'tee -p -a /dev/fd/<log_fd>' (exec > >(…)
+# 2>&1); tee writes to the terminal (setup's original stdout) and the file. Consequences: stdout and stderr
+# both reach the terminal through tee's stdout (same text, same order; a separate 2>file of the
+# caller no longer splits them); setup's children see a pipe, not a terminal, as stdout (as with
+# the '| tee' used before); stdin and the controlling terminal are unchanged, so 'timeout
+# --foreground' and Ctrl-C reach podman as before. tee ignores INT/TERM/HUP (a Ctrl-C reaches the
+# whole foreground group – tee must outlive it to log the abort and the cleanup; set by a fresh bash
+# before the exec, log_tee_start: D-250), and -p: when the
+# terminal side is gone (hangup, '| head'), tee keeps writing the file instead of dying, so setup
+# is not killed by SIGPIPE either. The exit status is setup's own (the trap does not change it).
+# Failure modes: a tee that dies anyway (killed by root) makes setup's next write fail with
+# SIGPIPE – setup then aborts, on_exit cleans up (it ignores SIGPIPE); a tee found dead in
+# on_signal or the EXIT trap is replaced (log_tee_revive), so the interrupt message, the cleanup
+# and the last line still reach terminal and log, which is marked INCOMPLETE; a child still holding the
+# pipe at the end (a killed podman's leftover) keeps tee alive – log_end waits at most 5 s, then
+# writes the last line anyway (later output may follow it).
+LOG_DIR=/var/log/claude-box
+LOG_KEEP=20
+log_file="" log_tee="" log_lost="" log_t0="" log_out="" log_err="" log_fd="" log_dfd="" log_why="" log_nolog=""
+exit_hooks=()   # functions the EXIT trap runs, in order, before the log's last line (on_exit_all)
+# log_dir_ok – create the folder if missing; rc 0 if parent and folder are as above (by path),
+# 1 if not (unsafe: setup aborts), 2 if the folder is missing and cannot be created (e.g. a
+# read-only or full /var/log: setup runs unlogged, D-85 Q2; the reason is in $log_why)
+log_dir_ok() {
+  local parent=${LOG_DIR%/*} m
+  [[ -n $parent && ! -L $parent && -d $parent && $(stat -c %u "$parent") == 0 \
+     && -z $(find "$parent" -maxdepth 0 -perm /002) ]] || return 1
+  if [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
+    if m=$(mkdir -m 0750 -- "$LOG_DIR" 2>&1); then
+      # chown -h: a symlink swapped in after the mkdir is not followed (root_policy then refuses it)
+      chown -h root:root -- "$LOG_DIR" || return 1
+    elif [[ ! -e $LOG_DIR && ! -L $LOG_DIR ]]; then
+      log_why="cannot create $LOG_DIR (${m##*: })"; return 2
+    fi   # else: created meanwhile by someone else – root_policy below decides
+  fi
+  root_policy d "$LOG_DIR"
+}
+# log_dir_open – open the checked folder as an fd ($log_dfd) and check the HELD folder: a folder
+# ('DIR/.' – a FIFO swapped in is never opened), owner root, nobody else can write, and still the
+# one at $LOG_DIR (not a symlink, same device and inode). From here on only the fd is used.
+log_dir_open() {
+  local m
+  { exec {log_dfd}<"$LOG_DIR/."; } 2>/dev/null || { log_dfd=""; return 1; }
+  m=$(stat -L -c '%u %a' -- "/proc/self/fd/$log_dfd") || return 1
+  [[ -d /proc/self/fd/$log_dfd && ! -L $LOG_DIR && /proc/self/fd/$log_dfd -ef $LOG_DIR && $m =~ ^0\ ([0-7]+)$ ]] \
+    && (( (8#${BASH_REMATCH[1]} & 8#022) == 0 ))
+}
+# log_prune – keep the newest $LOG_KEEP - 1 logs in the HELD folder (names sort by time: fixed
+# width, C collation); runs before the new file is created
+log_prune() {
+  local LC_ALL=C f n d=/proc/self/fd/$log_dfd
+  local -a logs=()
+  [[ -n $log_dfd ]] || return 0
+  for f in "$d"/setup-*.log; do
+    n=${f##*/}
+    if [[ $n =~ ^setup-[0-9]{8}-[0-9]{6}\.log$ && -f $f && ! -L $f ]]; then logs+=("$n"); fi
+  done
+  (( ${#logs[@]} > LOG_KEEP - 1 )) || return 0
+  for n in "${logs[@]:0:${#logs[@]}-(LOG_KEEP-1)}"; do rm -f -- "$d/$n" || true; done
+  return 0
+}
+# log_create PATH – create PATH (a name in the held folder) with noclobber and umask 077 and open
+# it for appending as $log_fd. rc 0 if the fd is a regular file owned by root, mode 600, and is PATH;
+# rc 1 if that check fails (unsafe: setup aborts) – the file just created is removed again (it is
+# ours: same file as the fd); rc 2 if the create itself fails (ENOSPC, EROFS, no inode, an existing
+# name: nothing was opened; setup runs unlogged, D-85 Q2) – bash's error text goes to $log_why.
+# The text is caught in an anonymous pipe (exec {e}<> <(:), both ends held: no temp file, which a
+# full disk could not hold either); without the pipe it goes to the terminal.
+log_create() {
+  local p=$1 c um e="" m=""
+  local -
+  { exec {e}<> <(:); } 2>/dev/null || e=""
+  um=$(umask); umask 077; set -o noclobber
+  if [[ -n $e ]]; then
+    { exec {c}>"$p"; } 2>&"$e" || {
+      umask "$um"; IFS= read -r -t 1 m <&"$e" || true; exec {e}>&-
+      log_why="cannot create $LOG_DIR/${p##*/} (${m##*: })"; return 2; }
+    exec {e}>&-
+  else
+    { exec {c}>"$p"; } || { umask "$um"; log_why="cannot create $LOG_DIR/${p##*/} (error above)"; return 2; }
+  fi
+  umask "$um"
+  exec {log_fd}>>"/proc/self/fd/$c"; exec {c}>&-   # O_APPEND, like tee's -a: no write overwrites another
+  if [[ -f /proc/self/fd/$log_fd && /proc/self/fd/$log_fd -ef $p \
+        && $(stat -L -c '%u %a' -- "/proc/self/fd/$log_fd") == "0 600" ]]; then return 0; fi
+  if [[ /proc/self/fd/$log_fd -ef $p ]]; then rm -f -- "$p" || true; fi
+  exec {log_fd}>&-; log_fd=""
+  return 1
+}
+# log_start ARG… (setup's options) – create the file, write line 1, start tee, set the EXIT trap
+log_start() {
+  local sha opts i n p r=0 m
+  log_dir_ok || r=$?
+  (( r == 2 )) || { (( r == 0 )) && log_dir_open; } \
+    || abort "✗ ABORT: the log folder $LOG_DIR is not a real folder owned by root that only root can write" \
+             "(or ${LOG_DIR%/*} is not root's, or is world-writable) – check: ls -ld ${LOG_DIR%/*} $LOG_DIR" \
+             "a symlink or a foreign folder there is not used; remove it, then run setup again"
+  tee -p -a -- /dev/null </dev/null >/dev/null 2>&1 \
+    || abort "✗ ABORT: 'tee -p' does not work (the run log $LOG_DIR needs a tee with a working -p)"
+  sha=$(sha256sum < "$self_path") && sha=${sha:0:64} && [[ $sha =~ ^[0-9a-f]{64}$ ]] \
+    || abort "✗ ABORT: cannot hash $self_path (for the run log)"
+  if (( $# )); then opts=$(printf ' %q' "$@"); else opts=" (none)"; fi
+  log_t0=$(date +%s)
+  (( r == 0 )) || { log_unlogged; return 0; }
+  log_prune
+  # One name per second: a run in the same second (it fails at setup's lock anyway) waits a second
+  for i in 1 2 3; do
+    n=setup-$(date -u +%Y%m%d-%H%M%S).log; p=/proc/self/fd/$log_dfd/$n   # UTC: names sort by time across DST
+    [[ -e $p || -L $p ]] || break
+    n=""; sleep 1
+  done
+  [[ -n $n ]] || { log_why="no free log name in $LOG_DIR (another run each second?)"; log_unlogged; return 0; }
+  r=0; log_create "$p" || r=$?
+  (( r != 1 )) || abort "✗ ABORT: the new run log $LOG_DIR/$n is not a regular file owned by root with mode 600 (removed again)" \
+                        "check: ls -la $LOG_DIR"
+  (( r == 0 )) || { log_unlogged; return 0; }
+  # line 1; a failed write (full disk) removes the file again – no empty stub – and runs unlogged
+  if ! m=$(printf '%s claude-box-setup start, sha256 %s (%s), options:%s\n' "$(date -Iseconds)" "$sha" "$self_path" "$opts" 2>&1 >&"$log_fd"); then
+    if [[ /proc/self/fd/$log_fd -ef $p ]]; then rm -f -- "$p" || true; fi
+    exec {log_fd}>&-; log_fd=""
+    log_why="cannot write $LOG_DIR/$n (${m##*: })"; log_unlogged; return 0
+  fi
+  exec {log_dfd}<&-; log_dfd=""   # the folder fd is not needed any more (not handed to children)
+  log_file=$LOG_DIR/$n
+  exec {log_out}>&1 {log_err}>&2
+  log_tee_start
+  trap on_exit_all EXIT
+}
+# log_tee_start – setup's stdout and stderr (first set back to the saved terminal copies) into ONE
+# pipe to a new log tee; $log_tee = its PID. tee gets neither saved terminal copy (they are set, so
+# the close cannot fail) nor setup's lock fd 9 (a tee kept alive by a leftover child must not hold
+# the lock); it opens the log through setup's fd (/dev/fd/N: the same file, never the path).
+# INT, TERM and HUP are set to ignored by a FRESH bash ($BASH, setup's own interpreter) right before
+# its exec of tee, not by the process substitution itself: measured on the user's Ubuntu host (GNU
+# bash 5.3.9, D-250, team/host/2026-12-27-ubuntu-H4-sigign-diag.txt), "trap '' INT TERM HUP; exec tee"
+# INSIDE a process substitution leaves SIGINT NOT ignored (SigIgn 0x5005: HUP, QUIT, PIPE, TERM),
+# so a Ctrl-C killed the tee; a plain "trap '' INT; exec …" (no process substitution, as in the
+# fresh bash here) keeps it ignored there (diag case a/c). Box bash 5.2.37 keeps it either way.
+log_tee_start() {
+  exec 1>&"$log_out" 2>&"$log_err"
+  exec > >(exec {log_out}>&- {log_err}>&- 9>&-; exec "$BASH" -c 'trap "" INT TERM HUP; exec tee -p -a -- "$1"' log-tee "/dev/fd/$log_fd") 2>&1
+  log_tee=$!
+}
+# log_tee_revive – the log tee has ended before setup (on_signal: a write to it failed; on_exit_all:
+# it is gone): wait up to 1 s for it to be reaped, note it for the last line ($log_lost: the log is
+# then INCOMPLETE) and start a new tee (log_tee_start), so what follows (the interrupt message, the
+# cleanup hooks' output, the last line) still reaches terminal and log. rc 1 without a run log.
+log_tee_revive() {
+  local i=0 trc=""
+  [[ -n ${log_file:-} && -n ${log_tee:-} ]] || return 1
+  while kill -0 "$log_tee" 2>/dev/null && (( i++ < 10 )); do sleep 0.1; done
+  if ! kill -0 "$log_tee" 2>/dev/null; then wait "$log_tee" 2>/dev/null && trc=0 || trc=$?; fi   # set -e: a status != 0 must not end setup here
+  log_lost="the log tee ended before setup (status ${trc:-unknown}) and was restarted – output written in between is missing"
+  log_tee_start
+}
+# log_unlogged – the log cannot be created or written ($log_why): warn, run on WITHOUT a log (D-85
+# Q2: a full or read-only /var/log must not block e.g. 'setup --usb-dfu off'); the EXIT trap still
+# runs the hooks, and the terminal's last line is 'run not logged: <reason>'. An unsafe folder state
+# is not handled here – that still aborts (log_start).
+log_unlogged() {
+  if [[ -n ${log_dfd:-} ]]; then exec {log_dfd}<&-; log_dfd=""; fi
+  log_nolog=${log_why:-unknown reason}
+  echo "! Warning: run log: $log_nolog – setup goes on WITHOUT a run log" >&2
+  trap on_exit_all EXIT
+}
+# log_end RC – back to the original stdout/stderr (closes setup's end of the pipe), wait for tee to
+# write the rest (at most 5 s), then the last line, through the log's fd; the terminal gets one
+# more line, 'log: <path>' (every logged run: success, abort, Ctrl-C, device-only), or
+# 'log: <path> – INCOMPLETE: <why>' if tee exited non-zero (tee reported a write error, to the log
+# or to the terminal – it cannot tell which: e.g. the disk ran full, tee then stops writing the file,
+# so a gap stays even if space comes back before the end – G5 Franks@opus.2; or the terminal went
+# away and only its copy failed, G6 Bishop N.3), if tee is still running after the wait (later output may
+# be missing), if the tee had died and was restarted (log_tee_revive, $log_lost: listed first), or if
+# the last line could not be written; or 'run not logged: <reason>' (log_unlogged).
+# tee's status: 'wait' on the process substitution's PID (bash 5.1+). Status 127 = cannot tell (e.g.
+# an older bash, or tee already reaped): "tee status unknown", INCOMPLETE as well – a gap cannot be
+# ruled out (G6 Bishop B.2(c)). The tee reasons are also written into the log's own last line
+# ('… done – INCOMPLETE: <why>', G6 Bishop B.2(a)), so the file says it, not only the terminal; the
+# last-line failure itself can only go to the terminal.
+log_end() {
+  local rc=$1 i=0 res=done m why=() trc
+  if [[ -n ${log_nolog:-} ]]; then echo "run not logged: $log_nolog" 2>/dev/null || true; return 0; fi
+  [[ -n $log_file ]] || return 0
+  exec 1>&"$log_out" 2>&"$log_err"
+  [[ -z ${log_lost:-} ]] || why+=("$log_lost")
+  while [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null && (( i++ < 50 )); do sleep 0.1; done
+  if [[ -n $log_tee ]] && kill -0 "$log_tee" 2>/dev/null; then
+    why+=("tee still running after 5 s (a child holds its pipe) – later output may be missing")
+  elif [[ -n $log_tee ]]; then
+    wait "$log_tee" 2>/dev/null; trc=$?
+    if (( trc == 127 )); then
+      why+=("tee status unknown (wait returned 127) – a gap in the log cannot be ruled out")
+    elif (( trc != 0 )); then
+      why+=("tee exited with status $trc – tee reported a write error (log or terminal) during the run (a gap in the log possible)")
+    fi
+  fi
+  (( rc == 0 )) || res="ABORT $rc"
+  if (( ${#why[@]} )); then m=$(printf '%s; ' "${why[@]}"); res="$res – INCOMPLETE: ${m%; }"; fi
+  if ! m=$(printf '%s claude-box-setup end, %s s, %s\n' "$(date -Iseconds)" "$(( $(date +%s) - log_t0 ))" "$res" 2>&1 >&"$log_fd"); then
+    why=("its last line could not be written (${m##*: })" "${why[@]}")
+  fi
+  if (( ${#why[@]} == 0 )); then
+    echo "log: $log_file" 2>/dev/null || true   # terminal only (the log ends with the line above)
+  else
+    m=$(printf '%s; ' "${why[@]}"); echo "log: $log_file – INCOMPLETE: ${m%; }" 2>/dev/null || true
+  fi
+}
+# The one EXIT trap (set by log_start): the registered hooks (on_exit: cleanup), then the log's
+# last line. No second Ctrl-C, hangup or TERM cuts it short; the exit status stays setup's.
+on_exit_all() {
+  local rc=$? h
+  set +e; trap '' PIPE INT HUP TERM
+  if [[ -n ${log_file:-} && -n ${log_tee:-} ]] && ! kill -0 "$log_tee" 2>/dev/null; then log_tee_revive || true; fi
+  for h in "${exit_hooks[@]}"; do "$h" || true; done
+  log_end "$rc"
+}
+# step_ts TEXT – a step-7 sub-step line with the time ("  [HH:MM:SS] TEXT")
+step_ts() { echo "  [$(date +%H:%M:%S)] $*"; }
+
 # STEP 0 – is this script placed so that only root can change it?
 # The file and every folder above it are checked: owned by root, writable for nobody
 # else. Otherwise someone could swap the script before the next sudo.
@@ -1117,11 +1531,18 @@ done
 
 [[ $EUID -eq 0 && -n ${SUDO_USER:-} && $SUDO_USER != root ]] \
   || abort "Please run as a normal user like this: sudo $self_path"
+# From here on every run is logged, or ends with "run not logged: <reason>" (SETUP RUN LOG above) –
+# before the options are read, so a wrong option is logged too
+log_start "$@"
 
 # Options:
 #   --update            build images without cache (current apk/apt packages; pins unchanged)
-#   --show-updates      read-only: print the upstream values for the PINS, change nothing
+#   --show-updates      print the upstream values for the PINS; changes nothing of the box (only
+#                       the run log is written, and a differing installer is kept in /var/tmp)
 #   --plugins-only      build only the plugin images (step 7); proxy and base image stay as they are
+#   --base-only         build the proxy and base image, skip step 7: no plugin image is built,
+#                       verified or removed, project-images and project-manifests/ stay as they are,
+#                       project-plugins and the plugin files are not read. Not with --plugins-only.
 #   --usb-dfu VID:PID   the ONE USB device for 'claude-box-start --usb' (step 6b) –
 #                       VID:PID in bootloader/DFU mode, as lsusb shows it ("ID xxxx:yyyy")
 #   --usb-dfu off       remove the USB enablement
@@ -1136,19 +1557,43 @@ done
 #                       Repeat the option for several boards (at most 4): the given list REPLACES
 #                       the enabled one as a whole – always name all boards you want.
 #   --usb-serial off    remove the serial enablement; without the option: keep it
+#   DEVICE-ONLY RUN: only --usb-dfu and/or --usb-serial (also 'off') given – steps 0–6c as always,
+#   then setup stops: the proxy, base and plugin images (step 7) and $PROJECT_IMAGES stay as they
+#   are. It needs an installed, current box (devices_only_ok: images present, base image's pins and
+#   base-inputs labels equal to this script's) – else it aborts before step 1.
+#   REVOKE-ONLY RUN (B2 revised, G6): a device-only run whose device arguments are ALL 'off'
+#   (--usb-dfu off, --usb-serial off, or both) only removes. It needs only: root and step 0, the run
+#   log, the setup lock (another running setup blocks it), udevadm, and $CONF a root folder (or
+#   absent). It skips the PINS, dependency, podman-version and 4c/4d/4e checks, the user and image
+#   checks (podman info, images present, pins and base-inputs labels) and steps 1–6, and removes only
+#   the udev rule(s) and $CONF/usb-* of the class(es) given 'off': the other class's stored file is
+#   not read (6b/6c skipped for it), so a broken one cannot block it (BO-13). Removing an
+#   enablement never waits for a rebuild. Any VID:PID argument keeps the full checks.
+#   Any other option (also a future one) makes it a normal run: the detection is an allowlist.
+#   Together with --update, --plugins-only or --base-only, or without options: that run as
+#   described above, with the device options applied in steps 6b/6c.
 # Everything is checked here BEFORE setup changes anything.
 build_flags=()
+other_opts=0     # 1 = an option other than --usb-dfu/--usb-serial was given (allowlist below)
 usb_arg=""       # empty = keep existing enablement; "off" = remove; otherwise VID:PID
 serial_args=()   # --usb-serial values: empty = keep existing enablement; (off) = remove; otherwise the new list
 show_updates=0
 plugins_only=0   # --plugins-only: skip the proxy and base image, build only the plugin images (step 7)
-allowed="allowed: [--update] [--plugins-only] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]... | --show-updates"
+base_only=0      # --base-only: build the proxy and base image, skip step 7 (the plugin images)
+allowed="allowed: [--update] [--plugins-only | --base-only] [--usb-dfu VID:PID|off] [--usb-serial VID:PID[:SERIAL]|off]... | --show-updates"
 if [[ $* == --show-updates ]]; then show_updates=1; shift; fi
 [[ " $* " != *" --show-updates "* ]] || abort "--show-updates takes no other option – $allowed"
 while [[ $# -gt 0 ]]; do
+  # Device-only detection is an ALLOWLIST: every option except the device ones (any new one too)
+  # makes the run a normal one. (Values of --usb-dfu/--usb-serial are shifted away in the case.)
+  case $1 in
+    --usb-dfu|--usb-dfu=*|--usb-serial|--usb-serial=*) ;;
+    *) other_opts=1 ;;
+  esac
   case $1 in
     --update)    build_flags=(--no-cache) ;;
     --plugins-only) plugins_only=1 ;;
+    --base-only)    base_only=1 ;;
     --usb-dfu)   [[ $# -ge 2 ]] || abort "--usb-dfu needs a value – $allowed"
                  usb_arg=$2; shift; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
     --usb-dfu=*) usb_arg=${1#--usb-dfu=}; [[ -n $usb_arg ]] || abort "--usb-dfu needs a value – $allowed" ;;
@@ -1160,12 +1605,38 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+(( ! (plugins_only && base_only) )) \
+  || abort "--plugins-only and --base-only exclude each other (nothing changed) – $allowed"
+# Device-only run (see the options above): device options given, nothing else. --update,
+# --plugins-only and --base-only each set other_opts (allowlist above), so with any of them the
+# device options are applied (steps 6b/6c) in an otherwise normal run of that mode.
+devices_only=0
+if (( ! other_opts )) && [[ -n $usb_arg || ${#serial_args[@]} -gt 0 ]]; then devices_only=1; fi
+# Revoke-only run (header, B2 revised): device-only and every device argument given is 'off'
+revoke_only=0
+if (( devices_only )) && [[ -z $usb_arg || $usb_arg == off ]] \
+   && [[ ${#serial_args[@]} -eq 0 || ${serial_args[*]} == off ]]; then revoke_only=1; fi
 if (( show_updates )); then show_updates; exit 0; fi
+# A revoke-only run (header, B2 revised; G6 S-opus.1, BO-13) skips every check before step 1 that is
+# not needed to remove a rule: the PINS here, the dependency list and the podman version, and the
+# folder checks of steps 4c/4d/4e (below). It keeps root and step 0 (above), the run log, the setup
+# lock (below) and revoke_checks (in devices_only_ok: udevadm present, $CONF a root folder or absent).
+if (( ! revoke_only )); then
 pins_ok || abort "✗ ABORT: the PINS at the top of $self_path are not set (B4)" \
                  "get the values: sudo $self_path --show-updates" \
                  "then set them in the reviewed copy, commit, review, install (header of this script)"
+fi
 ALPINE_REF=${ALPINE_TAG%:*}@$ALPINE_DIGEST   # repo@digest: the tag is only for --show-updates
 DEBIAN_REF=${DEBIAN_TAG%:*}@$DEBIAN_DIGEST
+# The pins as the base image's claude-box.pins label must read (Containerfile LABEL; step 7 and the
+# device-only check compare it). A plugin image carries the label of its own build; start (T7b)
+# refuses one whose label differs from the base image's.
+pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
+# image_pins IMAGE – the claude-box.pins label of IMAGE (fails if podman cannot read it). The one
+# reader of that label: the device-only check (the base image, compared with pins_str),
+# --plugins-only (the same) and --base-only (the base image, compared with pins_str, and the plugin
+# images, compared with the base image's label as start does).
+image_pins() { as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$1" 2>/dev/null; }
 # One setup at a time: two runs would build, tag and write $CONF files over each other
 exec 9> /run/claude-box-setup.lock
 flock -n 9 || abort "✗ ABORT: another claude-box-setup is running (lock /run/claude-box-setup.lock)"
@@ -1235,7 +1706,9 @@ if (( ${#serial_args[@]} )) && [[ ${serial_args[*]} != off ]]; then
 fi
 
 # Check dependencies up front – otherwise setup only aborts midway,
-# when the user and sudoers rule have already been created
+# when the user and sudoers rule have already been created. Not in a revoke-only run (see pins_ok
+# above): removing a rule needs no podman, newuidmap, visudo or loginctl.
+if (( ! revoke_only )); then   # (not indented: unchanged; ends after check_4e)
 for c in podman newuidmap newgidmap visudo loginctl ip getent stat awk find sha256sum flock df; do
   command -v "$c" >/dev/null \
     || abort "✗ ABORT: '$c' is missing" \
@@ -1251,6 +1724,243 @@ pv=$(podman --version | awk '{print $NF}')
 check_4c
 check_4d
 check_4e
+fi   # (end of the checks a revoke-only run skips: dependencies, podman version, 4c/4d/4e)
+
+# write_base_ctx DIR – writes the base image's build context into DIR: Containerfile and
+# managed-settings.json (644), box-entry (755). Static text (quoted here-docs, nothing expanded),
+# so the base_inputs_hash of DIR is this script's base-inputs label: the base build (Claude image,
+# step "Build images") and devices_only_ok both write it with this function (BO-10 F.2). The text
+# is not indented (moved here unchanged in BO-11); the function ends at the line
+# '}   # write_base_ctx' (managed-settings.json's own '}' line is inside a here-doc).
+write_base_ctx() {  # write_base_ctx DIR
+local ctx=$1
+cat > "$ctx/Containerfile" <<'EOF'
+ARG DEBIAN_REF
+FROM ${DEBIAN_REF}
+# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
+# (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
+# Without --usb/--serial there is no device in the container – the programs then have no effect.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
+      dfu-util libusb-1.0-0 python3-serial \
+ && rm -rf /var/lib/apt/lists/*
+# Normal user in the container (UID 1000); Claude never runs as root
+# UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
+# (useradd alone would take the next free GID). Step 7 checks both (passwd, group) in every plugin image.
+RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
+# Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
+# COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
+# author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
+# change .git/config in the writable /work) and thereby pose as host-side (git@jonolt.eu).
+# Before installing, therefore ALWAYS review the ENTIRE commit range of a sandbox branch
+# (git diff/log master..<branch>, ALL authors) – never filter via 'git log --author=…'
+# – and do so in /srv/claude-reviewed/<project> after 'claude-box-review', never via
+# host git in the project folder (there the sandbox-changeable .git/config and hooks would apply).
+# Real provenance could only be stamped host-side at fetch/publish.
+# --system writes /etc/gitconfig: baked into the image, read-only, survives the cleaning of
+# /home/box (box-entry only affects the home). Change here if your identity is different.
+RUN git config --system user.name "jonolt" \
+ && git config --system user.email "claude@jonolt.eu"
+# Install Claude Code. The binary goes to /usr/local/bin instead of the home:
+# /home/box later is a volume that is only populated from the image on first start
+# – a binary there would never be renewed on image updates.
+# Download into a file first, then run it: with "curl | bash" a download
+# error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
+# sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
+# EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
+# The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
+# later RUN, so a Claude bump rebuilds only from this step on (in a plugin image: only its final
+# image – its sys and bodies images hold the lines above). Values: PINS in claude-box-setup.
+ARG CLAUDE_VERSION
+ARG INSTALL_SH_URL
+ARG INSTALL_SH_SHA256
+RUN test -n "$CLAUDE_VERSION" \
+ && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
+ && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
+ && HOME=/tmp/i bash /tmp/install.sh "$CLAUDE_VERSION" \
+ && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
+ && rm -rf /tmp/i /tmp/install.sh \
+ && v=$(claude --version) \
+ && if [ "${v%% *}" != "$CLAUDE_VERSION" ]; then echo "Claude Code is '$v', the pin is $CLAUDE_VERSION" >&2; exit 1; fi
+# Fixed rules that settings in the home cannot weaken (the system in the
+# container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
+# servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
+# (none can be added; installed plugins from one do not load; it also turns off the plugin scan
+# of ~/.claude/skills and /work/.claude/skills), disableSideloadFlags rejects
+# --plugin-dir/--plugin-url/--agents, syncClaudeAiPlugins false keeps out the plugins enabled
+# on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
+# A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
+# agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
+# The rm: a plugin image is built on its plugins' bodies image; step 7 aborts if the plugin builds
+# changed anything outside /opt/<name> and their declared @writes (never /etc/claude-code or
+# /etc/claude-box). The folder is rebuilt from nothing below anyway (defence in depth), and step 7
+# checks the result on the mounted image. rm/chmod/mkdir by absolute path: defence in depth – no
+# plugin ENV or PATH is set before the last lines of a plugin image's Containerfile.
+RUN /bin/rm -rf /etc/claude-code
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+# Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
+# (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
+# the image because the system is read-only. Without a mount it stays empty and has no effect.
+RUN : > /etc/claude-code/CLAUDE.md && /bin/chmod 644 /etc/claude-code/CLAUDE.md
+# Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
+# per-session managed-settings drop-in and the team folder are mounted read-only over them.
+# Without --team they stay empty and have no effect. The label tells 'start' they exist.
+RUN /bin/mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
+LABEL claude-box.team-mounts="1"
+# Cleans up the home at start, except for the login
+COPY box-entry /usr/local/bin/box-entry
+# The system in the container is read-only – a self-update would fail.
+# Updates only by rebuilding the image.
+# No telemetry/error reports: the proxy blocks these destinations anyway.
+# Deliberately NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: it also blocks the
+# feature-flag fetch, which disables Remote Control. Claude stays in the box either way.
+ENV DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1
+USER box
+ENTRYPOINT ["/usr/local/bin/box-entry"]
+# By absolute path (start does the same): defence in depth – in a plugin image the plugins' @path
+# folders are in PATH (after the system's).
+CMD ["/usr/local/bin/claude"]
+# The pins this image was built with. 'start' (T7b) compares a plugin image's label with
+# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
+# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
+ARG DEBIAN_REF
+LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
+# The base build's input files that a plugin image takes too (this Containerfile, managed-settings.json,
+# box-entry): sha256 from setup (base_inputs_hash). 'start' (T7b) refuses a plugin image whose label
+# differs from the base image's – a base change without a pin bump, or a plugin image older than this
+# label (rebuild it: sudo claude-box-setup --plugins-only). Declared last: no RUN's cache depends on it.
+ARG BASE_INPUTS
+LABEL claude-box.base-inputs="${BASE_INPUTS}"
+EOF
+cat > "$ctx/managed-settings.json" <<'EOF'
+{
+  "allowManagedHooksOnly": true,
+  "allowManagedPermissionRulesOnly": true,
+  "allowedMcpServers": [],
+  "strictKnownMarketplaces": [],
+  "disableSideloadFlags": true,
+  "syncClaudeAiPlugins": false
+}
+EOF
+cat > "$ctx/box-entry" <<'EOF'
+#!/bin/sh
+# Clean the home (everything except the login) when 'start' sets BOX_WIPE=1 – it does that
+# only for the FIRST session of a batch (counter 0->1). Otherwise a session (e.g. hijacked
+# via prompt injection) could leave hooks, permissions, MCP servers, .bashrc or CLAUDE.md
+# behind that take effect in a later session. Further concurrent sessions
+# (BOX_WIPE=0) share the same home and leave it untouched; 'start --recover' also sets
+# 0 to deliberately keep leftovers of an earlier session.
+# Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
+# MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
+# rm and find by absolute path: in a plugin image the plugins' @path folders are in PATH. PATH
+# itself is left alone – the command below (exec "$@") runs with the image's PATH.
+set -eu
+cd /home/box
+if [ "${BOX_WIPE:-0}" = 1 ]; then
+  # Symlinks at these locations could point elsewhere – remove them
+  for f in .claude .claude.json .claude/.credentials.json; do
+    if [ -L "$f" ]; then /bin/rm -f -- "$f"; fi
+  done
+  /usr/bin/find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec /bin/rm -rf -- {} +
+  if [ -d .claude ]; then
+    /usr/bin/find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec /bin/rm -rf -- {} +
+  fi
+fi
+# Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
+# would otherwise override the -w /work from 'start', and Claude would run in the persistent
+# home volume instead of the short-lived /work tmpfs (without size limit and without noexec).
+cd /work
+exec "$@"
+EOF
+chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
+chmod 755 "$ctx/box-entry"
+}   # write_base_ctx
+
+# Device-only run: it builds no image, so the box must be installed and current already – checked
+# in this order, each with its own hint: the user; claude's runtime dir (linger, step 3) and a
+# podman that answers as claude; both images 'start' needs (podman image exists, as start checks
+# them); the base image's claude-box.pins label equal to this script's pins, then its
+# claude-box.base-inputs label equal to this script's base-inputs hash (both: the checks of step 7
+# with --plugins-only; start compares plugin images against the base image, never the base image
+# against the script – BO-10 F.2). The proxy image has neither label: an older proxy is not detected.
+# Read-only (the base context goes to a temp folder, removed before any abort); before step 1, so
+# nothing is changed when it aborts.
+claude_runtime_dir() { echo "/run/user/$(id -u "$U")"; }
+bctx=""   # devices_only_ok's temp base context, until removed
+bctx_cleanup() { if [[ -n $bctx ]]; then rm -rf -- "$bctx"; bctx=""; fi; }
+# revoke_checks – the only checks of a revoke-only run besides root, step 0, the run log and the setup
+# lock (BO-13, G6 S-opus.1): udevadm present (6b/6c reload the rules with it), $CONF a root-owned
+# folder nobody else can write, or absent (then there is no $CONF/usb-* to remove; a rule file in
+# /etc/udev/rules.d is still removed). User claude, podman and the images are not needed.
+revoke_checks() {
+  command -v udevadm >/dev/null \
+    || abort "✗ ABORT: 'udevadm' is missing (systemd-udev) – a revoke reloads the udev rules with it; nothing changed" \
+             "remove by hand instead: README, 'Revoke-only run' (manual route)"
+  if [[ -e $CONF || -L $CONF ]]; then
+    root_policy d "$CONF" \
+      || abort "✗ ABORT: $CONF is not a root-owned folder nobody else can write (or a symlink) – nothing changed" \
+               "check: ls -ld $CONF"
+  fi
+  return 0
+}
+devices_only_ok() {
+  local img rt bpins bbi want again="then this command again"
+  # A revoke-only run (all device arguments 'off', B2 revised) needs no image, no podman and no user
+  # claude: it only removes the udev rules and $CONF/usb-* – a stale, old (main-era, no labels) or
+  # broken image store, or a box half removed, must never keep a device enabled (G6 S-opus.1)
+  if (( revoke_only )); then revoke_checks; return 0; fi
+  id "$U" &>/dev/null \
+    || abort "✗ ABORT: device options alone build no images, but user '$U' does not exist yet (first install)" \
+             "run first: sudo claude-box-setup   (without options), $again"
+  rt=$(claude_runtime_dir)
+  [[ -d $rt ]] \
+    || abort "✗ ABORT: device options alone need podman as '$U', but its runtime dir $rt does not exist" \
+             "(linger not enabled yet, or the user session is not up) – check: loginctl show-user $U -p Linger" \
+             "run plain: sudo claude-box-setup   (step 3 enables linger), $again"
+  as_claude podman info --format '{{.Host.NetworkBackend}}' >/dev/null 2>&1 \
+    || abort "✗ ABORT: device options alone need podman as '$U', but 'podman info' as $U fails" \
+             "check: sudo -u $U XDG_RUNTIME_DIR=$rt podman info" \
+             "(images were not checked – this is not the same as a missing image)"
+  for img in "$IMAGE" "$PROXY_IMAGE"; do
+    as_claude podman image exists "$img" \
+      || abort "✗ ABORT: device options alone build no images, but $img does not exist (first install?)" \
+               "run first: sudo claude-box-setup   (without options; it keeps the stored devices), $again"
+  done
+  bpins=$(image_pins "$IMAGE") || bpins=""
+  [[ $bpins == "$pins_str" ]] \
+    || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built with other pins than this script's" \
+             "image: ${bpins@Q}" "pins:  $pins_str" \
+             "run plain: sudo claude-box-setup   (rebuilds the images with these pins), $again" \
+             "or, without rebuilding the plugin images: sudo claude-box-setup --base-only <the same --usb-… options>" \
+             "(only removing an enablement – all device options 'off' – needs no current image)"
+  # … and from this script's base input files (Containerfile, managed-settings.json, box-entry):
+  # a reviewed setup that changes one of them without a pin bump (e.g. a fixed rule) must not leave
+  # the old base running behind a "devices only" line. The context is written as the base build
+  # writes it (write_base_ctx) and hashed the same way. A failing write (/tmp full) ends the run
+  # by set -e; the EXIT trap's hook bctx_cleanup then removes the temp folder (G6 triage; on_exit
+  # is not registered yet).
+  exit_hooks+=(bctx_cleanup); bctx=$(mktemp -d)   # hook first: no signal window after mktemp (G6 F.2-RT; bctx_cleanup takes an empty bctx)
+  write_base_ctx "$bctx"
+  want=$(base_inputs_hash "$bctx") || want=""
+  bctx_cleanup
+  [[ -n $want ]] || abort "✗ ABORT: cannot hash the base image's build inputs (a temp folder in ${TMPDIR:-/tmp})"
+  bbi=$(image_base_inputs "$IMAGE") || bbi=""
+  [[ $bbi == "$want" ]] \
+    || abort "✗ ABORT: device options alone build no images, but the base image $IMAGE was built from other input files than this script's" \
+             "(Containerfile, managed-settings.json, box-entry – or by a setup older than the base-inputs label)" \
+             "image:  ${bbi@Q}" "script: $want" \
+             "run plain: sudo claude-box-setup   (rebuilds the images from these files), $again" \
+             "or, without rebuilding the plugin images: sudo claude-box-setup --base-only <the same --usb-… options>" \
+             "(only removing an enablement – all device options 'off' – needs no current image)"
+  # Its build time goes on the "devices only" line, so an old image shows (G5 Franks@opus.4).
+  # Information only – unreadable is "unknown"; printable characters, at most 40.
+  base_created=$(as_claude podman image inspect --format '{{.Created}}' "$IMAGE" 2>/dev/null | head -1 \
+                 | LC_ALL=C tr -cd '[:print:]' | cut -c1-40) || base_created=""
+  return 0
+}
+base_created=
+if (( devices_only )); then devices_only_ok; fi
 
 # Image removal (step 7) works on IDs, never on names: the KEEP set is every ID in $PROJECT_IMAGES
 # (proj_image) and the base image (base_id). A cached rebuild can give a build the ID of a live
@@ -1388,6 +2098,36 @@ ours_stale_ctr() {
   fi
   return 1
 }
+# last_build_bin – sets old_bin: the recorded sha256 of the Claude binary for $CLAUDE_VERSION in
+# $CONF/build-manifest ("" if there is no record, or none for this version). A record that EXISTS
+# but is empty, truncated (no 'claude binary:' line at all), not a regular file or unreadable is
+# "cannot read" (G6 S-opus.3): otherwise it would silently restart trust on first use.
+last_build_bin() {
+  local f=$CONF/build-manifest
+  old_bin=""
+  [[ -e $f || -L $f ]] || return 0
+  [[ -f $f && ! -L $f && -s $f ]] && grep -qE '^claude binary: [^ ]+ sha256 [0-9a-f]{64}$' -- "$f" \
+    && old_bin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$f") \
+    || abort "✗ ABORT: cannot read the last build record $f (empty, truncated, not a regular file or unreadable) – not used" \
+             "check it: ls -l $f" \
+             "lost by mistake: restore it (backup) and run setup again; to start a new record on purpose (the Claude" \
+             "binary is then trusted on first use again): sudo mv $f $f.old, then run setup again"
+  return 0
+}
+# store_avail DIR – free bytes on DIR's filesystem (df), digits only, or fail
+store_avail() { local a; a=$(df -B1 --output=avail "$1" | tail -1 | tr -d ' ') && [[ $a =~ ^[0-9]+$ ]] && echo "$a"; }
+# space_check WHAT NEED – abort before WHAT if claude's podman storage has less than NEED bytes free
+space_check() {
+  local what=$1 need=$2 st avail
+  st=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers
+  [[ -d $st ]] || st=$(getent passwd "$U" | cut -d: -f6)
+  avail=$(store_avail "$st") || abort "✗ ABORT: cannot read the free space in $st (before $what)"
+  (( avail >= need )) \
+    || abort "✗ ABORT: only $(( avail / 1000000000 )) GB free in $st, need at least $(( need / 1000000000 )) GB before $what – nothing built" \
+             "free space there (unused images: sudo -u $U podman images; remove one with: sudo -u $U podman rmi <ID> –" \
+             "without --force, never 'prune'), then run setup again"
+  return 0
+}
 # stale_build_containers – remove leftover buildah working containers of setup's builds (an aborted
 # or killed 'podman build' leaves them, mounted, and they hold their image: rmi is refused) – only
 # those ours_stale_ctr accepts; anything odd is skipped. 'rm --force': a plain rm refuses a mounted
@@ -1429,13 +2169,33 @@ on_exit() {
   rm -rf "$tmp" "$ctx" "$snap" "$pwork" || true
 }
 
-trap on_exit EXIT
+exit_hooks+=(on_exit)   # run by the EXIT trap (on_exit_all, set by log_start), before the log's last line
 
 # Plugins (step 7): read the mapping and the plugin files ONCE now – a bad file aborts before
 # anything changes, and step 7 builds exactly what was checked here.
+# --base-only skips step 7, the only user of the snapshot: the mapping and the plugin files are not
+# read at all, so a broken plugin file or mapping line does not block a base rebuild. Nothing is
+# built from them in this run; start checks them itself (T7b), the next run without --base-only
+# checks them here again. (PROJECTS stays empty.)
+# A device-only run has no step 7 either: the mapping, the plugin files and $PROJECT_IMAGES are not
+# read (a broken one cannot block it); its snapshot folder stays empty (on_exit removes it). It
+# prints nothing here. (--base-only with device options is NOT device-only: it builds proxy and
+# base, so it is a --base-only run and prints the --base-only line.)
 snap=$(mktemp -d)
-plugins_snapshot "$snap"
-(( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
+if (( base_only || devices_only )); then
+  (( ! base_only )) || echo "  plugins: --base-only – $PROJECT_PLUGINS and the plugin files not read (step 7 is skipped)"
+else
+  plugins_snapshot "$snap"
+  (( ${#PROJECTS[@]} == 0 )) || echo "  plugins: ${#PROJECTS[@]} project(s) mapped in $PROJECT_PLUGINS – checked, built in step 7"
+  # $PROJECT_IMAGES as step 7 reads it (read_project_images, same test): a bad one aborts HERE,
+  # before step 1 – not after the base build and go-live. (--base-only only reports it, in step 7.)
+  if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]]; then
+    root_policy f "$PROJECT_IMAGES" \
+      || abort "✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink) – nothing changed" \
+               "make it a regular file, owner root, mode 644 (a symlink: replace it by the file), then run setup again"
+  fi
+  empty_mapping_check "$snap/project-plugins"   # an emptied mapping does not unmap everything (G6 S-sonnet.4)
+fi
 
 # STEP 1 – dedicated user "claude"
 # Why: if Claude breaks out of the container, it is only this user on the host –
@@ -1443,6 +2203,9 @@ plugins_snapshot "$snap"
 # (no supplementary groups like wheel or docker that grant root-like privileges).
 # It can however read everything on the host that is world-readable – hence step 4.
 # --create-home: Podman stores images and volumes in /home/claude/.local/share/containers
+# A revoke-only run (all device arguments 'off', header) skips steps 1–6: it writes nothing but the
+# udev rules and $CONF/usb-* (6b/6c); revoke_checks checked udevadm and $CONF (user claude: not needed).
+if (( ! revoke_only )); then   # (not indented: steps 1–6 unchanged; ends before session_lock_held)
 id "$U" &>/dev/null || useradd --create-home --user-group --shell /usr/sbin/nologin "$U"
 # If "claude" already existed, check whether it really is that harmless
 [[ $(id -nG "$U") == "$U" ]] \
@@ -1511,19 +2274,26 @@ fi
 # so permissions AND ACLs count.
 # r = list contents, x = change into it (already enough to read known files)
 # Not checked: other world-readable locations (/mnt, /srv, /run/media, …).
+# check_4_home HOME – aborts if "$U" can read or enter HOME (can_access_as); a function so that
+# tests/setup-mock.sh can run it
+check_4_home() {
+  local home=$1 mode
+  # Otherwise a broken sudo would pass as "no access"
+  ( log_fds_close; sudo -u "$U" true ) || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
+  access_probe_check
+  if can_access_as "$U" "$home"; then
+    mode=$(stat -c %a "$home")
+    abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"); found by: $caa_why)" \
+            "Fix – one of the two options, then run setup again:" \
+            "  a) lock out only '$U', all other permissions stay (ACL):" \
+            "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \
+            "  b) take access away from all other users:" \
+            "       chmod 700 '$home'                    undo: chmod $mode '$home'"
+  fi
+}
 home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
 [[ -n $home && -d $home ]] || abort "4 ✗ ABORT: home of '$SUDO_USER' not found"
-# Otherwise a broken sudo would pass as "no access"
-sudo -u "$U" true || abort "4 ✗ ABORT: commands cannot be run as '$U' (sudo -u $U)"
-if sudo -u "$U" test -r "$home" || sudo -u "$U" test -x "$home"; then
-  mode=$(stat -c %a "$home")
-  abort "4 ✗ ABORT: '$U' can read or enter $home ($(stat -c %A "$home"))" \
-          "Fix – one of the two options, then run setup again:" \
-          "  a) lock out only '$U', all other permissions stay (ACL):" \
-          "       sudo setfacl -m u:$U:--- '$home'      undo: sudo setfacl -x u:$U '$home'" \
-          "  b) take access away from all other users:" \
-          "       chmod 700 '$home'                    undo: chmod $mode '$home'"
-fi
+check_4_home "$home"
 echo "4 ✓ '$U' has no access to $home"
 
 # STEP 4b – shared working directory /srv/claude-work
@@ -1673,7 +2443,11 @@ echo "5 ✓ /etc/sudoers.d/claude-box: $rule (with use_pty)"
 # answers no external names – not even for the proxy attached to this network.
 # Fixed IPs and --disable-dns only exist with the netavark network backend, not with the
 # old CNI (some Debian upgrades).
-backend=$(as_claude podman info --format '{{.Host.NetworkBackend}}')
+# (a failing 'podman info' gets its own hint, as in devices_only_ok – not a bare set -e exit; G6 S-opus.5)
+backend=$(as_claude podman info --format '{{.Host.NetworkBackend}}') \
+  || abort "6 ✗ ABORT: 'podman info' as $U fails (podman's message above, if any) – nothing built yet" \
+           "check: sudo -u $U XDG_RUNTIME_DIR=/run/user/$uid podman info" \
+           "(storage or runtime dir broken? subuid change without 'podman system migrate'? – then run setup again)"
 [[ $backend == netavark ]] \
   || abort "6 ✗ ABORT: Podman uses the network backend '$backend', netavark is required" \
              "Debian/Ubuntu: sudo apt install netavark, then as claude: podman system reset"
@@ -1760,18 +2534,49 @@ as_claude podman network exists "$NET" \
 echo "6 ✓ network '$NET' ($NET_SUBNET, internal, without DNS), proxy DNS: $dns, settings in $CONF/"
 # Image plugins (step 7): the folder for the plugin files and an empty mapping to fill in
 install -d -m 755 -o root -g root "$PLUGIN_DIR"
-if [[ ! -e $PROJECT_PLUGINS ]]; then
-  cat > "$PROJECT_PLUGINS" <<'EOF'
+# Only on a first install: in no mode is the template created when plugin images exist
+# ($PROJECT_IMAGES or $PROJECT_MANIFESTS/) – an EMPTY mapping (with '# unmap-all') unmaps every project in the next
+# full or --plugins-only run. Step 7 prints the notice instead (unmap_projects, base_only_step7).
+# (a dangling symlink counts as present, as in plugins_snapshot: never written through)
+plugins_template=0
+if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]]; then
+  plugins_template=1
+  if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    plugins_template=0
+  fi
+fi
+# (unquoted here-doc: only $REVIEWED_ROOT, $WORK_ROOT and $PLUGIN_DIR expand – no other $, \ or `)
+if (( plugins_template )); then
+  cat > "$PROJECT_PLUGINS" <<EOF
 # Image plugins per project (claude-box-setup step 7). One line per project:
 #   project: plugin plugin …
 # The line order is the build order; a plugin's @depends must come earlier on its line.
-# Plugin files: /etc/claude-box/plugins/<name>.plugin – install them from your REVIEWED copy:
-#   sudo install -m 644 plugins/<name>.plugin /etc/claude-box/plugins/
+# Plugin files: $PLUGIN_DIR/<name>.plugin – install them from your REVIEWED copy only
+# (never from $WORK_ROOT/…, which the sandbox can write), e.g. for the plugins of this repo:
+#   sudo install -m 644 $REVIEWED_ROOT/claude-box/plugins/<name>.plugin $PLUGIN_DIR/
 # Then: sudo claude-box-setup --plugins-only. Example:
 # myproject: hello
 EOF
   chown root:root "$PROJECT_PLUGINS"; chmod 644 "$PROJECT_PLUGINS"
 fi
+fi   # revoke_only (steps 1–6 skipped)
+
+# session_lock_held FILE – true only if a lock file of claude-box-start (FILE: a regular file, no
+# symlink) is held by a running session; the probe of steps 6b and 6c (the rules for it are at the
+# 6c caller: runs as $SUDO_USER, read-only open, shared non-blocking try, 5 s, last line "held").
+session_lock_held() {
+  local f=$1 lock_state="" lock_probe
+  [[ -f $f && ! -L $f ]] || return 1
+  # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+  lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$f")
+  if command -v setpriv >/dev/null; then
+    lock_state=$(log_fds_close; setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
+                   -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+  elif command -v runuser >/dev/null; then
+    lock_state=$(log_fds_close; runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
+  fi
+  [[ ${lock_state##*$'\n'} == held ]]
+}
 
 # STEP 6b – enable ONE USB device for 'claude-box-start --usb' (udev rule)
 # Why: for reverse engineering, Claude must talk to a microcontroller's bootloader via
@@ -1789,6 +2594,12 @@ fi
 # Which VID:PID? '--usb-dfu VID:PID' sets it, '--usb-dfu off' removes rule and
 # enablement, without --usb-dfu the existing one from $CONF/usb-dfu stays (rule is rewritten).
 UDEV_RULE=/etc/udev/rules.d/71-claude-box-dfu.rules
+# A revoke-only run without --usb-dfu (only '--usb-serial off') skips 6b: the stored usb-dfu is not
+# read, checked or rewritten – a broken one must not block removing the serial rule (G6 S-opus.5,
+# D-opus.3; BO-13)
+if (( revoke_only )) && [[ -z $usb_arg ]]; then
+  echo "6b ✓ USB: not changed (this run only removes the serial enablement; $CONF/usb-dfu not read)"
+else   # (not indented: 6b unchanged; ends before the 6c header)
 # Read the existing VID:PID – to keep it and because udev must also reset its node
 # (otherwise an old device still plugged in would keep the owner "$U" until unplugged)
 old=""
@@ -1810,6 +2621,16 @@ case $usb_arg in
 esac
 if [[ -n $USB_DFU || -e $UDEV_RULE || -e $CONF/usb-dfu ]]; then
   command -v udevadm >/dev/null || abort "6b ✗ ABORT: 'udevadm' is missing (systemd-udev)"
+  # A running --usb session holds start's $lockdir/claude-box.usb.lock (exclusive, for the whole
+  # session) and was handed the device node at its start. The udev trigger below re-applies the
+  # rules to that node: with a changed or removed VID:PID it falls back to its default owner, and
+  # the session can lose access – also in the middle of a DFU flash (G5 D-opus.3). Notice only, as
+  # in 6c (same probe, same limits: only the default runtime dir /run/user/<uid> is looked at).
+  usb_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.usb.lock
+  if session_lock_held "$usb_lock"; then
+    echo "! Warning: a --usb session is running – the device's node is reset now; that session may lose access"
+    echo "  to it (also mid-flash) – if it does, re-plug the device and restart that session"
+  fi
   if [[ -n $USB_DFU ]]; then
     # Write to temp files first, then root-owned to the destination (like sudoers in step 5)
     rm -f -- "$tmp"   # temp file from step 5 (otherwise it would be left behind)
@@ -1840,9 +2661,15 @@ if [[ -n $USB_DFU || -e $UDEV_RULE || -e $CONF/usb-dfu ]]; then
   else
     echo "6b ✓ USB: no enablement (rule and $CONF/usb-dfu removed)"
   fi
+elif [[ $usb_arg == off ]]; then
+  # 'off' with nothing left to remove (G5 D-opus.5): e.g. an earlier 'off' was interrupted after
+  # the files were removed but before the udev trigger – a device still plugged in may then still be
+  # owned by "$U" (until it is re-plugged); setup no longer knows its VID:PID
+  echo "6b ✓ USB: no enablement (nothing was enabled – a device that was enabled before: re-plug the device to drop access)"
 else
   echo "6b ✓ USB: no enablement (enable with: sudo claude-box-setup --usb-dfu VID:PID)"
 fi
+fi   # (end of 6b; skipped in a revoke-only run without --usb-dfu)
 
 # STEP 6c – enable the USB serial port(s) for 'claude-box-start --serial' (udev rule)
 # Why: firmware debugging needs the board's UART (logs, esptool flash/reset via DTR/RTS), and
@@ -1939,6 +2766,12 @@ serial_report() {
   done
   return 0
 }
+# A revoke-only run without --usb-serial (only '--usb-dfu off') skips 6c in the same way: the stored
+# usb-serial is not read, checked or rewritten – a broken one must not turn a done DFU removal into
+# an ABORT (G6 S-sonnet.6; BO-13)
+if (( revoke_only )) && (( ! ${#serial_args[@]} )); then
+  echo "6c ✓ serial: not changed (this run only removes the USB (DFU) enablement; $CONF/usb-serial not read)"
+else   # (not indented: 6c unchanged; ends before the device-only stop)
 old_serial=()
 if [[ -e $CONF/usb-serial ]]; then
   mapfile -t old_serial < <(entries "$CONF/usb-serial" | tr -d '[:blank:]\r')
@@ -1999,20 +2832,9 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
   # very instant can abort with "another --serial session is already using the port(s)" – start
   # it again.
   serial_lock=/run/user/$(id -u "$SUDO_USER")/claude-box.serial.lock
-  if [[ -f $serial_lock && ! -L $serial_lock ]]; then
-    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
-    lock_probe=(timeout 5 bash -c 'exec 3<"$1" || exit 2; flock -n -s 3; [[ $? != 1 ]] || echo held' _ "$serial_lock")
-    lock_state=
-    if command -v setpriv >/dev/null; then
-      lock_state=$(setpriv --reuid="$(id -u "$SUDO_USER")" --regid="$(id -g "$SUDO_USER")" --init-groups \
-                     -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
-    elif command -v runuser >/dev/null; then
-      lock_state=$(runuser -u "$SUDO_USER" -- "${lock_probe[@]}" 2>/dev/null 9>&-) || true
-    fi
-    if [[ ${lock_state##*$'\n'} == held ]]; then
-      echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
-      echo "  a removed board may lose access in that session"
-    fi
+  if session_lock_held "$serial_lock"; then
+    echo "! Warning: a --serial session is running – changes take effect only after it is restarted;"
+    echo "  a removed board may lose access in that session"
   fi
   if (( ${#USB_SERIAL[@]} )); then
     rm -f -- "$tmp"
@@ -2055,6 +2877,21 @@ if (( ${#USB_SERIAL[@]} )) || [[ -e $SERIAL_RULE || -e $CONF/usb-serial ]]; then
 else
   echo "6c ✓ serial: no enablement (enable with: sudo claude-box-setup --usb-serial VID:PID:SERIAL (find the values with: claude-box-start --list-serial))"
 fi
+fi   # (end of 6c; skipped in a revoke-only run without --usb-serial)
+
+# DEVICE-ONLY RUN: stop after step 6c – no proxy/base build, no step 7 (no plugin build, no
+# cleanup of stale build containers or images, $PROJECT_IMAGES and the build records untouched).
+# The EXIT trap still removes the temp files of steps 5–6c.
+if (( devices_only )); then
+  if (( revoke_only )); then
+    echo "  devices only, all 'off' – steps 1–6 skipped, images not checked or changed (rebuild: sudo claude-box-setup)"
+    echo "Start with: claude-box-start"
+    exit 0
+  fi
+  echo "  devices only – proxy, base and plugin images unchanged (base image built ${base_created:-unknown}; rebuild: sudo claude-box-setup)"
+  echo "Start with: claude-box-start"
+  exit 0
+fi
 
 # Build images (part of setup, but already runs as "claude", not as root)
 # They end up in the Podman storage of "claude" – root does not see them, 'start' (as claude) does.
@@ -2063,6 +2900,14 @@ fi
 if (( plugins_only )); then
   echo "  --plugins-only: proxy and base image not built (they stay as they are)"
 else   # (not indented: the base build below is unchanged)
+# Free space before the proxy and base builds (G6 S-opus.5): step 7's floor (SPACE_MIN) and its df
+# reader (store_avail); a full disk would otherwise fail inside 'podman build' with its own message.
+space_check "the proxy and base image builds" "$SPACE_MIN"
+# From here until the go-live, an abort untags the :new names and removes leftover build
+# containers (on_exit, as for a plugin build in step 7; G6 S-sonnet.3): no stale :new stays behind.
+# The images already built are NOT removed (G6 S-sonnet.7, documented in the README): a cached
+# rebuild can give :new the ID of the live proxy/base image, and removing that by ID would take it.
+building_tags=("$PROXY_IMAGE:new" "$IMAGE:new")
 # Proxy image: Alpine with tinyproxy (filter by hostname) and socat (for forwards).
 # Bump the Alpine pin regularly (PINS at the top) – tinyproxy is the only part processing foreign
 # network traffic, and security updates only exist for supported versions.
@@ -2115,146 +2960,18 @@ fi   # plugins_only
 
 # Claude image: a Debian with Claude Code, git and dfu-util in it
 ctx=$(mktemp -d); chmod 755 "$ctx"
-cat > "$ctx/Containerfile" <<'EOF'
-ARG DEBIAN_REF
-FROM ${DEBIAN_REF}
-# dfu-util + libusb: for 'claude-box-start --usb' (bootloader in DFU mode). python3-serial
-# (pyserial, incl. miniterm): for 'claude-box-start --serial' – read logs, reset via DTR/RTS.
-# Without --usb/--serial there is no device in the container – the programs then have no effect.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git \
-      dfu-util libusb-1.0-0 python3-serial \
- && rm -rf /var/lib/apt/lists/*
-# Normal user in the container (UID 1000); Claude never runs as root
-# UID AND GID 1000, explicitly: start/verify map the user with keep-id:uid=1000,gid=1000
-# (useradd alone would take the next free GID). Step 7 checks both (passwd, group) in every plugin image.
-RUN groupadd -g 1000 box && useradd -m -u 1000 -g 1000 box
-# Git identity for commits created IN the container: the email address claude@jonolt.eu is only a
-# COSMETIC default, NOT a provenance or security boundary. Code in the sandbox can freely forge the
-# author (git -c user.email=…, GIT_AUTHOR_EMAIL/GIT_COMMITTER_EMAIL, or
-# change .git/config in the writable /work) and thereby pose as host-side (git@jonolt.eu).
-# Before installing, therefore ALWAYS review the ENTIRE commit range of a sandbox branch
-# (git diff/log master..<branch>, ALL authors) – never filter via 'git log --author=…'
-# – and do so in /srv/claude-reviewed/<project> after 'claude-box-review', never via
-# host git in the project folder (there the sandbox-changeable .git/config and hooks would apply).
-# Real provenance could only be stamped host-side at fetch/publish.
-# --system writes /etc/gitconfig: baked into the image, read-only, survives the cleaning of
-# /home/box (box-entry only affects the home). Change here if your identity is different.
-RUN git config --system user.name "jonolt" \
- && git config --system user.email "claude@jonolt.eu"
-# Install Claude Code. The binary goes to /usr/local/bin instead of the home:
-# /home/box later is a volume that is only populated from the image on first start
-# – a binary there would never be renewed on image updates.
-# Download into a file first, then run it: with "curl | bash" a download
-# error would go unnoticed (the pipe's exit code is bash's). The installer must have the pinned
-# sha256 (an empty pin fails too) and installs the pinned version; the version is then checked
-# EXACTLY (2.1.3 must not pass for 2.1.33). HOME=/tmp/i: the install line reads the link there.
-# The pins are declared HERE, not after FROM: a declared ARG is part of the cache key of every
-# later RUN, so a Claude bump rebuilds only from this step on (in a plugin image: only its final
-# image – its sys and bodies images hold the lines above). Values: PINS in claude-box-setup.
-ARG CLAUDE_VERSION
-ARG INSTALL_SH_URL
-ARG INSTALL_SH_SHA256
-RUN test -n "$CLAUDE_VERSION" \
- && curl --proto =https --proto-redir =https -fsSL "$INSTALL_SH_URL" -o /tmp/install.sh \
- && echo "$INSTALL_SH_SHA256  /tmp/install.sh" | sha256sum -c - \
- && HOME=/tmp/i bash /tmp/install.sh "$CLAUDE_VERSION" \
- && install -m 755 "$(readlink -f /tmp/i/.local/bin/claude)" /usr/local/bin/claude \
- && rm -rf /tmp/i /tmp/install.sh \
- && v=$(claude --version) \
- && if [ "${v%% *}" != "$CLAUDE_VERSION" ]; then echo "Claude Code is '$v', the pin is $CLAUDE_VERSION" >&2; exit 1; fi
-# Fixed rules that settings in the home cannot weaken (the system in the
-# container is read-only, Claude cannot change the file). Besides hooks, permission rules and MCP
-# servers they shut out Claude Code PLUGINS: strictKnownMarketplaces [] admits no marketplace
-# (none can be added; installed plugins from one do not load; it also turns off the plugin scan
-# of ~/.claude/skills and /work/.claude/skills), disableSideloadFlags rejects
-# --plugin-dir/--plugin-url/--agents, syncClaudeAiPlugins false keeps out the plugins enabled
-# on your claude.ai account (the box keeps the login; that route ignores the marketplace list).
-# A plugin could otherwise bring its own agents, hooks and skills – e.g. past a --team session's
-# agent list. Toolchains come as image plugins (T7), not as Claude Code plugins.
-# The rm: a plugin image is built on its plugins' bodies image; step 7 aborts if the plugin builds
-# changed anything outside /opt/<name> and their declared @writes (never /etc/claude-code or
-# /etc/claude-box). The folder is rebuilt from nothing below anyway (defence in depth), and step 7
-# checks the result on the mounted image. rm/chmod/mkdir by absolute path: defence in depth – no
-# plugin ENV or PATH is set before the last lines of a plugin image's Containerfile.
-RUN /bin/rm -rf /etc/claude-code
-COPY managed-settings.json /etc/claude-code/managed-settings.json
-# Empty placeholder for the session file: 'claude-box-start' mounts a per-session CLAUDE.md
-# (managed memory: facts about the session) read-only over it. The mountpoint has to exist in
-# the image because the system is read-only. Without a mount it stays empty and has no effect.
-RUN : > /etc/claude-code/CLAUDE.md && /bin/chmod 644 /etc/claude-code/CLAUDE.md
-# Empty mountpoints for 'claude-box-start --team': the team's agent files (managed agents), the
-# per-session managed-settings drop-in and the team folder are mounted read-only over them.
-# Without --team they stay empty and have no effect. The label tells 'start' they exist.
-RUN /bin/mkdir -p /etc/claude-code/.claude/agents /etc/claude-code/managed-settings.d /etc/claude-box/team
-LABEL claude-box.team-mounts="1"
-# Cleans up the home at start, except for the login
-COPY box-entry /usr/local/bin/box-entry
-# The system in the container is read-only – a self-update would fail.
-# Updates only by rebuilding the image.
-# No telemetry/error reports: the proxy blocks these destinations anyway.
-# Deliberately NOT CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: it also blocks the
-# feature-flag fetch, which disables Remote Control. Claude stays in the box either way.
-ENV DISABLE_AUTOUPDATER=1 \
-    DISABLE_TELEMETRY=1 \
-    DISABLE_ERROR_REPORTING=1
-USER box
-ENTRYPOINT ["/usr/local/bin/box-entry"]
-# By absolute path (start does the same): defence in depth – in a plugin image the plugins' @path
-# folders are in PATH (after the system's).
-CMD ["/usr/local/bin/claude"]
-# The pins this image was built with. 'start' (T7b) compares a plugin image's label with
-# the base image's: different = the plugin image is older (not rebuilt since a pin bump) → start
-# refuses to run it (rebuild it: sudo claude-box-setup --plugins-only).
-ARG DEBIAN_REF
-LABEL claude-box.pins="${DEBIAN_REF} ${CLAUDE_VERSION} ${INSTALL_SH_URL} ${INSTALL_SH_SHA256}"
-EOF
-cat > "$ctx/managed-settings.json" <<'EOF'
-{
-  "allowManagedHooksOnly": true,
-  "allowManagedPermissionRulesOnly": true,
-  "allowedMcpServers": [],
-  "strictKnownMarketplaces": [],
-  "disableSideloadFlags": true,
-  "syncClaudeAiPlugins": false
-}
-EOF
-cat > "$ctx/box-entry" <<'EOF'
-#!/bin/sh
-# Clean the home (everything except the login) when 'start' sets BOX_WIPE=1 – it does that
-# only for the FIRST session of a batch (counter 0->1). Otherwise a session (e.g. hijacked
-# via prompt injection) could leave hooks, permissions, MCP servers, .bashrc or CLAUDE.md
-# behind that take effect in a later session. Further concurrent sessions
-# (BOX_WIPE=0) share the same home and leave it untouched; 'start --recover' also sets
-# 0 to deliberately keep leftovers of an earlier session.
-# Kept: ~/.claude/.credentials.json (login) and ~/.claude.json (account, onboarding).
-# MCP servers, hooks and permissions in ~/.claude.json are locked by managed-settings.json.
-# rm and find by absolute path: in a plugin image the plugins' @path folders are in PATH. PATH
-# itself is left alone – the command below (exec "$@") runs with the image's PATH.
-set -eu
-cd /home/box
-if [ "${BOX_WIPE:-0}" = 1 ]; then
-  # Symlinks at these locations could point elsewhere – remove them
-  for f in .claude .claude.json .claude/.credentials.json; do
-    if [ -L "$f" ]; then /bin/rm -f -- "$f"; fi
-  done
-  /usr/bin/find . -mindepth 1 -maxdepth 1 ! -name .claude ! -name .claude.json -exec /bin/rm -rf -- {} +
-  if [ -d .claude ]; then
-    /usr/bin/find .claude -mindepth 1 -maxdepth 1 ! -name .credentials.json -exec /bin/rm -rf -- {} +
-  fi
-fi
-# Change into the empty working directory. The 'cd /home/box' above (needed for cleaning up)
-# would otherwise override the -w /work from 'start', and Claude would run in the persistent
-# home volume instead of the short-lived /work tmpfs (without size limit and without noexec).
-cd /work
-exec "$@"
-EOF
-chmod 644 "$ctx/Containerfile" "$ctx/managed-settings.json"
-chmod 755 "$ctx/box-entry"
+write_base_ctx "$ctx"   # Containerfile, managed-settings.json, box-entry (the function is above devices_only_ok)
+# The claude-box.base-inputs label of this run (base image and, in step 7, every plugin final image);
+# in every mode: --plugins-only compares it with the live base image's label
+base_inputs=$(base_inputs_hash "$ctx") || abort "✗ ABORT: cannot hash the base image's build inputs ($ctx)"
 if (( ! plugins_only )); then   # (not indented: unchanged base build)
 podman_build "$IMAGE:new" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
   --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
-  --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -t "$IMAGE:new" "$ctx"
+  --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" -t "$IMAGE:new" "$ctx"
 base_ok "$IMAGE:new" "$DEBIAN_REF" || abort "✗ ABORT: $IMAGE:new does not sit on the pinned base $DEBIAN_REF – not used"
+nbi=$(image_base_inputs "$IMAGE:new") || nbi=""
+[[ $nbi == "$base_inputs" ]] \
+  || abort "✗ ABORT: $IMAGE:new carries the base-inputs label ${nbi@Q}, not this run's $base_inputs – not used"
 version=$(as_claude podman run --rm --pull=never --network none --entrypoint claude "$IMAGE:new" --version)
 [[ ${version%% *} == "$CLAUDE_VERSION" ]] \
   || abort "✗ ABORT: $IMAGE:new has Claude Code '$version', the pin is $CLAUDE_VERSION – not used"
@@ -2279,11 +2996,7 @@ bin_sha=$(in_image "$IMAGE:new" sha256sum /usr/local/bin/claude | cut -d' ' -f1)
 # the last build (trust on first use). A difference stops here – the old images stay in use.
 # No record yet (first build) is fine; a record that cannot be read is not (it would skip this check).
 old_bin=""
-if [[ -e $CONF/build-manifest || -L $CONF/build-manifest ]]; then
-  old_bin=$(sed -n "s/^claude binary: ${CLAUDE_VERSION//./\\.} sha256 \([0-9a-f]\{64\}\)$/\1/p" "$CONF/build-manifest") \
-    || abort "✗ ABORT: cannot read the last build record $CONF/build-manifest – not used" \
-             "check it: ls -l $CONF/build-manifest"
-fi
+last_build_bin
 [[ -z $old_bin || $old_bin == "$bin_sha" ]] \
   || abort "✗ ABORT: Claude Code $CLAUDE_VERSION has other bytes than at the last build – not used" \
            "last build: $old_bin ($CONF/build-manifest)" "now:        $bin_sha" \
@@ -2311,11 +3024,52 @@ tmp=$(mktemp "$CONF/.build-manifest.XXXXXX")   # the EXIT trap removes it on an 
   sed 's/^/  /' <<< "$deb_list"
 } > "$tmp"
 chmod 644 "$tmp"
+# --base-only (step 7): the base image's ID before the go-live – a different ID after it means the
+# plugin images with equal labels (pins and base-inputs: this base's input files) keep the previous
+# base's other layers (packages) (empty: no base image yet, or unreadable)
+base_prev_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_prev_id=""
+# golive_label_warning – before the base go-live (G6 D-opus.2, D-sonnet.1): start (T7b) refuses a
+# project's plugin image whose pins or base-inputs label differs from the LIVE base image's, so from
+# the go-live below until those images are rebuilt, these projects do not start (fail closed, B1).
+# Compared with this run's labels (pins_str, base_inputs: the new base carries them). Read-only and
+# never aborts: a missing or bad $PROJECT_IMAGES says nothing here (step 7 / base_only_step7 report
+# it); the entry regex is read_project_images'.
+golive_label_warning() {
+  local line p id ppins pbi
+  local -a lines=() stale=()
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || return 0
+  # The file is read into an array FIRST and podman gets </dev/null (G6 D-opus.1): sudo -u (as_claude)
+  # inside a 'while read … < FILE' loop inherits the file as its stdin and may read the rest of it
+  # (with use_pty, from memory), which would end the loop after the first project. As
+  # read_project_images and base_only_step7 do.
+  mapfile -t lines < "$PROJECT_IMAGES" || return 0
+  for line in "${lines[@]}"; do
+    [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]] || continue
+    p=${BASH_REMATCH[1]} id=${BASH_REMATCH[2]}
+    # an image podman cannot inspect (gone, or the store unreadable) is named so, not as one with
+    # other labels (G6 D-sonnet rt.2); a main-era image without labels reads "" and counts as other
+    ppins=$(image_pins "$id" </dev/null) || { stale+=("$p (image missing or unreadable)"); continue; }
+    pbi=$(image_base_inputs "$id" </dev/null) || pbi=""
+    [[ $ppins == "$pins_str" && $pbi == "$base_inputs" ]] || stale+=("$p")
+  done
+  (( ${#stale[@]} )) || return 0
+  echo "7 ! upgrade window: the new base image's labels (pins, base-inputs) differ from the plugin images of ${#stale[@]} project(s), or their image is missing:"
+  echo "    ${stale[*]}"
+  if (( base_only )); then
+    echo "    from the go-live now on they are refused by start until sudo claude-box-setup --plugins-only"
+  else
+    echo "    from the go-live now on they are refused by start until step 7 rebuilds them (a failed rebuild keeps it and every later one refused)"
+  fi
+  return 0
+}
+golive_label_warning
 # Go live: the checked images get the names 'start' uses; :new is removed.
 as_claude podman tag "$PROXY_IMAGE:new" "$PROXY_IMAGE"
 as_claude podman tag "$IMAGE:new" "$IMAGE"
 as_claude podman untag "$PROXY_IMAGE:new" "$PROXY_IMAGE:new"
 as_claude podman untag "$IMAGE:new" "$IMAGE:new"
+building_tags=()   # gone live: nothing for on_exit to untag
 mv -f "$tmp" "$CONF/build-manifest"; tmp=""
 echo "  ✓ images $PROXY_IMAGE and $IMAGE in use; build record $CONF/build-manifest"
 fi   # plugins_only
@@ -2326,17 +3080,161 @@ fi   # plugins_only
 # image is checked with host tools on the mounted image (image_facts_sh / image_facts_ok) and
 # verified under the conditions of a session BEFORE 'start' may use it: only then is it written
 # into $PROJECT_IMAGES. A failure aborts setup (and removes that project's build tags); projects
-# not built yet keep their last verified image.
+# not built yet keep their entry (their last verified image) – 'start' runs it only while the
+# image's pins and base-inputs labels equal the base image's, its build record matches the mapping line and each
+# of its plugin files still passes root_policy with the sha256 recorded at that build
+# (claude-box-start: project_image_entry, plugin_image_use) – else start refuses the project.
 read_project_images() {
   local line
-  [[ -e $PROJECT_IMAGES ]] || return 0
-  root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write"
+  # a dangling symlink counts as present (as in plugins_snapshot) – root_policy then refuses it
+  [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES ]] || return 0
+  root_policy f "$PROJECT_IMAGES" || abort "7 ✗ ABORT: $PROJECT_IMAGES is not a root-owned file nobody else can write (or a symlink)"
   # '|| [[ -n $line ]]': a last line without a newline counts too
   while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ ^([A-Za-z0-9_][A-Za-z0-9._-]*):\ ([0-9a-f]{64})$ ]]; then proj_image[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}; fi
   done < "$PROJECT_IMAGES"
   return 0
 }
+# (pins_str and image_pins: set/defined before the device-only check, near DEBIAN_REF)
+# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
+# entry and not the base image: listed with the rmi command, never removed automatically (after a
+# kill -9 or power loss the previous run's sys/bodies images stay like this)
+stale_images_notice() {
+  local -a ids=()
+  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
+                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
+  (( ${#ids[@]} )) || return 0
+  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
+  list_capped "${ids[@]}" | sed 's/^/    /'
+  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
+  return 0
+}
+# base_only_step7 – step 7 under --base-only: no plugin image is built, verified, untagged or
+# removed, nothing is written (only leftover build containers are removed, stale_build_containers).
+# It only reads $PROJECT_IMAGES (setup writes only mapped projects into
+# it; start runs exactly those in their plugin image) and compares each image's two labels –
+# claude-box.pins and claude-box.base-inputs – with the live base image's labels, as start does (and
+# those with pins_str and base_inputs, as --plugins-only does): a different (or unreadable) label
+# means start now refuses that project's plugin image until a --plugins-only run rebuilds it. A bad
+# $PROJECT_IMAGES is reported, not an abort: the base image is already in use at this point.
+base_only_step7() {
+  local p ppins pbi
+  local -a stale=() ok=()
+  echo "7 · --base-only: step 7 skipped – no plugin image built, verified or removed;" \
+       "$PROJECT_IMAGES and $PROJECT_MANIFESTS/ unchanged"
+  # the missing mapping that step 6 did not replace with the empty template (plugins_template)
+  if [[ ! -e $PROJECT_PLUGINS && ! -L $PROJECT_PLUGINS ]] && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
+    echo "    or $PROJECT_MANIFESTS/); no project is unmapped. Put it back from your reviewed copy (until then"
+    echo "    no run unmaps or creates anything) – or create it on purpose: an EMPTY file with the line '# unmap-all' unmaps every project"
+    echo "    (setup then removes all plugin images not in use – mapping them again means full rebuilds)"
+  fi
+  # leftover build containers of an earlier aborted build hold their images (G6 S-sonnet.3): removed
+  # here too, by the same rule as in a full run's step 7 (ours_stale_ctr) – the only thing this
+  # step removes
+  stale_build_containers
+  # the live base image (as in a full run's step 7): compared with base_prev_id below, and kept out
+  # of stale_images_notice
+  base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
+  [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
+  if [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES ]]; then
+    echo "7 · plugin images with old pins or base inputs: none (no $PROJECT_IMAGES – no project runs in a plugin image)"
+    stale_images_notice
+    return 0
+  fi
+  if ! root_policy f "$PROJECT_IMAGES"; then
+    echo "7 ! $PROJECT_IMAGES is not a root-owned file nobody else can write – not read, pins not compared"
+    echo "    (start refuses it as well); make it root's (sudo chown root:root, sudo chmod 644), then:"
+    echo "    sudo claude-box-setup --plugins-only"
+    return 0
+  fi
+  read_project_images
+  local -a projs=()
+  (( ${#proj_image[@]} == 0 )) || mapfile -t projs < <(printf '%s\n' "${!proj_image[@]}" | LC_ALL=C sort)
+  # start (T7b) compares a plugin image's labels with the LIVE base image's labels, so those are the
+  # reference here; they should equal pins_str and base_inputs (same build args, built and gone live
+  # in this run) – a difference (or no readable label: start then refuses every project) is a loud
+  # warning. '<no value>' counts as missing, as in start.
+  local bpins="" bbi=""
+  if (( ${#projs[@]} )); then
+    bpins=$(image_pins "$IMAGE") || bpins=""
+    [[ $bpins != '<no value>' ]] || bpins=""
+    if [[ $bpins != "$pins_str" ]]; then
+      echo "7 ! WARNING: the base image $IMAGE carries the pins label ${bpins@Q}, not this run's pins"
+      echo "    ${pins_str@Q} – start compares the plugin images with the base image's label (used below)"
+      [[ -n $bpins ]] || echo "    no readable label: start refuses every project – check: sudo claude-box-setup (a full run)"
+    fi
+    bbi=$(image_base_inputs "$IMAGE") || bbi=""
+    [[ $bbi != '<no value>' ]] || bbi=""
+    if [[ $bbi != "$base_inputs" ]]; then
+      echo "7 ! WARNING: the base image $IMAGE carries the base-inputs label ${bbi@Q}, not this run's"
+      echo "    ${base_inputs@Q} – start compares the plugin images with the base image's label (used below)"
+      [[ -n $bbi ]] || echo "    no readable label: start refuses every project – check: sudo claude-box-setup (a full run)"
+    fi
+  fi
+  # the same two comparisons as start's plugin_image_use: pins first, then the base inputs
+  for p in "${projs[@]}"; do
+    ppins=$(image_pins "${proj_image[$p]}") || ppins=""
+    [[ $ppins != '<no value>' ]] || ppins=""
+    pbi=$(image_base_inputs "${proj_image[$p]}") || pbi=""
+    [[ $pbi != '<no value>' ]] || pbi=""
+    if [[ -z $ppins ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, no pins label readable – image missing?)")
+    elif [[ -z $bpins || $ppins != "$bpins" ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, pins: $ppins)")
+    elif [[ -z $bbi || $pbi != "$bbi" ]]; then
+      stale+=("$p (${proj_image[$p]:0:12}, base inputs: ${pbi:-none – built before this label})")
+    else
+      ok+=("$p")
+    fi
+  done
+  if (( ${#stale[@]} )); then
+    echo "7 ! plugin images with old pins or base inputs (${#stale[@]}) – 'claude-box-start <project>' refuses them (T7b) until rebuilt:"
+    printf '    %s\n' "${stale[@]}"
+    echo "    the base image's pins: ${bpins:-(none readable)}"
+    echo "    the base image's base inputs: ${bbi:-(none readable)}"
+    echo "    fix: sudo claude-box-setup --plugins-only"
+  else
+    echo "7 · plugin images with old pins or base inputs: none"
+  fi
+  # Equal labels: the plugin image has the base's pins and input files (Containerfile, managed
+  # settings, box-entry) – across runs, the labels are kept with the images. What the labels do not
+  # see: what a build downloads (apt packages – a plugin image's are from its own sys build –, the
+  # Claude installer's payload). So the base image's ID before and after the go-live is still
+  # compared: changed with equal inputs means other layers – the --update package refresh, or a
+  # rebuild without cache – and the projects are named with the rebuild ('!'); unchanged: '✓'.
+  local prev=${base_prev_id-}
+  [[ $prev =~ ^[0-9a-f]{64}$ ]] || prev=""
+  if (( ${#ok[@]} )); then
+    if [[ -n $base_id && $base_id == "$prev" ]]; then
+      echo "7 ✓ pins and base inputs equal for: ${ok[*]} – start runs these plugin images; they have this base's"
+      echo "    files (Containerfile, managed settings, box-entry). Not compared: packages (a plugin image's are"
+      echo "    from its own last build) – after a --base-only --update run: sudo claude-box-setup --plugins-only"
+    else
+      if [[ -n $base_id && -n $prev ]]; then
+        echo "7 ! pins and base inputs equal for: ${ok[*]}, but this run changed the base image (${prev:0:12} → ${base_id:0:12}):"
+      else
+        local b4=${prev:0:12} af=${base_id:0:12}
+        echo "7 ! pins and base inputs equal for: ${ok[*]}, but the base image's ID before or after this run cannot be read" \
+             "(before: ${b4:-none}, after: ${af:-none}):"
+      fi
+      echo "    same input files, other layers (the --update package refresh, or a rebuild without cache) – start"
+      echo "    runs them with the packages of their own last build; to refresh them: sudo claude-box-setup --plugins-only"
+    fi
+  fi
+  # The lists come from $PROJECT_IMAGES, not from the mapping (not read under --base-only)
+  if (( ${#projs[@]} )); then
+    echo "    (these are entries of $PROJECT_IMAGES; start also needs a project's mapping line in $PROJECT_PLUGINS)"
+  fi
+  # (not after a $PROJECT_IMAGES that was not read: every plugin image would look unkept)
+  stale_images_notice
+  return 0
+}
+if (( base_only )); then
+  base_only_step7
+  echo "Start with: claude-box-start"
+  exit 0
+fi
 write_project_images() {  # only projects that are still mapped; file order = $PROJECT_PLUGINS order
   local p
   rm -f -- "$tmp"; tmp=$(mktemp "$CONF/.project-images.XXXXXX")
@@ -2369,15 +3267,23 @@ plugin_verify() {  # plugin_verify IMAGE_ID PLUGIN
 # verified (unmap_projects, after the loop): an abort before that removes none of their images.
 read_project_images
 if (( ${#PROJECTS[@]} == 0 )); then
-
-  echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
+  # no mapping file while plugin images exist: unmap_projects' notice follows (same test) – no ✓
+  if (( ! MAPPING_PRESENT )) && [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+    echo "7 · plugins: no mapping file (see the notice below)"
+  else
+    echo "7 ✓ plugins: no project mapped (map one in $PROJECT_PLUGINS)"
+  fi
 else
   install -d -m 755 -o root -g root "$PROJECT_MANIFESTS"
 fi
 # manifest_image FILE PROJECT – "<ID> <tag>" from a build record's image line (the tag must be
-# a plugin image name of PROJECT); fails otherwise
+# a plugin image name of PROJECT); fails otherwise. A record with a NUL byte anywhere has no valid
+# image line – checked here ('read -d ""' succeeds only when it finds a NUL) instead of left to
+# grep's binary-file handling, which differs between grep implementations; claude-box-start's
+# project_image_entry applies the same rule (R4-NUL, D-14; tests/plugin-mock.sh parity cases).
 manifest_image() {
   local l
+  ! IFS= read -r -d '' _ < "$1" 2>/dev/null || return 1
   l=$(grep -m1 '^image: ' "$1" 2>/dev/null) || return 1
   [[ $l =~ ^image:\ ([0-9a-f]{64})\ \(([a-z0-9./-]+:[A-Za-z0-9_][A-Za-z0-9._-]*)\)$ \
      && ${BASH_REMATCH[2]} == "$PLUGIN_IMAGE_PREFIX"-*":$2" ]] || return 1
@@ -2455,19 +3361,22 @@ cleanup_unmapped() {
 # unmap_projects – run after the project loop, i.e. only when every mapped project was built and
 # verified: projects no longer in $PROJECT_PLUGINS leave the keep set and $PROJECT_IMAGES, then
 # cleanup_unmapped. If $PROJECT_PLUGINS does not exist at all, nothing is unmapped (more likely a
-# mistake than "unmap all" – that is an empty file).
+# mistake than "unmap all" – that is an empty file with the line '# unmap-all', empty_mapping_check); step 6 did not create the template either
+# when plugin images exist (plugins_template), so the notice holds for the next run too.
 unmap_projects() {
   local p
   if (( ! MAPPING_PRESENT )); then
-    if [[ -e $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
-      echo "7 · notice: $PROJECT_PLUGINS does not exist – no project is unmapped (images and records kept);"
-      echo "    put it back; to unmap one project, remove just its line; an EMPTY file unmaps every project (setup then"
-      echo "    removes all plugin images not in use – mapping them again means full rebuilds)"
+    if [[ -e $PROJECT_IMAGES || -L $PROJECT_IMAGES || -d $PROJECT_MANIFESTS ]]; then
+      echo "7 ! notice: $PROJECT_PLUGINS does not exist – not created, plugin images exist ($PROJECT_IMAGES"
+      echo "    or $PROJECT_MANIFESTS/); no project is unmapped (images and records kept). Put it back from your"
+      echo "    reviewed copy (until then no run unmaps or creates anything; to unmap one project, remove just its"
+      echo "    line) – or create it on purpose: an EMPTY file with the line '# unmap-all' unmaps every project (setup then removes all plugin"
+      echo "    images not in use – mapping them again means full rebuilds)"
     fi
     return 0
   fi
   for p in "${!proj_image[@]}"; do [[ -n ${PROJ_PLUGINS[$p]-} ]] || unset "proj_image[$p]"; done
-  [[ ! -e $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
+  [[ ! -e $PROJECT_IMAGES && ! -L $PROJECT_IMAGES && ${#PROJECTS[@]} -eq 0 ]] || write_project_images   # unmapped projects: base image again
   cleanup_unmapped
 }
 # plugin_go_live – the verified image of project $proj goes live (step 7; globals: proj iid ptag pnew
@@ -2507,19 +3416,6 @@ plugin_go_live() {
   fi
   return 0
 }
-# stale_images_notice – the untagged plugin images (and other untagged images) in no project's
-# entry and not the base image: listed with the rmi command, never removed automatically (after a
-# kill -9 or power loss the previous run's sys/bodies images stay like this)
-stale_images_notice() {
-  local -a ids=()
-  mapfile -t ids < <(cleanup_podman images --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null \
-                     | stale_plugin_ids "$base_id" "${proj_image[@]}")
-  (( ${#ids[@]} )) || return 0
-  echo "7 · notice: ${#ids[@]} image(s) in no project's entry (plugin or untagged; not the base image) – not removed automatically:"
-  list_capped "${ids[@]}" | sed 's/^/    /'
-  echo "    remove one with: sudo -u $U podman rmi <ID> (without --force: an image in use stays; never 'prune')"
-  return 0
-}
 base_id=$(inspect_id "$IMAGE" 2>/dev/null) || base_id=""
 [[ $base_id =~ ^[0-9a-f]{64}$ ]] || base_id=""
 # Every step-7 run, mapped projects or not (before unmap_projects): leftovers of an earlier aborted
@@ -2529,7 +3425,6 @@ stale_images_notice
 
 store=$(getent passwd "$U" | cut -d: -f6)/.local/share/containers   # claude's podman storage
 [[ -d $store ]] || store=$(getent passwd "$U" | cut -d: -f6)
-pins_str="$DEBIAN_REF $CLAUDE_VERSION $INSTALL_SH_URL $INSTALL_SH_SHA256"
 if (( ${#PROJECTS[@]} )); then
   # Before any project is built: the plugin images must get the Claude Code bytes of the base build
   # (trust on first use) – its record must exist for this version …
@@ -2538,10 +3433,17 @@ if (( ${#PROJECTS[@]} )); then
                                          "first: sudo claude-box-setup (without --plugins-only)"
   # … and with --plugins-only the base image must have been built with these pins
   if (( plugins_only )); then
-    bpins=$(as_claude podman image inspect --format '{{index .Labels "claude-box.pins"}}' "$IMAGE" 2>/dev/null) || bpins=""
+    bpins=$(image_pins "$IMAGE") || bpins=""
     [[ $bpins == "$pins_str" ]] \
       || abort "7 ✗ ABORT: the base image $IMAGE was built with other pins than this script's" \
                "image: ${bpins@Q}" "pins:  $pins_str" "run setup without --plugins-only"
+    # … and from this script's input files: else the new plugin images' label (base_inputs) would
+    # differ from the base image's, and start would refuse them
+    bbi=$(image_base_inputs "$IMAGE") || bbi=""
+    [[ $bbi == "$base_inputs" ]] \
+      || abort "7 ✗ ABORT: the base image $IMAGE was built from other input files than this script's" \
+               "(Containerfile, managed-settings.json, box-entry – or by a setup older than the base-inputs label)" \
+               "image:  ${bbi@Q}" "script: $base_inputs" "run setup without --plugins-only"
   fi
   ms_sha=$(sha256sum < "$ctx/managed-settings.json") || ms_sha=""
   ms_sha=${ms_sha:0:64}
@@ -2572,13 +3474,12 @@ for proj in "${PROJECTS[@]}"; do
   chmod 644 "$pbuild"/Containerfile.*
   # Disk: twice the size of the project's current image (old and new exist side by side), at
   # least 2 GB. (Size = the whole image incl. the shared base – an upper estimate.)
-  need=2000000000
+  need=$SPACE_MIN
   if [[ -n ${proj_image[$proj]-} ]] && osize=$(as_claude podman image inspect --format '{{.Size}}' "${proj_image[$proj]}" 2>/dev/null) \
      && [[ $osize =~ ^[0-9]+$ ]] && (( osize * 2 > need )); then
     need=$(( osize * 2 ))
   fi
-  avail=$(df -B1 --output=avail "$store" | tail -1 | tr -d ' ') || avail=""
-  [[ $avail =~ ^[0-9]+$ ]] || abort "7 ✗ ABORT: cannot read the free space in $store"
+  avail=$(store_avail "$store") || abort "7 ✗ ABORT: cannot read the free space in $store"
   if (( avail < need )); then
     # Only images in no project's mapping and not the base image – never a bare 'prune': it
     # would also take a verified image that lost its tag.
@@ -2598,13 +3499,17 @@ for proj in "${PROJECTS[@]}"; do
   fi
   # From here until it goes live, an abort untags these names and removes the IDs read (on_exit)
   building_tags=("$pnew" "$pbod" "$psys") building_ids=()
+  # a failed build of this project names what else is not rebuilt (podman_build; the verify abort's line)
+  build_stop_note="setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped projects not removed) – fix '$proj' or remove its line in $PROJECT_PLUGINS, then run setup again"
   # 1. sys: base + @apt
+  step_ts "'$proj': sys build start"
   podman_build "$psys" "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     -f "$pbuild/Containerfile.sys" -t "$psys" "$pbuild"
   sys_id=$(inspect_id "$psys") && [[ $sys_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $psys"
   building_ids=("$sys_id")
   base_ok "$sys_id" "$DEBIAN_REF" || abort "7 ✗ ABORT: $psys does not sit on the pinned base $DEBIAN_REF – not used"
   # 2. bodies: the plugin builds – then only allowed changes (podman diff, not the image's tools)
+  step_ts "'$proj': bodies build start"
   podman_build "$pbod" --pull=never "${build_flags[@]}" -f "$pbuild/Containerfile.bodies" -t "$pbod" "$pbuild"
   bod_id=$(inspect_id "$pbod") && [[ $bod_id =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pbod"
   building_ids=("$bod_id" "$sys_id")
@@ -2631,15 +3536,22 @@ for proj in "${PROJECTS[@]}"; do
   # (the diff is of all bodies together: a change is attributed to the declaring plugin, not to the writer)
   for w in "${BODIES_WRITES_USED[@]}"; do echo "  ! notice: changes below @writes ${w#* } (declared by ${w%% *})"; done
   # 3. final: Claude Code, the fixed rules, the plugins' env last, their @path appended to PATH
+  step_ts "'$proj': final build start"
   podman_build "$pnew" --pull=never "${build_flags[@]}" --build-arg DEBIAN_REF="$DEBIAN_REF" \
     --build-arg CLAUDE_VERSION="$CLAUDE_VERSION" --build-arg INSTALL_SH_URL="$INSTALL_SH_URL" \
-    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" -f "$pbuild/Containerfile.final" -t "$pnew" "$pbuild"
+    --build-arg INSTALL_SH_SHA256="$INSTALL_SH_SHA256" --build-arg BASE_INPUTS="$base_inputs" \
+    -f "$pbuild/Containerfile.final" -t "$pnew" "$pbuild"
   iid=$(inspect_id "$pnew") && [[ $iid =~ ^[0-9a-f]{64}$ ]] || abort "7 ✗ ABORT: cannot read the ID of $pnew"
   building_ids=("$iid" "$bod_id" "$sys_id")
   base_ok "$iid" "$DEBIAN_REF" || abort "7 ✗ ABORT: $pnew does not sit on the pinned base $DEBIAN_REF – not used"
   base_ok "$iid" "$bod_id" || abort "7 ✗ ABORT: $pnew does not sit on the checked bodies image ${bod_id:0:12} – not used"
+  # start compares this label with the base image's (T7b): it must be this run's
+  nbi=$(image_base_inputs "$iid") || nbi=""
+  [[ $nbi == "$base_inputs" ]] \
+    || abort "7 ✗ ABORT: $pnew carries the base-inputs label ${nbi@Q}, not this run's $base_inputs – not used"
   # The checks on the mounted image, with host tools (image_facts_sh), validated here as root – before
   # anything of the image runs. facts_iid: an abort meanwhile (Ctrl-C) makes on_exit unmount it.
+  step_ts "'$proj': image checks start"
   FACT_CPATHS=("${BODIES_C_PATHS[@]}")
   fa=$(image_facts_args "$iid" "${plist[@]}") || abort "7 ✗ ABORT: project '$proj': invalid arguments for the image checks (a changed path with unexpected characters?)"
   mapfile -t fargs <<< "$fa"
@@ -2656,13 +3568,25 @@ for proj in "${PROJECTS[@]}"; do
     mapfile -t off < "$pwork/problems"
     abort "7 ✗ ABORT: project '$proj': $pnew fails the image checks – not used" "${off[@]}"
   fi
-  # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited
-  pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version) || pversion=""
+  # The first command run in the image (with the plugins' env and PATH): after the checks, time-limited.
+  # A failed run (podman's or claude's exit code, podman's message) is reported as such; the
+  # version message only for a run that worked and printed another version.
+  step_ts "'$proj': verify start"
+  prc=0
+  pversion=$(in_image --timeout "$CLAUDE_VERSION_TIMEOUT" "$iid" /usr/local/bin/claude --version 2>"$pwork/version.err") || prc=$?
+  if (( prc )); then
+    perr=$(cat -- "$pwork/version.err" 2>/dev/null) || perr=""
+    abort "7 ✗ ABORT: $pnew: 'claude --version' in the new image failed (exit code $prc of podman run) – not used" \
+          "podman's message: $(podman_err_line "$perr")" \
+          "(from memory, not host-measured: podman run returns its own error as 125, a command it could not run or find as 126/127, else the command's code)"
+  fi
   [[ ${pversion%% *} == "$CLAUDE_VERSION" ]] || abort "7 ✗ ABORT: $pnew has Claude Code ${pversion@Q}, the pin is $CLAUDE_VERSION – not used"
   for n in "${plist[@]}"; do
     plugin_verify "$iid" "$n" || abort "7 ✗ ABORT: project '$proj': plugin '$n' fails its verify in the new image – not used" \
                                        "'start $proj' keeps the last verified image${proj_image[$proj]:+ (${proj_image[$proj]:0:12})} only while its" \
-                                       "pins equal the base image's and its mapping line is unchanged – else start refuses it" \
+                                       "pins and base-inputs labels equal the base image's, its mapping line is unchanged and each of its plugin files is still" \
+                                       "the one it was built from (same sha256, root's, readable) – else start refuses it (a new plugin" \
+                                       "version you installed for this rebuild stops the old image too)" \
                                        "setup stopped here: '$proj' and the mapped projects after it are not rebuilt (and unmapped" \
                                        "projects not removed) – fix '$proj' or remove its line in $PROJECT_PLUGINS, then run setup again"
     echo "  ✓ verify $n"
@@ -2710,7 +3634,9 @@ sys: $sys_id
   fi
   # Go live (tag, record, $PROJECT_IMAGES), then the previous image and its parents go unless kept
   plugin_go_live
+  step_ts "'$proj': recorded"
 done
+build_stop_note=""
 # Only now – every mapped project is built and verified – unmapped projects lose their images
 unmap_projects
 echo "Start with: claude-box-start"

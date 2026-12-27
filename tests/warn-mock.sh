@@ -25,7 +25,7 @@ shopt -s inherit_errexit
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 START=$HERE/../claude-box-start
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'rm -rf -- "$TMP"' EXIT
 npass=0 nfail=0
 
@@ -270,6 +270,9 @@ check "d (functional): a free lock is taken at once, no waiting message" "$TMP/d
 waiter "Waiting: busy" twice >"$TMP/d.f2" 2>&1; rc=$?
 check "d (functional): taking it again while this process holds it returns at once (cleanup during the hold)" "$TMP/d.f2" \
   eval "(( $rc == 0 )) && has '$TMP/d.f2' 'got again' && hasnt '$TMP/d.f2' 'Waiting' && ! grep -qx again '$TMP/d.f2'"
+# gone PID [TENTHS] – waits until PID has ended, at most TENTHS/10 s (default 5 s); bash only (BO-14
+# item 3: replaces 'timeout 5 tail --pid', a GNU tail option)
+gone() { local i; for (( i = 0; i < ${2:-50}; i++ )); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
 # a holder (as at the warning prompt) – exec sleep: no forked child keeps the lock after the kill
 ( exec 8>>"$LOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
 for _ in $(seq 50); do flock -n -x "$LOCK" true || break; sleep 0.1; done
@@ -277,23 +280,34 @@ waiter "Waiting: busy" >"$TMP/d.f3" 2>&1 & w=$!
 sleep 1
 cp "$TMP/d.f3" "$TMP/d.f3.during"
 kill "$holder"; wait "$holder" 2>/dev/null
-timeout 5 tail --pid="$w" -f /dev/null; wait "$w"; rc=$?
+gone "$w"; wait "$w"; rc=$?
 check "d (functional): a held lock -> waiting message at once, no 'got' while held" "$TMP/d.f3.during" \
   eval "has '$TMP/d.f3.during' 'Waiting: busy' && hasnt '$TMP/d.f3.during' got"
 check "d (functional): ... and the waiter gets the lock once the holder lets go" "$TMP/d.f3" \
   eval "(( $rc == 0 )) && has '$TMP/d.f3' got"
-# Ctrl-C while waiting: SIGINT to the waiter's process group (own session; SIGINT reset to default,
-# as in a terminal – a background job would ignore it) ends it, its EXIT trap runs, no lock taken
+# Ctrl-C while waiting: SIGINT to the waiter's process group (SIGINT not ignored, as in a terminal –
+# a background job without job control would ignore it) ends it, its EXIT trap runs, no lock taken.
+# BO-14 item 3: started as a job of its own ('set -m' for the launch: own process group, SIGINT at its
+# default) instead of 'setsid env --default-signal=INT' (GNU env option; the host's env is uutils);
+# the group is signalled only if the waiter leads it; the facts are printed on a failure.
 ( exec 8>>"$LOCK"; flock -x 8; exec sleep 30 ) >/dev/null 2>&1 & holder=$!
 for _ in $(seq 50); do flock -n -x "$LOCK" true || break; sleep 0.1; done
-setsid env --default-signal=INT bash -c 'source "$1"; trap "echo exit-trap" EXIT; exec 8>>"$2"; wait_start_lock "Waiting: busy" || exit 7; echo got' \
-  _ "$TMP/d.def" "$LOCK" >"$TMP/d.f4" 2>&1 & w=$!
+set -m
+bash -c 'source "$1"; trap "echo exit-trap" EXIT; exec 8>>"$2"; wait_start_lock "Waiting: busy" || exit 7; echo got' \
+  _ "$TMP/d.def" "$LOCK" </dev/null >"$TMP/d.f4" 2>&1 & w=$!
+set +m
 for _ in $(seq 50); do has "$TMP/d.f4" 'Waiting: busy' && break; sleep 0.1; done
 sleep 0.3
-kill -INT -- "-$w" 2>/dev/null
-timeout 5 tail --pid="$w" -f /dev/null; wait "$w"; rc=$?
+pgw=$(awk '{ sub(/^.*\) /, ""); print $3 }' "/proc/$w/stat" 2>/dev/null)
+igw=$(awk '/^SigIgn:/ { print $2 }' "/proc/$w/status" 2>/dev/null)
+if [[ $pgw == "$w" ]]; then kill -INT -- "-$w"; krc=$?; ksent="kill -INT -- -$w"
+else kill -INT "$w"; krc=$?; ksent="kill -INT $w (process only: not a group leader)"; fi
+gone "$w"; wait "$w"; rc=$?
 kill "$holder"; wait "$holder" 2>/dev/null
-check "d (functional): Ctrl-C (SIGINT to the group) while waiting -> exits non-zero, EXIT trap runs, no 'got'" "$TMP/d.f4" \
+{ cat "$TMP/d.f4"; echo "--- waiter pid $w pgid ${pgw:-gone} SigIgn ${igw:-?} (SIGINT = bit 0x2); $ksent rc=$krc; wait rc=$rc"; } >"$TMP/d.f4.diag"
+check "d (functional): Ctrl-C harness (BO-14 item 3): the waiter leads its own process group, SIGINT not ignored, the group signal was sent" "$TMP/d.f4.diag" \
+  eval "[[ \$pgw == \$w && -n \$igw ]] && (( (0x\$igw & 0x2) == 0 && krc == 0 ))"
+check "d (functional): Ctrl-C (SIGINT to the group) while waiting -> exits non-zero, EXIT trap runs, no 'got'" "$TMP/d.f4.diag" \
   eval "(( $rc != 0 )) && has '$TMP/d.f4' 'Waiting: busy' && has '$TMP/d.f4' exit-trap && hasnt '$TMP/d.f4' got"
 
 echo

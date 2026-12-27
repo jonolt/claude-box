@@ -18,7 +18,7 @@ shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 START=$HERE/../claude-box-start
 SETUP=$HERE/../claude-box-setup
-TMP=$(realpath "$(mktemp -d)")
+TMP=$(realpath "$(mktemp -d)") && [[ -d $TMP && $TMP == /?* ]] || { echo "FAIL: cannot create a temp folder (mktemp -d)"; exit 1; }
 trap 'rm -rf -- "$TMP"' EXIT
 ESC=$'\e'
 HOSTILE=$'a;b$(x)\e[31m\e]0;pwn\a'
@@ -52,7 +52,7 @@ run() {
 # ---- the code under test
 START_FUNCS=(abort warn entries usb_str safe_str tty_usbdev entry_matches udev_short load_serial_ids
              list_serial match_serial session_md)
-SETUP_FUNCS=(abort entries serial_check serial_report serial_rule_line tty_usbdev entry_matches)
+SETUP_FUNCS=(abort entries serial_check serial_report serial_rule_line tty_usbdev entry_matches session_lock_held log_fds_close)
 : >"$TMP/start.sh"; : >"$TMP/setup.sh"
 missing=()
 for f in "${START_FUNCS[@]}"; do
@@ -78,7 +78,12 @@ awk '/^old_serial=\(\)$/ { on = 1 } on && /^if \(\( \$\{#USB_SERIAL\[@\]\} \)\) 
   "$SETUP" >"$TMP/setup-keep.sh"
 awk '/^  serial_lock=/ { on = 1 } on { print } on && /^  fi$/ { exit }' "$SETUP" \
   | sed 's#/run/user/$(id -u "$SUDO_USER")#$TESTRUN#' >"$TMP/setup-lock.sh"
-for f in setup-keep.sh setup-lock.sh; do
+# step 6b's notice for a running --usb session (G5 D-opus.3): the same probe on start's usb lock
+awk '/^  usb_lock=/ { on = 1 } on { print } on && /^  fi$/ { exit }' "$SETUP" \
+  | sed 's#/run/user/$(id -u "$SUDO_USER")#$TESTRUN#' >"$TMP/setup-usblock.sh"
+grep -qF '$TESTRUN/claude-box.usb.lock' "$TMP/setup-usblock.sh" \
+  || { echo "FAIL extract: setup usb lock path not redirected"; exit 1; }
+for f in setup-keep.sh setup-lock.sh setup-usblock.sh; do
   [[ -s $TMP/$f ]] || { echo "FAIL extract: $f empty"; exit 1; }
 done
 grep -qF '$TESTRUN/claude-box.serial.lock' "$TMP/setup-lock.sh" \
@@ -495,7 +500,8 @@ g3() { TESTRUN=$TMP/run; SUDO_USER=$(id -un); PATH=$TMP/bin
                      [[ $1 == -u && $2 == "$SUDO_USER" && $3 == -- ]] || return 1
                      shift 3; printf '%b' "${PRE:-}"; "$@"; printf '%b' "${POST:-}"; }
        fi
-       source "$TMP/setup-lock.sh"; echo END; }
+       source "$TMP/setup.sh"   # session_lock_held, log_fds_close (functions only)
+       source "$TMP/${LOCKSLICE:-setup-lock.sh}"; echo END; }
 mkdir -p "$TMP/run"; : >"$FDLOG"
 : >"$RULOG"; HAVE=setpriv,runuser run "$TMP/g3a" g3
 check "g: no lock file -> no notice, nothing run" "$TMP/g3a" eval \
@@ -546,6 +552,24 @@ rm -f "$LOCK"; mkfifo "$LOCK"
 check "g: lock path is a FIFO -> silent, nothing opened" "$TMP/g3e" eval \
   "[[ \$rc == 0 ]] && hasnt '$TMP/g3e' 'session is running' && has '$TMP/g3e' END && [[ ! -s '$RULOG' ]]"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+# 6b: the same probe on start's --usb lock (exclusive, as start takes it: flock -xn on fd 6)
+ULOCK=$TMP/run/claude-box.usb.lock; rm -f "$LOCK"
+: >"$RULOG"; LOCKSLICE=setup-usblock.sh HAVE=setpriv,runuser run "$TMP/g3u0" g3
+check "g: 6b – no --usb lock file -> no notice, nothing run" "$TMP/g3u0" eval \
+  "[[ \$rc == 0 ]] && hasnt '$TMP/g3u0' 'session is running' && has '$TMP/g3u0' END && [[ ! -s '$RULOG' ]]"
+: >"$ULOCK"
+: >"$RULOG"; LOCKSLICE=setup-usblock.sh HAVE=setpriv,runuser run "$TMP/g3u1" g3
+check "g: 6b – --usb lock free -> no notice" "$TMP/g3u1" eval "[[ \$rc == 0 ]] && hasnt '$TMP/g3u1' 'session is running' && grep -q '^setpriv ' '$RULOG'"
+( exec 6>>"$ULOCK"; flock -x 6; exec sleep 60 ) >/dev/null 2>&1 & uholder=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do flock -n -s "$ULOCK" true || break; sleep 0.2; done
+: >"$RULOG"; LOCKSLICE=setup-usblock.sh HAVE=setpriv,runuser run "$TMP/g3u2" g3
+check "g: 6b – --usb lock held -> notice that the node is reset and the session may lose access, no abort" "$TMP/g3u2" eval \
+  "[[ \$rc == 0 ]] && has '$TMP/g3u2' '! Warning: a --usb session is running – the device'\\''s node is reset now' && has '$TMP/g3u2' END \
+   && grep -q '^setpriv .* -- timeout 5 bash -c .* $ULOCK\$' '$RULOG'"
+kill "$uholder" 2>/dev/null; wait "$uholder" 2>/dev/null
+check "g: 6b/6c share one probe (session_lock_held), the 6b notice sits before the udev trigger" - eval \
+  "[[ \$(grep -c 'if session_lock_held \"\$serial_lock\"; then' '$SETUP') == 1 && \$(grep -c 'if session_lock_held \"\$usb_lock\"; then' '$SETUP') == 1 ]] \
+   && (( \$(grep -n 'if session_lock_held \"\$usb_lock\"; then' '$SETUP' | cut -d: -f1) < \$(grep -n 'udevadm trigger --subsystem-match=usb' '$SETUP' | cut -d: -f1) ))"
 # serial_report: the udev value goes through the filter and is marked when it changed
 g4() { T; MOCK=$MA U=claude USB_SERIAL=("$NRF"); stat() { echo root; }
        udevadm() { printf 'ID_SERIAL_SHORT=%s\n' "$UDEVVAL"; }; serial_report; }
